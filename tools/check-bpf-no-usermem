@@ -1,0 +1,64 @@
+#!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# Fails if a compiled BPF object calls anything that can read or write the
+# memory of a user process. lac reports on behaviour; it never looks inside
+# another process, and this check keeps that true as the code grows.
+#
+# usage: check-bpf-no-usermem <object.o> [bpf_helper_defs.h]
+set -euo pipefail
+
+obj=${1:?usage: check-bpf-no-usermem <object.o> [bpf_helper_defs.h]}
+defs=${2:-build/libbpf/bpf/bpf_helper_defs.h}
+
+# The stack helpers are listed because they copy a user stack when asked to.
+forbidden_helpers='
+bpf_probe_read
+bpf_probe_read_str
+bpf_probe_read_user
+bpf_probe_read_user_str
+bpf_probe_write_user
+bpf_copy_from_user
+bpf_copy_from_user_task
+bpf_get_stack
+bpf_get_stackid
+bpf_get_task_stack
+'
+# Kernel functions are called by name, so they show up as undefined symbols.
+forbidden_kfuncs='copy_from_user|probe_read_user|probe_write_user'
+
+# "<8 hex digits> <name>" for every forbidden helper, ids taken from libbpf.
+ids=$(for name in $forbidden_helpers; do
+	id=$(sed -n "s/.*(\* const $name)(.*= (void \*) \([0-9]*\);.*/\1/p" "$defs")
+	if [ -z "$id" ]; then
+		echo "check-bpf-no-usermem: no id for $name in $defs" >&2
+		exit 2
+	fi
+	printf '%08x %s\n' "$id" "$name"
+done)
+
+# A call is opcode 0x85. Source register 0 makes it a helper call, with the
+# helper id as the little-endian immediate in the last four bytes.
+insns=$(llvm-objdump -d "$obj" | awk '$2 == "85" { print substr($3, 1, 1), $9 $8 $7 $6 }')
+if [ -z "$insns" ]; then
+	echo "check-bpf-no-usermem: found no call instructions in $obj; has the disassembly format changed?" >&2
+	exit 2
+fi
+calls=$(awk '$1 == "0" { print $2 }' <<<"$insns")
+
+status=0
+while read -r id name; do
+	if grep -qx "$id" <<<"$calls"; then
+		echo "check-bpf-no-usermem: $obj calls $name" >&2
+		status=1
+	fi
+done <<<"$ids"
+
+kfuncs=$(llvm-objdump -t "$obj" | awk '/\*UND\*/ { print $NF }' | grep -E "$forbidden_kfuncs" || true)
+if [ -n "$kfuncs" ]; then
+	echo "check-bpf-no-usermem: $obj calls kernel functions: $(echo $kfuncs)" >&2
+	status=1
+fi
+
+[ "$status" -eq 0 ] && echo "check-bpf-no-usermem: $obj ok"
+exit "$status"

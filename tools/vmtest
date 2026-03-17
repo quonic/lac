@@ -1,0 +1,32 @@
+#!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# Runs the end-to-end tests as root inside a throwaway virtme-ng guest. The
+# guest sees the host filesystem read-only with a discarded overlay on top,
+# so nothing it does reaches the host. No host privileges are needed beyond
+# access to /dev/kvm.
+#
+# usage: tools/vmtest
+#   LAC_KERNEL      kernel to boot: empty for the host's kernel, a path to a
+#                   kernel image, or an upstream version such as v6.12
+#   LAC_VM_TIMEOUT  seconds before the guest is killed (default 300)
+#
+# Exit status 0 means every test passed. The full guest output is kept in
+# build/vm-test.log.
+set -uo pipefail
+
+cd "$(dirname "$0")/.."
+log=build/vm-test.log
+mkdir -p build
+
+run=(--run)
+[ -n "${LAC_KERNEL:-}" ] && run+=("$LAC_KERNEL")
+
+timeout "${LAC_VM_TIMEOUT:-300}" \
+	vng "${run[@]}" --user root --exec "tests/vm/guest.sh build" 2>&1 | tee "$log"
+
+if grep -q '^LAC_VM_RESULT=pass' "$log"; then
+	exit 0
+fi
+echo "vmtest: FAILED (see $log)" >&2
+exit 1
