@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package main
+
+// Turns the kernel side's records into JSON lines, and passes them on to the
+// parts of lacd that follow up on them.
+
+import "base:runtime"
+import "core:c"
+import "core:fmt"
+import "core:strings"
+
+handle_event :: proc "c" (ctx: rawptr, data: rawptr, size: c.size_t) -> c.int {
+	context = runtime.default_context()
+	d := (^Daemon)(ctx)
+
+	if size < size_of(Event_Header) {
+		return 0
+	}
+	header := (^Event_Header)(data)
+
+	switch header.kind {
+	case .Access:
+		if size >= size_of(Access_Event) {
+			on_access_event(d, (^Access_Event)(data))
+		}
+	case .Exec_Map:
+		if size >= size_of(Map_Event) {
+			on_map_event(d, (^Map_Event)(data))
+		}
+	case .Process:
+		if size >= size_of(Process_Event) {
+			ev := (^Process_Event)(data)
+			print_process_event(ev)
+			on_process_event(d, ev)
+		}
+	case:
+		// Still printed, so that the sequence stays complete.
+		fmt.printfln(
+			`{{"type":"event","seq":%d,"ts_boot_ns":%d,"kind":"unknown","kind_number":%d}}`,
+			header.seq, header.ts_boot_ns, u32(header.kind),
+		)
+	}
+	return 0
+}
+
+on_access_event :: proc(d: ^Daemon, ev: ^Access_Event) {
+	attach := ev.mode & PTRACE_MODE_ATTACH != 0
+
+	b := strings.builder_make(context.temp_allocator)
+	fmt.sbprintf(
+		&b,
+		`{{"type":"event","seq":%d,"ts_boot_ns":%d,"kind":"access_check","access":"%s","mode":%d,` +
+		`"session":%d,"target_tgid":%d,` +
+		`"actor_session":%d,"actor_tgid":%d,"actor_pid":%d,"actor_uid":%d,"actor_start_ns":%d,"actor_comm":`,
+		ev.seq, ev.ts_boot_ns, "attach" if attach else "read", ev.mode,
+		ev.target_session, ev.target_tgid,
+		ev.actor_session, ev.actor_tgid, ev.actor_pid, ev.actor_uid, ev.actor_start_ns,
+	)
+	write_json_string(&b, ev.actor_comm[:])
+	strings.write_byte(&b, '}')
+	fmt.println(strings.to_string(b))
+
+	if attach {
+		report_actor(d, ev)
+	}
+}
+
+on_map_event :: proc(d: ^Daemon, ev: ^Map_Event) {
+	fmt.printfln(
+		`{{"type":"event","seq":%d,"ts_boot_ns":%d,"kind":"exec_map","session":%d,"tgid":%d,"pid":%d,` +
+		`"via":"%s","anonymous":%v,"writable":%v,"suppressed":%d}}`,
+		ev.seq, ev.ts_boot_ns, ev.session, ev.tgid, ev.pid,
+		"mprotect" if .Mprotect in ev.flags else "mmap",
+		.Anonymous in ev.flags, .Writable in ev.flags, ev.suppressed,
+	)
+
+	// Only events that the kernel rate-limits can have hidden others.
+	rate_limited := ev.flags & {.Anonymous, .Mprotect} != {}
+	schedule_snapshot(d, track_process(d, ev.tgid, ev.session), rate_limited)
+}
+
+print_process_event :: proc(ev: ^Process_Event) {
+	change := "unknown"
+	switch ev.change {
+	case .Fork:
+		change = "fork"
+	case .Exec:
+		change = "exec"
+	case .Exit:
+		change = "exit"
+	}
+	fmt.printfln(
+		`{{"type":"event","seq":%d,"ts_boot_ns":%d,"kind":"process","session":%d,"change":"%s","tgid":%d,"parent_tgid":%d}}`,
+		ev.seq, ev.ts_boot_ns, ev.session, change, ev.tgid, ev.parent_tgid,
+	)
+}

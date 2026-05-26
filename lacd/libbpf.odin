@@ -24,6 +24,21 @@ Bpf_Object_Open_Opts :: struct {
 	object_name: cstring,
 }
 
+// The `task` member of `union bpf_iter_link_info`, padded to the size of the
+// union. Exactly one field is set; it selects which tasks an iterator visits.
+Bpf_Iter_Task_Info :: struct {
+	tid:    u32,
+	pid:    u32,
+	pid_fd: u32,
+	_:      u32,
+}
+
+Bpf_Iter_Attach_Opts :: struct {
+	sz:            c.size_t,
+	link_info:     ^Bpf_Iter_Task_Info,
+	link_info_len: u32,
+}
+
 Ring_Buffer_Sample_Fn :: #type proc "c" (ctx: rawptr, data: rawptr, size: c.size_t) -> c.int
 
 BPF_ANY :: 0
@@ -37,10 +52,16 @@ foreign libbpf {
 	bpf_object__load :: proc(obj: ^Bpf_Object) -> c.int ---
 	bpf_object__close :: proc(obj: ^Bpf_Object) ---
 	bpf_object__next_program :: proc(obj: ^Bpf_Object, prev: ^Bpf_Program) -> ^Bpf_Program ---
+	bpf_object__find_program_by_name :: proc(obj: ^Bpf_Object, name: cstring) -> ^Bpf_Program ---
 	bpf_object__find_map_fd_by_name :: proc(obj: ^Bpf_Object, name: cstring) -> c.int ---
 
 	bpf_program__name :: proc(prog: ^Bpf_Program) -> cstring ---
 	bpf_program__attach :: proc(prog: ^Bpf_Program) -> ^Bpf_Link ---
+	bpf_program__attach_iter :: proc(prog: ^Bpf_Program, opts: ^Bpf_Iter_Attach_Opts) -> ^Bpf_Link ---
+
+	bpf_link__fd :: proc(link: ^Bpf_Link) -> c.int ---
+	bpf_link__destroy :: proc(link: ^Bpf_Link) -> c.int ---
+	bpf_iter_create :: proc(link_fd: c.int) -> c.int ---
 
 	bpf_map_update_elem :: proc(fd: c.int, key: rawptr, value: rawptr, flags: u64) -> c.int ---
 	bpf_map_lookup_elem :: proc(fd: c.int, key: rawptr, value: rawptr) -> c.int ---

@@ -5,48 +5,18 @@ package main
 // and prints every record as one JSON object per line on stdout.
 
 import "base:intrinsics"
-import "base:runtime"
 import "core:c"
 import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:sys/linux"
 import "core:sys/posix"
+import "core:time"
 
 BPF_OBJECT := #load("../build/lac.bpf.o")
 
 // Also LAC_DEFAULT_SOCKET in client/lac_client.h.
 DEFAULT_SOCKET :: "/run/lac/lacd.sock"
-
-// The structs below mirror bpf/lac_event.h; change both together.
-COMM_LEN :: 16
-
-Task_Record :: struct {
-	session: u64,
-}
-#assert(size_of(Task_Record) == 8)
-
-Event_Kind :: enum u32 {
-	Access_Check = 1,
-}
-
-Event :: struct {
-	ts_boot_ns:     u64,
-	seq:            u64,
-	target_session: u64,
-	actor_session:  u64,
-	kind:           Event_Kind,
-	mode:           u32,
-	actor_tgid:     u32,
-	actor_pid:      u32,
-	actor_uid:      u32,
-	target_tgid:    u32,
-	actor_comm:     [COMM_LEN]u8,
-}
-#assert(size_of(Event) == 72)
-
-// From include/linux/ptrace.h.
-PTRACE_MODE_ATTACH :: 0x02
 
 EEXIST :: 17
 
@@ -71,13 +41,21 @@ TAG_LISTENER :: 1
 TAG_CLIENT :: 2
 
 Daemon :: struct {
+	started:      time.Tick,
 	tasks_fd:     c.int,
+	vma_iterator: ^Bpf_Program,
 	ring:         ^Ring_Buffer,
 	epoll:        linux.Fd,
 	listener:     linux.Fd,
 	clients:      [MAX_CLIENTS]linux.Fd,
 	next_evicted: int,
 	next_session: u64,
+	// Processes of registered games, by thread-group id.
+	processes:    map[u32]^Process,
+	// Actors already reported.
+	actors:       map[Actor_Id]struct{},
+	digests:      map[File_Version]string,
+	hash_buffer:  []u8,
 }
 
 main :: proc() {
@@ -101,6 +79,7 @@ main :: proc() {
 	}
 
 	d: Daemon
+	d.started = time.tick_now()
 	d.next_session = 1
 	for &fd in d.clients {
 		fd = -1
@@ -118,22 +97,34 @@ main :: proc() {
 		die_code("load BPF object", rc)
 	}
 
-	d.tasks_fd = bpf_object__find_map_fd_by_name(obj, "protected_tasks")
-	if d.tasks_fd < 0 {
-		die_code("find map protected_tasks", d.tasks_fd)
+	d.tasks_fd = find_map(obj, "protected_tasks")
+	d.vma_iterator = bpf_object__find_program_by_name(obj, "lac_dump_exec_vmas")
+	if d.vma_iterator == nil {
+		die_errno("find program lac_dump_exec_vmas")
 	}
-	events_fd := bpf_object__find_map_fd_by_name(obj, "events")
-	if events_fd < 0 {
-		die_code("find map events", events_fd)
-	}
-	d.ring = ring_buffer__new(events_fd, handle_event, nil, nil)
+	d.ring = ring_buffer__new(find_map(obj, "events"), handle_event, &d, nil)
 	if d.ring == nil {
 		die_errno("open ring buffer")
 	}
 
+	// Looking at a game's mappings and at an actor's executable goes through
+	// the same kernel checks that lac reports. Tell the kernel side who lacd
+	// is before anything is attached.
+	config_key: u32 = 0
+	config := Config {
+		lacd_tgid = u32(linux.getpid()),
+	}
+	if rc := bpf_map_update_elem(find_map(obj, "lac_config"), &config_key, &config, BPF_ANY); rc < 0 {
+		die_code("write config", rc)
+	}
+
 	// The links stay open until the process exits; the kernel detaches then.
+	// The iterator is attached per use, in snapshot().
 	programs := 0
 	for prog := bpf_object__next_program(obj, nil); prog != nil; prog = bpf_object__next_program(obj, prog) {
+		if prog == d.vma_iterator {
+			continue
+		}
 		if bpf_program__attach(prog) == nil {
 			die_errno(fmt.tprintf("attach %s", bpf_program__name(prog)))
 		}
@@ -153,11 +144,17 @@ main :: proc() {
 	watch(&d, d.listener, TAG_LISTENER)
 
 	print_platform()
-	fmt.printfln(`{{"type":"ready","programs":%d,"socket":"%s"}}`, programs, json_escape_temp(socket_path))
+	{
+		b := strings.builder_make(context.temp_allocator)
+		fmt.sbprintf(&b, `{{"type":"ready","programs":%d,"socket":`, programs)
+		write_json_string(&b, transmute([]u8)socket_path)
+		strings.write_byte(&b, '}')
+		fmt.println(strings.to_string(b))
+	}
 
 	ready: [16]linux.EPoll_Event
 	for {
-		count, wait_errno := linux.epoll_wait(d.epoll, raw_data(ready[:]), len(ready), -1)
+		count, wait_errno := linux.epoll_wait(d.epoll, raw_data(ready[:]), len(ready), next_snapshot_timeout(&d))
 		if wait_errno == .EINTR {
 			continue
 		}
@@ -176,8 +173,22 @@ main :: proc() {
 				serve_client(&d, int(tag - TAG_CLIENT))
 			}
 		}
+		run_due_snapshots(&d)
 		free_all(context.temp_allocator)
 	}
+}
+
+// Nanoseconds since lacd started, on a clock that never goes backwards.
+now_ns :: proc(d: ^Daemon) -> i64 {
+	return i64(time.tick_since(d.started))
+}
+
+find_map :: proc(obj: ^Bpf_Object, name: cstring) -> c.int {
+	fd := bpf_object__find_map_fd_by_name(obj, name)
+	if fd < 0 {
+		die_code(fmt.tprintf("find map %s", name), fd)
+	}
+	return fd
 }
 
 open_listener :: proc(path: string) -> linux.Fd {
@@ -305,6 +316,9 @@ register_peer :: proc(d: ^Daemon, sock: linux.Fd, reply: []u8) -> string {
 	case:
 		d.next_session += 1
 		fmt.printfln(`{{"type":"session","session":%d,"tgid":%d,"uid":%d}}`, record.session, cred.pid, cred.uid)
+		// Report what the game had mapped before it registered, which is
+		// where a library preloaded into it shows up.
+		schedule_snapshot(d, track_process(d, u32(cred.pid), record.session), false)
 	}
 	return fmt.bprintf(reply, "ok %d", record.session)
 }
@@ -319,63 +333,6 @@ peer_option :: proc(sock: linux.Fd, option: int, value: ^$T) -> linux.Errno {
 		return linux.Errno(-ret)
 	}
 	return .NONE if size == size_of(T) else .EINVAL
-}
-
-handle_event :: proc "c" (ctx: rawptr, data: rawptr, size: c.size_t) -> c.int {
-	context = runtime.default_context()
-
-	if size < size_of(Event) {
-		return 0
-	}
-	ev := (^Event)(data)
-
-	kind := "unknown"
-	switch ev.kind {
-	case .Access_Check:
-		kind = "access_check"
-	}
-	access := "attach" if ev.mode & PTRACE_MODE_ATTACH != 0 else "read"
-
-	// Worst case every byte of the name becomes a six-byte \u00XX escape.
-	comm_buf: [COMM_LEN * 6]u8
-	comm := json_escape(comm_buf[:], ev.actor_comm[:])
-
-	fmt.printfln(
-		`{{"type":"event","seq":%d,"ts_boot_ns":%d,"kind":"%s","access":"%s","mode":%d,` +
-		`"session":%d,"target_tgid":%d,` +
-		`"actor_session":%d,"actor_tgid":%d,"actor_pid":%d,"actor_uid":%d,"actor_comm":"%s"}}`,
-		ev.seq, ev.ts_boot_ns, kind, access, ev.mode,
-		ev.target_session, ev.target_tgid,
-		ev.actor_session, ev.actor_tgid, ev.actor_pid, ev.actor_uid, comm,
-	)
-	return 0
-}
-
-// Escapes bytes that did not come from lacd itself, such as a process name,
-// which a process chooses freely: anything outside printable ASCII becomes
-// \u00XX. Stops at the first NUL. `backing` needs six bytes per input byte.
-json_escape :: proc(backing: []u8, text: []u8) -> string {
-	hex := "0123456789abcdef"
-
-	b := strings.builder_from_bytes(backing)
-	for ch in text {
-		if ch == 0 {
-			break
-		}
-		if ch < 0x20 || ch > 0x7e || ch == '"' || ch == '\\' {
-			strings.write_string(&b, "\\u00")
-			strings.write_byte(&b, hex[ch >> 4])
-			strings.write_byte(&b, hex[ch & 0xf])
-		} else {
-			strings.write_byte(&b, ch)
-		}
-	}
-	return strings.to_string(b)
-}
-
-json_escape_temp :: proc(text: string) -> string {
-	backing := make([]u8, len(text) * 6, context.temp_allocator)
-	return json_escape(backing, transmute([]u8)text)
 }
 
 usage :: proc() -> ! {

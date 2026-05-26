@@ -7,11 +7,18 @@ memory of any process, it never blocks or kills anything, and it only records
 events whose target is a process that registered itself. What counts as
 cheating is decided by whoever receives the reports.
 
-**Status:** early. A game can register itself, and lac then reports any
-process asking for access to it or to anything it starts (ptrace attach,
-`process_vm_readv` and `process_vm_writev`, opening `/proc/<pid>/mem`, reading
-its procfs layout files). Reports are printed locally; nothing is signed or
-sent anywhere yet.
+**Status:** early. A game can register itself, and lac then reports, for that
+game and everything it starts:
+
+- any process asking for access to it (ptrace attach, `process_vm_readv` and
+  `process_vm_writev`, opening `/proc/<pid>/mem`, reading its procfs layout
+  files), with the program that process is running and its hash;
+- every file it has mapped as executable, with its hash, including libraries
+  loaded before it registered;
+- executable memory that no file backs, and memory made executable after it
+  was written.
+
+Reports are printed locally; nothing is signed or sent anywhere yet.
 
 ## Layout
 
@@ -100,12 +107,53 @@ lacd prints one JSON object per line.
 | `platform` | At startup | See below |
 | `ready` | Hooks attached and socket open | `programs`, `socket` |
 | `session` | A game registered | `session`, `tgid`, `uid` |
-| `event` | Something asked for access to a registered process | `session`, `target_tgid`, `access` (`attach` or `read`), `actor_*` |
+| `event` | The kernel side saw something | `seq`, `kind`, and the fields of that kind |
+| `actor` | First attach-level access by a process | `exe`, `sha256`, `ancestors` |
+| `mapping` | A file is newly mapped as executable in a game process | `path`, `sha256`, `deleted`, `memory_backed` |
+| `anon_exec` | A game process's executable memory without a file changed | `regions`, `bytes`, `writable_regions` |
 
-In an event, `actor_session` is 0 unless the actor is itself part of a
-registered game; when it equals `session`, the game is touching its own
-processes. Sequence numbers are assigned before an event is queued, so a gap
-in `seq` means events were dropped.
+Events come straight from the kernel side and carry a sequence number that is
+assigned before the event is queued, so a gap in `seq` means events were
+dropped. Their `kind` is one of:
+
+| `kind` | Meaning | Notable fields |
+|---|---|---|
+| `access_check` | A process asked for access to a game process | `session`, `target_tgid`, `access` (`attach` or `read`), `actor_*` |
+| `exec_map` | A game process is gaining executable memory, or making executable memory writable | `via` (`mmap` or `mprotect`), `anonymous`, `writable`, `suppressed` |
+| `process` | A process joined the session, switched programs, or ended | `change` (`fork`, `exec` or `exit`), `tgid`, `parent_tgid` |
+
+In an `access_check`, `actor_session` is 0 unless the actor is itself part of
+a registered game; when it equals `session`, the game is touching its own
+processes.
+
+An `exec_map` event says that something changed, not what the process now
+holds. A JIT compiler changes its memory thousands of times a second, so
+these are limited to one per process per second, except when a file is
+mapped; `suppressed` counts the ones left out. After each one, lacd asks the
+kernel for the process's executable mappings and prints `mapping` and
+`anon_exec` records for what is new, and it looks once more after the limit
+has run out.
+
+### What lacd looks at
+
+Nothing below reads the memory of a process.
+
+- **Mappings of a game process.** The kernel's own list of which files are
+  mapped where, the one behind `/proc/<pid>/maps`.
+- **Files.** lacd hashes a file with SHA-256 when it is mapped as executable
+  in a game process, or is the program of a process that asked for
+  attach-level access to a game, or of one of the up to four processes that
+  started that one. It reaches the file through the process's `/proc` entry,
+  so it reads the file that is actually in use even if it was since renamed,
+  replaced or deleted.
+- **Not hashed:** files that only ever existed in memory (`memfd`, shared
+  anonymous memory), since reading them would be reading memory; anything that
+  is not an ordinary file; files over 4 GiB. The record then has
+  `"sha256":null` and a `hash_error` saying which.
+
+An `actor` whose process had already exited has `"exe":null` and
+`"hash_error":"gone"`. The kernel side recorded its parent at the time, so
+`ancestors` is still filled in.
 
 ### The platform record
 
@@ -135,5 +183,13 @@ holds a key the owner enrolled.
 
 - A new child process can be looked up by id for an instant before it is
   marked as part of the session.
+- A process that attaches and exits before lacd has looked at it is reported
+  without its program's name and hash. Its parent is still identified.
+- Hashing runs on lacd's only thread. While it hashes a large file, events
+  wait in a 1 MiB buffer; if that fills up, events are dropped, which shows as
+  a gap in `seq`.
+- A mapping that is removed again within 50 ms produces an `exec_map` event
+  but no `mapping` record.
+- Changing the pages of a file that is already mapped is not detected.
 - Only the first `MokListRT` variable is read; shim splits very long lists
   across several.

@@ -12,7 +12,7 @@ ODIN    ?= odin
 BPF_ARCH := $(shell uname -m | sed -e 's/x86_64/x86/' -e 's/aarch64/arm64/')
 
 .PHONY: all check vm-test clean
-all: $(BUILD)/lacd $(BUILD)/poke $(BUILD)/game check
+all: $(BUILD)/lacd $(BUILD)/poke $(BUILD)/game $(BUILD)/libinject.so check
 
 # Static libbpf and its headers, from the pinned submodule. Built
 # position-independent because Odin links executables as PIE.
@@ -49,6 +49,10 @@ $(BUILD)/poke: tests/fixtures/poke.c
 $(BUILD)/game: tests/fixtures/game.c client/lac_client.c client/lac_client.h
 	@mkdir -p $(BUILD)
 	$(CC) -O2 -Wall -Werror -pthread -Iclient -o $@ tests/fixtures/game.c client/lac_client.c
+
+$(BUILD)/libinject.so: tests/fixtures/inject.c
+	@mkdir -p $(BUILD)
+	$(CC) -O2 -Wall -Werror -shared -fPIC -o $@ $<
 
 # Fails if the BPF object can read or write user memory.
 check: $(BUILD)/lac.bpf.o

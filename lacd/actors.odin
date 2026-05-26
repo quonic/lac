@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package main
+
+// An actor is a process that asked for attach-level access to a game. The
+// first time one is seen, lacd reports which program it is running, that
+// program's hash, and the same for the processes that started it. All of
+// this is read from /proc, which any user could do; the kernel side only
+// supplies who the actor was.
+
+import "core:fmt"
+import "core:os"
+import "core:strconv"
+import "core:strings"
+import "core:sys/linux"
+
+// A process id can be reused; together with the start time it cannot.
+Actor_Id :: struct {
+	tgid:     u32,
+	start_ns: u64,
+}
+
+MAX_KNOWN_ACTORS :: 4096
+MAX_ANCESTORS :: 4
+
+// /proc/<pid>/stat gives start times in clock ticks, which are 1/100 s on
+// every architecture Linux exposes them on.
+NS_PER_CLOCK_TICK :: 10_000_000
+
+report_actor :: proc(d: ^Daemon, ev: ^Access_Event) {
+	id := Actor_Id{ev.actor_tgid, ev.actor_start_ns}
+	if id in d.actors {
+		return
+	}
+	if len(d.actors) >= MAX_KNOWN_ACTORS {
+		clear(&d.actors)
+	}
+	d.actors[id] = {}
+
+	exe, digest, problem := inspect_executable(d, ev.actor_tgid)
+	// The actor may have exited and its id been reused while lacd looked.
+	// Only trust what was read if the process is still the same one.
+	_, start_ticks, alive := read_stat(ev.actor_tgid)
+	if !alive || start_ticks != ev.actor_start_ns / NS_PER_CLOCK_TICK {
+		exe, digest, problem = "", "", HASH_GONE
+	}
+
+	b := strings.builder_make(context.temp_allocator)
+	fmt.sbprintf(&b, `{{"type":"actor","tgid":%d,"start_ns":%d,"comm":`, ev.actor_tgid, ev.actor_start_ns)
+	write_json_string(&b, ev.actor_comm[:])
+	fmt.sbprintf(&b, `,"exe_dev":%d,"exe_ino":%d,"exe":`, ev.actor_exe_dev, ev.actor_exe_ino)
+	write_json_string_or_null(&b, exe)
+	strings.write_byte(&b, ',')
+	write_json_digest(&b, digest, problem)
+
+	// The kernel recorded the parent, so the chain can be followed even if
+	// the actor itself is gone.
+	strings.write_string(&b, `,"ancestors":[`)
+	pid := ev.actor_ppid
+	for depth := 0; depth < MAX_ANCESTORS && pid > 1; depth += 1 {
+		if depth > 0 {
+			strings.write_byte(&b, ',')
+		}
+		ancestor_exe, ancestor_digest, ancestor_problem := inspect_executable(d, pid)
+		fmt.sbprintf(&b, `{{"tgid":%d,"exe":`, pid)
+		write_json_string_or_null(&b, ancestor_exe)
+		strings.write_byte(&b, ',')
+		write_json_digest(&b, ancestor_digest, ancestor_problem)
+		strings.write_byte(&b, '}')
+
+		parent, _, ok := read_stat(pid)
+		if !ok {
+			break
+		}
+		pid = parent
+	}
+	strings.write_string(&b, "]}")
+	fmt.println(strings.to_string(b))
+}
+
+// The program a process is running and its hash. /proc/<pid>/exe leads to
+// the file itself, even if it has been renamed or deleted since it started.
+inspect_executable :: proc(d: ^Daemon, pid: u32) -> (exe: string, digest: string, problem: string) {
+	link := fmt.ctprintf("/proc/%d/exe", pid)
+	exe = strings.trim_suffix(read_link(link), " (deleted)")
+	if exe == "" {
+		return "", "", HASH_GONE
+	}
+	digest, problem = hash_file(d, link)
+	return
+}
+
+// Where a symbolic link points, or "" if it cannot be read. The result lasts
+// until the temporary allocator is next emptied.
+read_link :: proc(link: cstring) -> string {
+	buf := make([]u8, 4096, context.temp_allocator)
+	n, errno := linux.readlink(link, buf)
+	if errno != .NONE {
+		return ""
+	}
+	return string(buf[:n])
+}
+
+// Parent and start time (in clock ticks since boot) of a process.
+read_stat :: proc(pid: u32) -> (parent: u32, start_ticks: u64, ok: bool) {
+	data, err := os.read_entire_file(fmt.tprintf("/proc/%d/stat", pid), context.temp_allocator)
+	if err != nil {
+		return
+	}
+	// The name is in parentheses and may itself contain spaces and
+	// parentheses, so count fields from the last ')'. The state follows it.
+	text := string(data)
+	close := strings.last_index_byte(text, ')')
+	if close < 0 {
+		return
+	}
+	fields := strings.fields(text[close + 1:], context.temp_allocator)
+	PARENT :: 1
+	START_TIME :: 19
+	if len(fields) <= START_TIME {
+		return
+	}
+	parent_value := strconv.parse_u64_of_base(fields[PARENT], 10) or_return
+	start_ticks = strconv.parse_u64_of_base(fields[START_TIME], 10) or_return
+	return u32(parent_value), start_ticks, true
+}

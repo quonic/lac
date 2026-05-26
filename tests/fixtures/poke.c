@@ -7,6 +7,10 @@
  *   poke procmem <pid>   open /proc/<pid>/mem
  *   poke ptrace  <pid>   PTRACE_SEIZE, then detach
  *
+ * A fourth argument "linger" keeps it alive for a second afterwards; without
+ * it, it exits at once, as a helper process started only to do the access
+ * would.
+ *
  * It can also stand in for a process trying to keep games from registering:
  *
  *   poke idle <socket>   hold 200 connections to lacd open without sending
@@ -103,22 +107,28 @@ static int do_idle(const char *socket_path)
 
 int main(int argc, char **argv)
 {
+	int linger, status;
 	pid_t pid;
 
 	if (argc == 3 && !strcmp(argv[1], "idle"))
 		return do_idle(argv[2]);
-	if (argc != 3 || (pid = atoi(argv[2])) <= 0) {
-		fprintf(stderr, "usage: poke vmread|procmem|ptrace <pid>\n"
+	linger = argc == 4 && !strcmp(argv[3], "linger");
+	if ((argc != 3 && !linger) || (pid = atoi(argv[2])) <= 0) {
+		fprintf(stderr, "usage: poke vmread|procmem|ptrace <pid> [linger]\n"
 				"       poke idle <socket>\n");
 		return 2;
 	}
-	if (!strcmp(argv[1], "vmread"))
-		return do_vmread(pid);
-	if (!strcmp(argv[1], "procmem"))
-		return do_procmem(pid);
-	if (!strcmp(argv[1], "ptrace"))
-		return do_ptrace(pid);
-
-	fprintf(stderr, "poke: unknown action: %s\n", argv[1]);
-	return 2;
+	if (!strcmp(argv[1], "vmread")) {
+		status = do_vmread(pid);
+	} else if (!strcmp(argv[1], "procmem")) {
+		status = do_procmem(pid);
+	} else if (!strcmp(argv[1], "ptrace")) {
+		status = do_ptrace(pid);
+	} else {
+		fprintf(stderr, "poke: unknown action: %s\n", argv[1]);
+		return 2;
+	}
+	if (linger)
+		sleep(1);
+	return status;
 }
