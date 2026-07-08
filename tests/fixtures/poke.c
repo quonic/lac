@@ -11,6 +11,19 @@
  * it, it exits at once, as a helper process started only to do the access
  * would.
  *
+ * Watching a process through the performance-monitoring interface, which
+ * root can do without the access check the actions above run into:
+ *
+ *   poke perf   <pid>    count the context switches of <pid>
+ *   poke watch  <pid>    hardware breakpoint on a write to <pid>'s memory
+ *   poke uprobe <file>   user-space probe at the start of <file>
+ *
+ * Loading a kernel module from memory, as a loader that leaves no file behind
+ * would. With a decoy, it first offers the kernel that file, which must not
+ * be a module:
+ *
+ *   poke initmod <module> [<decoy>]
+ *
  * It can also stand in for a process trying to keep games from registering:
  *
  *   poke idle <socket>   hold 200 connections to lacd open without sending
@@ -18,11 +31,16 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/hw_breakpoint.h>
+#include <linux/perf_event.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ptrace.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/uio.h>
 #include <sys/un.h>
@@ -86,6 +104,96 @@ static int do_ptrace(pid_t pid)
 	return 0;
 }
 
+static int open_perf_event(struct perf_event_attr *attr, pid_t pid, int cpu)
+{
+	int fd;
+
+	attr->size = sizeof(*attr);
+	fd = syscall(SYS_perf_event_open, attr, pid, cpu, -1, PERF_FLAG_FD_CLOEXEC);
+	if (fd < 0) {
+		perror("perf_event_open");
+		return 1;
+	}
+	close(fd);
+	return 0;
+}
+
+static int do_perf(pid_t pid)
+{
+	struct perf_event_attr attr = {
+		.type = PERF_TYPE_SOFTWARE,
+		.config = PERF_COUNT_SW_CONTEXT_SWITCHES,
+	};
+
+	return open_perf_event(&attr, pid, -1);
+}
+
+static int do_watch(pid_t pid)
+{
+	struct perf_event_attr attr = {
+		.type = PERF_TYPE_BREAKPOINT,
+		.bp_type = HW_BREAKPOINT_W,
+		.bp_addr = first_mapping(pid),
+		.bp_len = HW_BREAKPOINT_LEN_8,
+	};
+
+	return open_perf_event(&attr, pid, -1);
+}
+
+static int do_uprobe(const char *path)
+{
+	struct perf_event_attr attr = {
+		.uprobe_path = (uintptr_t)path,
+		.probe_offset = 0,
+	};
+	FILE *type;
+
+	type = fopen("/sys/bus/event_source/devices/uprobe/type", "r");
+	if (!type || fscanf(type, "%u", &attr.type) != 1) {
+		perror("uprobe type");
+		return 1;
+	}
+	fclose(type);
+	return open_perf_event(&attr, -1, 0);
+}
+
+static int do_initmod(const char *module, const char *decoy)
+{
+	struct stat st;
+	void *image;
+	int fd;
+
+	if (decoy) {
+		fd = open(decoy, O_RDONLY | O_CLOEXEC);
+		if (fd < 0) {
+			perror(decoy);
+			return 1;
+		}
+		if (syscall(SYS_finit_module, fd, "", 0) == 0) {
+			fprintf(stderr, "poke: the decoy loaded as a module\n");
+			return 1;
+		}
+		close(fd);
+	}
+
+	fd = open(module, O_RDONLY | O_CLOEXEC);
+	if (fd < 0 || fstat(fd, &st) < 0) {
+		perror(module);
+		return 1;
+	}
+	image = malloc(st.st_size);
+	if (!image || read(fd, image, st.st_size) != st.st_size) {
+		perror("read module");
+		return 1;
+	}
+	close(fd);
+	if (syscall(SYS_init_module, image, (unsigned long)st.st_size, "") < 0) {
+		perror("init_module");
+		return 1;
+	}
+	return 0;
+}
+
 static int do_idle(const char *socket_path)
 {
 	struct sockaddr_un addr = { .sun_family = AF_UNIX };
@@ -112,9 +220,15 @@ int main(int argc, char **argv)
 
 	if (argc == 3 && !strcmp(argv[1], "idle"))
 		return do_idle(argv[2]);
+	if (argc == 3 && !strcmp(argv[1], "uprobe"))
+		return do_uprobe(argv[2]);
+	if ((argc == 3 || argc == 4) && !strcmp(argv[1], "initmod"))
+		return do_initmod(argv[2], argc == 4 ? argv[3] : NULL);
 	linger = argc == 4 && !strcmp(argv[3], "linger");
 	if ((argc != 3 && !linger) || (pid = atoi(argv[2])) <= 0) {
-		fprintf(stderr, "usage: poke vmread|procmem|ptrace <pid> [linger]\n"
+		fprintf(stderr, "usage: poke vmread|procmem|ptrace|perf|watch <pid> [linger]\n"
+				"       poke uprobe <file>\n"
+				"       poke initmod <module> [<decoy>]\n"
 				"       poke idle <socket>\n");
 		return 2;
 	}
@@ -124,6 +238,10 @@ int main(int argc, char **argv)
 		status = do_procmem(pid);
 	} else if (!strcmp(argv[1], "ptrace")) {
 		status = do_ptrace(pid);
+	} else if (!strcmp(argv[1], "perf")) {
+		status = do_perf(pid);
+	} else if (!strcmp(argv[1], "watch")) {
+		status = do_watch(pid);
 	} else {
 		fprintf(stderr, "poke: unknown action: %s\n", argv[1]);
 		return 2;

@@ -19,6 +19,15 @@ File_Version :: struct {
 	ctime_nsec: u32,
 }
 
+// What the kernel side saw of a file at the moment the kernel used it.
+File_Identity :: struct {
+	ino:        u64,
+	size:       u64,
+	// Both 0 if the kernel side could not tell.
+	ctime_sec:  i64,
+	ctime_nsec: u32,
+}
+
 MAX_CACHED_DIGESTS :: 8192
 HASH_BUFFER_SIZE :: 1 << 20
 
@@ -32,12 +41,16 @@ HASH_UNREADABLE :: "unreadable"
 HASH_NOT_A_FILE :: "not a regular file"
 HASH_TOO_LARGE :: "too large"
 HASH_MEMORY_BACKED :: "memory-backed" // lacd does not read memory, so it does not read these
+HASH_CHANGED :: "changed" // not, or no longer, the file that was used
 
 // Returns the SHA-256 of the file `path` leads to, in hex, or the reason
 // there is none. Callers pass /proc links that the kernel resolves to the
 // exact file a process is using, so a renamed, replaced or deleted file
 // cannot be swapped for another one.
-hash_file :: proc(d: ^Daemon, path: cstring) -> (digest: string, problem: string) {
+//
+// Where there is no such link, the caller passes what the kernel side saw of
+// the file as `expected`, and a file that does not match it is not hashed.
+hash_file :: proc(d: ^Daemon, path: cstring, expected: ^File_Identity = nil) -> (digest: string, problem: string) {
 	// What the link leads to is chosen by the process being looked at, and
 	// merely opening a device can have effects. So take a handle that opens
 	// nothing, check that it is an ordinary file, and only then open that
@@ -54,6 +67,15 @@ hash_file :: proc(d: ^Daemon, path: cstring) -> (digest: string, problem: string
 	}
 	if !linux.S_ISREG(st.mode) {
 		return "", HASH_NOT_A_FILE
+	}
+	if expected != nil {
+		if u64(st.ino) != expected.ino || st.size != expected.size {
+			return "", HASH_CHANGED
+		}
+		timed := expected.ctime_sec != 0 || expected.ctime_nsec != 0
+		if timed && (st.ctime.sec != expected.ctime_sec || st.ctime.nsec != expected.ctime_nsec) {
+			return "", HASH_CHANGED
+		}
 	}
 	if st.size > MAX_HASHED_SIZE {
 		return "", HASH_TOO_LARGE
@@ -104,6 +126,15 @@ hash_file :: proc(d: ^Daemon, path: cstring) -> (digest: string, problem: string
 		hash.update(&ctx, d.hash_buffer[:n])
 	}
 	hash.final(&ctx, sum[:])
+
+	// A file that was written to while it was read has no meaningful digest.
+	after: linux.Statx
+	if linux.statx(fd, "", {.EMPTY_PATH}, {.SIZE, .CTIME}, &after) != .NONE {
+		return "", HASH_UNREADABLE
+	}
+	if after.size != st.size || after.ctime.sec != st.ctime.sec || after.ctime.nsec != st.ctime.nsec {
+		return "", HASH_CHANGED
+	}
 
 	if len(d.digests) >= MAX_CACHED_DIGESTS {
 		for _, old in d.digests {

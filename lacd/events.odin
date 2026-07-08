@@ -33,6 +33,22 @@ handle_event :: proc "c" (ctx: rawptr, data: rawptr, size: c.size_t) -> c.int {
 			print_process_event(ev)
 			on_process_event(d, ev)
 		}
+	case .Module:
+		if size >= size_of(Module_Event) {
+			on_module_event(d, (^Module_Event)(data))
+		}
+	case .Bpf_Prog:
+		if size >= size_of(Bpf_Prog_Event) {
+			on_bpf_prog_event(d, (^Bpf_Prog_Event)(data))
+		}
+	case .Kernel_Access:
+		if size >= size_of(Kernel_Access_Event) {
+			on_kernel_access_event(d, (^Kernel_Access_Event)(data))
+		}
+	case .Perf:
+		if size >= size_of(Perf_Event) {
+			on_perf_event(d, (^Perf_Event)(data))
+		}
 	case:
 		// Still printed, so that the sequence stays complete.
 		fmt.printfln(
@@ -50,19 +66,32 @@ on_access_event :: proc(d: ^Daemon, ev: ^Access_Event) {
 	fmt.sbprintf(
 		&b,
 		`{{"type":"event","seq":%d,"ts_boot_ns":%d,"kind":"access_check","access":"%s","mode":%d,` +
-		`"session":%d,"target_tgid":%d,` +
-		`"actor_session":%d,"actor_tgid":%d,"actor_pid":%d,"actor_uid":%d,"actor_start_ns":%d,"actor_comm":`,
+		`"session":%d,"target_tgid":%d,"actor_session":%d,`,
 		ev.seq, ev.ts_boot_ns, "attach" if attach else "read", ev.mode,
-		ev.target_session, ev.target_tgid,
-		ev.actor_session, ev.actor_tgid, ev.actor_pid, ev.actor_uid, ev.actor_start_ns,
+		ev.target_session, ev.target_tgid, ev.actor_session,
 	)
-	write_json_string(&b, ev.actor_comm[:])
-	strings.write_byte(&b, '}')
-	fmt.println(strings.to_string(b))
+	finish_with_actor(&b, &ev.actor)
 
 	if attach {
-		report_actor(d, ev)
+		report_actor(d, &ev.actor)
 	}
+}
+
+// Starts an event record; the fields of its kind follow.
+begin_event :: proc(b: ^strings.Builder, header: ^Event_Header, kind: string) {
+	fmt.sbprintf(b, `{{"type":"event","seq":%d,"ts_boot_ns":%d,"kind":"%s",`, header.seq, header.ts_boot_ns, kind)
+}
+
+// Ends an event record with who caused it, and prints it.
+finish_with_actor :: proc(b: ^strings.Builder, actor: ^Actor) {
+	fmt.sbprintf(
+		b,
+		`"actor_tgid":%d,"actor_pid":%d,"actor_uid":%d,"actor_start_ns":%d,"actor_comm":`,
+		actor.tgid, actor.pid, actor.uid, actor.start_ns,
+	)
+	write_json_string(b, actor.comm[:])
+	strings.write_byte(b, '}')
+	fmt.println(strings.to_string(b^))
 }
 
 on_map_event :: proc(d: ^Daemon, ev: ^Map_Event) {

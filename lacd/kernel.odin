@@ -4,9 +4,13 @@ package main
 // Mirrors bpf/lac_event.h; change both together.
 
 COMM_LEN :: 16
+MODULE_NAME_LEN :: 56
+PROG_NAME_LEN :: 16
+PATH_LEN :: 256
 
 Config :: struct {
-	lacd_tgid: u32,
+	lacd_tgid:   u32,
+	uprobe_type: u32,
 }
 
 Task_Record :: struct {
@@ -17,9 +21,13 @@ Task_Record :: struct {
 }
 
 Event_Kind :: enum u32 {
-	Access   = 1,
-	Exec_Map = 2,
-	Process  = 3,
+	Access        = 1,
+	Exec_Map      = 2,
+	Process       = 3,
+	Module        = 4,
+	Bpf_Prog      = 5,
+	Kernel_Access = 6,
+	Perf          = 7,
 }
 
 Event_Header :: struct {
@@ -29,21 +37,25 @@ Event_Header :: struct {
 	_:          u32,
 }
 
+Actor :: struct {
+	start_ns: u64,
+	exe_ino:  u64,
+	exe_dev:  u32,
+	tgid:     u32,
+	pid:      u32,
+	ppid:     u32,
+	uid:      u32,
+	_:        u32,
+	comm:     [COMM_LEN]u8,
+}
+
 Access_Event :: struct {
 	using header:   Event_Header,
 	target_session: u64,
 	actor_session:  u64,
-	actor_start_ns: u64,
-	actor_exe_ino:  u64,
-	actor_exe_dev:  u32,
 	mode:           u32,
-	actor_tgid:     u32,
-	actor_pid:      u32,
-	actor_ppid:     u32,
-	actor_uid:      u32,
 	target_tgid:    u32,
-	_:              u32,
-	actor_comm:     [COMM_LEN]u8,
+	actor:          Actor,
 }
 
 Map_Flag :: enum u32 {
@@ -77,6 +89,70 @@ Process_Event :: struct {
 	_:            u32,
 }
 
+Module_Flag :: enum u32 {
+	From_File,
+}
+Module_Flags :: bit_set[Module_Flag;u32]
+
+Module_Event :: struct {
+	using header:    Event_Header,
+	actor:           Actor,
+	taints:          u64,
+	file_ino:        u64,
+	file_size:       u64,
+	file_ctime_sec:  i64,
+	flags:           Module_Flags,
+	path_len:        i32,
+	file_ctime_nsec: u32,
+	_:               u32,
+	name:            [MODULE_NAME_LEN]u8,
+	path:            [PATH_LEN]u8,
+}
+
+Bpf_Prog_Event :: struct {
+	using header: Event_Header,
+	actor:        Actor,
+	prog_type:    u32,
+	attach_type:  u32,
+	name:         [PROG_NAME_LEN]u8,
+}
+
+Kernel_Access :: enum u32 {
+	Dev_Mem         = 1,
+	Kcore           = 2,
+	Msr             = 3,
+	Ioport          = 4,
+	Pci_Access      = 5,
+	Kexec           = 6,
+	Unsigned_Module = 7,
+	Kprobes         = 8,
+	Bpf_Read_Kernel = 9,
+	Bpf_Write_User  = 10,
+	Debugger_Read   = 11,
+	Debugger_Write  = 12,
+	Acpi_Tables     = 13,
+	Mmiotrace       = 14,
+}
+
+Kernel_Access_Event :: struct {
+	using header: Event_Header,
+	actor:        Actor,
+	access:       Kernel_Access,
+	_:            u32,
+}
+
+Perf_Event :: struct {
+	using header:   Event_Header,
+	actor:          Actor,
+	target_session: u64,
+	actor_session:  u64,
+	config:         u64,
+	target_tgid:    u32,
+	type:           u32,
+	bp_type:        u32,
+	_:              u32,
+}
+
 Vma_Flag :: enum u32 {
 	Writable,
 	File,
@@ -95,9 +171,14 @@ Vma_Record :: struct {
 
 #assert(size_of(Task_Record) == 24)
 #assert(size_of(Event_Header) == 24)
+#assert(size_of(Actor) == 56)
 #assert(size_of(Access_Event) == 104)
 #assert(size_of(Map_Event) == 48)
 #assert(size_of(Process_Event) == 48)
+#assert(size_of(Module_Event) == 440)
+#assert(size_of(Bpf_Prog_Event) == 104)
+#assert(size_of(Kernel_Access_Event) == 88)
+#assert(size_of(Perf_Event) == 120)
 #assert(size_of(Vma_Record) == 32)
 
 // From include/linux/ptrace.h.

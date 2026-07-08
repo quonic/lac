@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package main
 
-// An actor is a process that asked for attach-level access to a game. The
-// first time one is seen, lacd reports which program it is running, that
-// program's hash, and the same for the processes that started it. All of
-// this is read from /proc, which any user could do; the kernel side only
-// supplies who the actor was.
+// An actor is a process that did something lac reports: asked for
+// attach-level access to a game, aimed a performance event at one, loaded a
+// module or an eBPF program, or opened a way into kernel memory. The first
+// time one is seen, lacd reports which program it is running, that program's
+// hash, and the same for the processes that started it. All of this is read
+// from /proc, which any user could do; the kernel side only supplies who the
+// actor was.
 
 import "core:fmt"
 import "core:os"
@@ -26,8 +28,8 @@ MAX_ANCESTORS :: 4
 // every architecture Linux exposes them on.
 NS_PER_CLOCK_TICK :: 10_000_000
 
-report_actor :: proc(d: ^Daemon, ev: ^Access_Event) {
-	id := Actor_Id{ev.actor_tgid, ev.actor_start_ns}
+report_actor :: proc(d: ^Daemon, actor: ^Actor) {
+	id := Actor_Id{actor.tgid, actor.start_ns}
 	if id in d.actors {
 		return
 	}
@@ -36,18 +38,18 @@ report_actor :: proc(d: ^Daemon, ev: ^Access_Event) {
 	}
 	d.actors[id] = {}
 
-	exe, digest, problem := inspect_executable(d, ev.actor_tgid)
+	exe, digest, problem := inspect_executable(d, actor.tgid)
 	// The actor may have exited and its id been reused while lacd looked.
 	// Only trust what was read if the process is still the same one.
-	_, start_ticks, alive := read_stat(ev.actor_tgid)
-	if !alive || start_ticks != ev.actor_start_ns / NS_PER_CLOCK_TICK {
+	_, start_ticks, alive := read_stat(actor.tgid)
+	if !alive || start_ticks != actor.start_ns / NS_PER_CLOCK_TICK {
 		exe, digest, problem = "", "", HASH_GONE
 	}
 
 	b := strings.builder_make(context.temp_allocator)
-	fmt.sbprintf(&b, `{{"type":"actor","tgid":%d,"start_ns":%d,"comm":`, ev.actor_tgid, ev.actor_start_ns)
-	write_json_string(&b, ev.actor_comm[:])
-	fmt.sbprintf(&b, `,"exe_dev":%d,"exe_ino":%d,"exe":`, ev.actor_exe_dev, ev.actor_exe_ino)
+	fmt.sbprintf(&b, `{{"type":"actor","tgid":%d,"start_ns":%d,"comm":`, actor.tgid, actor.start_ns)
+	write_json_string(&b, actor.comm[:])
+	fmt.sbprintf(&b, `,"exe_dev":%d,"exe_ino":%d,"exe":`, actor.exe_dev, actor.exe_ino)
 	write_json_string_or_null(&b, exe)
 	strings.write_byte(&b, ',')
 	write_json_digest(&b, digest, problem)
@@ -55,7 +57,7 @@ report_actor :: proc(d: ^Daemon, ev: ^Access_Event) {
 	// The kernel recorded the parent, so the chain can be followed even if
 	// the actor itself is gone.
 	strings.write_string(&b, `,"ancestors":[`)
-	pid := ev.actor_ppid
+	pid := actor.ppid
 	for depth := 0; depth < MAX_ANCESTORS && pid > 1; depth += 1 {
 		if depth > 0 {
 			strings.write_byte(&b, ',')

@@ -56,6 +56,11 @@ Daemon :: struct {
 	actors:       map[Actor_Id]struct{},
 	digests:      map[File_Version]string,
 	hash_buffer:  []u8,
+	// Kinds of performance event by the number the kernel gave them.
+	pmus:         map[u32]string,
+	// The taint flags and lockdown mode last printed, and when to look again.
+	kernel_state:    string,
+	state_check_due: i64, // in now_ns() time
 }
 
 main :: proc() {
@@ -111,8 +116,12 @@ main :: proc() {
 	// the same kernel checks that lac reports. Tell the kernel side who lacd
 	// is before anything is attached.
 	config_key: u32 = 0
+	// 0 on a kernel without user-space probes; no kind of event that could
+	// be mistaken for them has that number.
+	uprobe_type, _ := read_pmu_type("uprobe")
 	config := Config {
-		lacd_tgid = u32(linux.getpid()),
+		lacd_tgid   = u32(linux.getpid()),
+		uprobe_type = uprobe_type,
 	}
 	if rc := bpf_map_update_elem(find_map(obj, "lac_config"), &config_key, &config, BPF_ANY); rc < 0 {
 		die_code("write config", rc)
@@ -143,7 +152,11 @@ main :: proc() {
 	watch(&d, linux.Fd(ring_buffer__epoll_fd(d.ring)), TAG_RING)
 	watch(&d, d.listener, TAG_LISTENER)
 
+	// The platform record states the taint flags and lockdown mode as they
+	// are now; later changes are printed as kernel_state records.
 	print_platform()
+	d.kernel_state = strings.clone(kernel_state())
+	d.state_check_due = now_ns(&d) + KERNEL_STATE_INTERVAL
 	{
 		b := strings.builder_make(context.temp_allocator)
 		fmt.sbprintf(&b, `{{"type":"ready","programs":%d,"socket":`, programs)
@@ -154,7 +167,7 @@ main :: proc() {
 
 	ready: [16]linux.EPoll_Event
 	for {
-		count, wait_errno := linux.epoll_wait(d.epoll, raw_data(ready[:]), len(ready), next_snapshot_timeout(&d))
+		count, wait_errno := linux.epoll_wait(d.epoll, raw_data(ready[:]), len(ready), next_timeout(&d))
 		if wait_errno == .EINTR {
 			continue
 		}
@@ -174,8 +187,21 @@ main :: proc() {
 			}
 		}
 		run_due_snapshots(&d)
+		if now_ns(&d) >= d.state_check_due {
+			check_kernel_state(&d)
+		}
 		free_all(context.temp_allocator)
 	}
+}
+
+// Milliseconds until lacd next has something to do without being woken.
+next_timeout :: proc(d: ^Daemon) -> i32 {
+	wait := max(d.state_check_due - now_ns(d), 0)
+	timeout := i32((wait + MILLISECOND - 1) / MILLISECOND)
+	if snapshot := next_snapshot_timeout(d); snapshot >= 0 {
+		timeout = min(timeout, snapshot)
+	}
+	return timeout
 }
 
 // Nanoseconds since lacd started, on a clock that never goes backwards.

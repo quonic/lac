@@ -38,6 +38,8 @@ print_platform :: proc() {
 	write_lockdown(&b)
 	strings.write_string(&b, `,"tainted":`)
 	write_number(&b, "/proc/sys/kernel/tainted")
+	strings.write_string(&b, `,"tainted_modules":`)
+	write_tainted_modules(&b)
 	strings.write_string(&b, `,"tpm_version":`)
 	write_number(&b, "/sys/class/tpm/tpm0/tpm_version_major")
 
@@ -103,6 +105,39 @@ write_number :: proc(b: ^strings.Builder, path: string) {
 		return
 	}
 	fmt.sbprintf(b, "%d", value)
+}
+
+// Writes the loaded modules that carry taint flags, as a JSON array of
+// {"name":...,"taint":...}. The flags are letters: O for a module built
+// outside the kernel tree, E for an unsigned one, P for a proprietary one.
+// This covers modules loaded before lacd started, which it saw no event for.
+write_tainted_modules :: proc(b: ^strings.Builder) {
+	modules, err := os.read_all_directory_by_path("/sys/module", context.temp_allocator)
+	if err != nil {
+		strings.write_string(b, "null")
+		return
+	}
+	strings.write_byte(b, '[')
+	first := true
+	for module in modules {
+		// Parts built into the kernel are listed too, without this file.
+		path := strings.concatenate({"/sys/module/", module.name, "/taint"}, context.temp_allocator)
+		data, read_err := os.read_entire_file(path, context.temp_allocator)
+		taint := strings.trim_space(string(data))
+		if read_err != nil || taint == "" {
+			continue
+		}
+		if !first {
+			strings.write_byte(b, ',')
+		}
+		first = false
+		strings.write_string(b, `{"name":`)
+		write_json_string(b, transmute([]u8)module.name)
+		strings.write_string(b, `,"taint":`)
+		write_json_string(b, transmute([]u8)taint)
+		strings.write_byte(b, '}')
+	}
+	strings.write_byte(b, ']')
 }
 
 // Writes the entries of a variable holding EFI_SIGNATURE_LISTs as a JSON

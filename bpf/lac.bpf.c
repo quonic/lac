@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Kernel side of lac. Report-only: every hook returns the verdict it was
- * given and never denies anything.
+ * Kernel side of lac. Report-only: no hook ever denies anything.
  *
  * This file must not read user memory. Hooks are chosen so that everything
  * reported comes from kernel objects; tools/check-bpf-no-usermem enforces it
@@ -9,6 +8,7 @@
  */
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>
+#include <bpf/bpf_core_read.h>
 #include <bpf/bpf_tracing.h>
 #include "lac_event.h"
 
@@ -50,6 +50,36 @@ struct {
 	__uint(type, BPF_MAP_TYPE_RINGBUF);
 	__uint(max_entries, 1 << 20);
 } events SEC(".maps");
+
+/* Which process has already been reported for which kernel interface. */
+struct kernel_access_key {
+	__u32 tgid;
+	__u32 access;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 4096);
+	__type(key, struct kernel_access_key);
+	__type(value, __u64); /* the process's start time */
+} kernel_access_seen SEC(".maps");
+
+/* The file a thread has handed to the kernel as a module; see lac_module_load. */
+struct module_file {
+	__u64 ino;
+	__u64 size;
+	__s64 ctime_sec;
+	__s32 path_len;
+	__u32 ctime_nsec;
+	char path[LAC_PATH_LEN];
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 64);
+	__type(key, __u64); /* pid_tgid */
+	__type(value, struct module_file);
+} module_files SEC(".maps");
 
 static __u64 next_seq;
 
@@ -99,6 +129,29 @@ static __always_inline void *reserve_event(__u32 kind, __u64 size)
 	header->kind = kind;
 	header->pad = 0;
 	return header;
+}
+
+/* Describes the calling process. */
+static __always_inline void fill_actor(struct lac_actor *actor)
+{
+	struct task_struct *task = bpf_get_current_task_btf();
+	__u64 pid_tgid = bpf_get_current_pid_tgid();
+	struct mm_struct *mm = task->mm;
+	struct file *exe = mm ? mm->exe_file : NULL;
+
+	actor->start_ns = task->group_leader->start_boottime;
+	actor->exe_ino = 0;
+	actor->exe_dev = 0;
+	if (exe) {
+		actor->exe_ino = exe->f_inode->i_ino;
+		actor->exe_dev = exe->f_inode->i_sb->s_dev;
+	}
+	actor->tgid = pid_tgid >> 32;
+	actor->pid = (__u32)pid_tgid;
+	actor->ppid = task->real_parent->tgid;
+	actor->uid = (__u32)bpf_get_current_uid_gid();
+	actor->pad = 0;
+	bpf_get_current_comm(actor->comm, sizeof(actor->comm));
 }
 
 static __always_inline void process_event(__u64 session, __u32 change,
@@ -185,42 +238,21 @@ int BPF_PROG(lac_ptrace_access_check, struct task_struct *child,
 	     unsigned int mode, int ret)
 {
 	__u64 target_session = session_of(child);
-	struct task_struct *actor;
 	struct lac_access_event *ev;
-	struct mm_struct *mm;
-	struct file *exe;
-	__u64 pid_tgid;
 
 	if (!target_session)
 		return ret;
-	pid_tgid = bpf_get_current_pid_tgid();
-	if (is_lacd(pid_tgid >> 32))
+	if (is_lacd(bpf_get_current_pid_tgid() >> 32))
 		return ret;
 
 	ev = reserve_event(LAC_EVENT_ACCESS, sizeof(*ev));
 	if (!ev)
 		return ret;
-
-	actor = bpf_get_current_task_btf();
 	ev->target_session = target_session;
-	ev->actor_session = session_of(actor);
-	ev->actor_start_ns = actor->group_leader->start_boottime;
-	ev->actor_exe_ino = 0;
-	ev->actor_exe_dev = 0;
-	mm = actor->mm;
-	exe = mm ? mm->exe_file : NULL;
-	if (exe) {
-		ev->actor_exe_ino = exe->f_inode->i_ino;
-		ev->actor_exe_dev = exe->f_inode->i_sb->s_dev;
-	}
+	ev->actor_session = session_of(bpf_get_current_task_btf());
 	ev->mode = mode;
-	ev->actor_tgid = pid_tgid >> 32;
-	ev->actor_pid = (__u32)pid_tgid;
-	ev->actor_ppid = actor->real_parent->tgid;
-	ev->actor_uid = (__u32)bpf_get_current_uid_gid();
 	ev->target_tgid = child->tgid;
-	ev->pad = 0;
-	bpf_get_current_comm(ev->actor_comm, sizeof(ev->actor_comm));
+	fill_actor(&ev->actor);
 	bpf_ringbuf_submit(ev, 0);
 
 	return ret;
@@ -308,6 +340,251 @@ int BPF_PROG(lac_file_mprotect, struct vm_area_struct *vma,
 	if (prot & PROT_WRITE)
 		map_flags |= LAC_MAP_WRITABLE;
 	exec_map_event(map_flags);
+	return ret;
+}
+
+/*
+ * A performance-monitoring event aimed at a game: sampling it, counting in
+ * it, or a hardware breakpoint on its memory. A process with CAP_PERFMON
+ * gets these without the access check that lac_ptrace_access_check sees.
+ *
+ * User-space probes are reported whatever they are aimed at, because a probe
+ * is placed on a file and then fires in every process that runs it.
+ */
+SEC("lsm/perf_event_alloc")
+int BPF_PROG(lac_perf_event_alloc, struct perf_event *event, int ret)
+{
+	struct task_struct *target = event->hw.target;
+	__u32 type = event->attr.type;
+	struct lac_perf_event *ev;
+	struct lac_config *cfg;
+	__u64 target_session = 0;
+	__u32 target_tgid = 0;
+	__u32 key = 0;
+
+	if (target) {
+		target_session = session_of(target);
+		if (target_session)
+			target_tgid = target->tgid;
+	}
+	if (!target_session) {
+		cfg = bpf_map_lookup_elem(&lac_config, &key);
+		if (!cfg || !cfg->uprobe_type || cfg->uprobe_type != type)
+			return ret;
+	}
+	if (is_lacd(bpf_get_current_pid_tgid() >> 32))
+		return ret;
+
+	ev = reserve_event(LAC_EVENT_PERF, sizeof(*ev));
+	if (!ev)
+		return ret;
+	fill_actor(&ev->actor);
+	ev->target_session = target_session;
+	ev->actor_session = session_of(bpf_get_current_task_btf());
+	ev->config = event->attr.config;
+	ev->target_tgid = target_tgid;
+	ev->type = type;
+	ev->bp_type = type == PERF_TYPE_BREAKPOINT ? event->attr.bp_type : 0;
+	ev->pad = 0;
+	bpf_ringbuf_submit(ev, 0);
+	return ret;
+}
+
+/*
+ * A file being read by the kernel as a module. The module's name is not
+ * known yet, so this only remembers the file for lac_module_load, which runs
+ * in the same thread once the module has been accepted.
+ */
+SEC("lsm/kernel_read_file")
+int BPF_PROG(lac_kernel_read_file, struct file *file,
+	     enum kernel_read_file_id id, bool contents, int ret)
+{
+	__u64 pid_tgid = bpf_get_current_pid_tgid();
+	struct module_file remembered = {};
+	struct inode *inode;
+	bool is_module;
+
+	is_module = id == bpf_core_enum_value(enum kernel_read_file_id, READING_MODULE);
+	if (bpf_core_enum_value_exists(enum kernel_read_file_id, READING_MODULE_COMPRESSED) &&
+	    id == bpf_core_enum_value(enum kernel_read_file_id, READING_MODULE_COMPRESSED))
+		is_module = true;
+	if (!is_module)
+		return ret;
+
+	inode = file->f_inode;
+	remembered.ino = inode->i_ino;
+	remembered.size = inode->i_size;
+	/*
+	 * The change time lets lacd tell whether the file it hashes later is
+	 * still what the kernel read. Kernels before 6.11 keep it elsewhere;
+	 * there it stays 0 and lacd compares the rest. The top bits of the
+	 * nanoseconds are flags on newer kernels.
+	 */
+	if (bpf_core_field_exists(inode->i_ctime_sec)) {
+		remembered.ctime_sec = inode->i_ctime_sec;
+		remembered.ctime_nsec = inode->i_ctime_nsec & 0x3fffffff;
+	}
+	remembered.path_len = bpf_d_path(&file->f_path, remembered.path,
+					 sizeof(remembered.path));
+	bpf_map_update_elem(&module_files, &pid_tgid, &remembered, BPF_ANY);
+	return ret;
+}
+
+/*
+ * A module being loaded from memory instead of from a file. Forget any file
+ * this thread offered before: a load that failed after the file was read
+ * must not lend its file to the module that follows.
+ */
+SEC("lsm/kernel_load_data")
+int BPF_PROG(lac_kernel_load_data, enum kernel_load_data_id id, bool contents,
+	     int ret)
+{
+	__u64 pid_tgid = bpf_get_current_pid_tgid();
+
+	if (id == bpf_core_enum_value(enum kernel_load_data_id, LOADING_MODULE))
+		bpf_map_delete_elem(&module_files, &pid_tgid);
+	return ret;
+}
+
+/* A module passed the kernel's checks and is about to be initialised. */
+SEC("tp_btf/module_load")
+int BPF_PROG(lac_module_load, struct module *mod)
+{
+	__u64 pid_tgid = bpf_get_current_pid_tgid();
+	struct lac_module_event *ev;
+	struct module_file *file;
+
+	ev = reserve_event(LAC_EVENT_MODULE, sizeof(*ev));
+	if (!ev)
+		return 0;
+	fill_actor(&ev->actor);
+	ev->taints = mod->taints;
+	ev->file_ino = 0;
+	ev->file_size = 0;
+	ev->file_ctime_sec = 0;
+	ev->flags = 0;
+	ev->path_len = 0;
+	ev->file_ctime_nsec = 0;
+	ev->pad = 0;
+	__builtin_memcpy(ev->name, mod->name, sizeof(ev->name));
+	__builtin_memset(ev->path, 0, sizeof(ev->path));
+
+	file = bpf_map_lookup_elem(&module_files, &pid_tgid);
+	if (file) {
+		ev->flags |= LAC_MODULE_FROM_FILE;
+		ev->file_ino = file->ino;
+		ev->file_size = file->size;
+		ev->file_ctime_sec = file->ctime_sec;
+		ev->file_ctime_nsec = file->ctime_nsec;
+		ev->path_len = file->path_len;
+		__builtin_memcpy(ev->path, file->path, sizeof(ev->path));
+		bpf_map_delete_elem(&module_files, &pid_tgid);
+	}
+	bpf_ringbuf_submit(ev, 0);
+	return 0;
+}
+
+/*
+ * An eBPF program being loaded. Programs can read the memory of any process,
+ * so what else is loaded matters as much as which modules are.
+ *
+ * Returns 0 instead of the verdict it was given, unlike the other hooks:
+ * the kernel has added arguments to this hook over time, so where the
+ * verdict sits is not fixed. It is always 0 by the time a program runs.
+ */
+SEC("lsm/bpf_prog_load")
+int BPF_PROG(lac_bpf_prog_load, struct bpf_prog *prog, union bpf_attr *attr)
+{
+	struct lac_bpf_prog_event *ev;
+
+	if (is_lacd(bpf_get_current_pid_tgid() >> 32))
+		return 0;
+
+	ev = reserve_event(LAC_EVENT_BPF_PROG, sizeof(*ev));
+	if (!ev)
+		return 0;
+	fill_actor(&ev->actor);
+	ev->prog_type = attr->prog_type;
+	ev->attach_type = attr->expected_attach_type;
+	__builtin_memcpy(ev->name, attr->prog_name, sizeof(ev->name));
+	bpf_ringbuf_submit(ev, 0);
+	return 0;
+}
+
+/* The kernel's number for a lockdown reason on the running kernel. */
+#define LOCKDOWN(reason) bpf_core_enum_value(enum lockdown_reason, reason)
+
+static __always_inline __u32 kernel_access_of(enum lockdown_reason what)
+{
+	if (what == LOCKDOWN(LOCKDOWN_DEV_MEM))
+		return LAC_KERNEL_DEV_MEM;
+	if (what == LOCKDOWN(LOCKDOWN_KCORE))
+		return LAC_KERNEL_KCORE;
+	if (what == LOCKDOWN(LOCKDOWN_MSR))
+		return LAC_KERNEL_MSR;
+	if (what == LOCKDOWN(LOCKDOWN_IOPORT))
+		return LAC_KERNEL_IOPORT;
+	if (what == LOCKDOWN(LOCKDOWN_PCI_ACCESS))
+		return LAC_KERNEL_PCI_ACCESS;
+	if (what == LOCKDOWN(LOCKDOWN_KEXEC))
+		return LAC_KERNEL_KEXEC;
+	if (what == LOCKDOWN(LOCKDOWN_MODULE_SIGNATURE))
+		return LAC_KERNEL_UNSIGNED_MODULE;
+	if (what == LOCKDOWN(LOCKDOWN_KPROBES))
+		return LAC_KERNEL_KPROBES;
+	if (what == LOCKDOWN(LOCKDOWN_BPF_READ_KERNEL))
+		return LAC_KERNEL_BPF_READ_KERNEL;
+	if (what == LOCKDOWN(LOCKDOWN_BPF_WRITE_USER))
+		return LAC_KERNEL_BPF_WRITE_USER;
+	if (what == LOCKDOWN(LOCKDOWN_DBG_READ_KERNEL))
+		return LAC_KERNEL_DEBUGGER_READ;
+	if (what == LOCKDOWN(LOCKDOWN_DBG_WRITE_KERNEL))
+		return LAC_KERNEL_DEBUGGER_WRITE;
+	if (what == LOCKDOWN(LOCKDOWN_ACPI_TABLES))
+		return LAC_KERNEL_ACPI_TABLES;
+	if (what == LOCKDOWN(LOCKDOWN_MMIOTRACE))
+		return LAC_KERNEL_MMIOTRACE;
+	return 0;
+}
+
+/*
+ * The kernel asks this before every operation that kernel lockdown can
+ * forbid, whether or not lockdown is on. The lockdown module is asked first,
+ * so this only runs for operations it let through. It is the kernel's own
+ * list of ways to reach kernel or physical memory, which makes it one place
+ * to see /dev/mem, /proc/kcore, MSR writes, raw port and PCI access, and
+ * kexec. The rest of that list (debugfs, tracefs and so on) is ignored.
+ */
+SEC("lsm/locked_down")
+int BPF_PROG(lac_locked_down, enum lockdown_reason what, int ret)
+{
+	struct lac_kernel_access_event *ev;
+	struct kernel_access_key key = {};
+	struct task_struct *task;
+	__u64 start_ns;
+	__u64 *seen;
+
+	key.access = kernel_access_of(what);
+	if (!key.access)
+		return ret;
+	key.tgid = bpf_get_current_pid_tgid() >> 32;
+	if (is_lacd(key.tgid))
+		return ret;
+
+	task = bpf_get_current_task_btf();
+	start_ns = task->group_leader->start_boottime;
+	seen = bpf_map_lookup_elem(&kernel_access_seen, &key);
+	if (seen && *seen == start_ns)
+		return ret;
+	bpf_map_update_elem(&kernel_access_seen, &key, &start_ns, BPF_ANY);
+
+	ev = reserve_event(LAC_EVENT_KERNEL_ACCESS, sizeof(*ev));
+	if (!ev)
+		return ret;
+	fill_actor(&ev->actor);
+	ev->access = key.access;
+	ev->pad = 0;
+	bpf_ringbuf_submit(ev, 0);
 	return ret;
 }
 
