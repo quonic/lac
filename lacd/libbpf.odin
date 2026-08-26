@@ -39,6 +39,18 @@ Bpf_Iter_Attach_Opts :: struct {
 	link_info_len: u32,
 }
 
+// The start of `struct bpf_prog_info` and of `struct bpf_link_info`, which
+// both begin with a type and an id; only a link has `prog_id`. The kernel
+// fills in as much as it has and accepts a longer struct if the rest is zero.
+Bpf_Info :: struct {
+	type:    u32,
+	id:      u32,
+	prog_id: u32,
+	_:       [500]u8,
+}
+
+BPF_PROG_TYPE_SOCKET_FILTER :: 1
+
 Ring_Buffer_Sample_Fn :: #type proc "c" (ctx: rawptr, data: rawptr, size: c.size_t) -> c.int
 
 BPF_ANY :: 0
@@ -56,6 +68,10 @@ foreign libbpf {
 	bpf_object__find_map_fd_by_name :: proc(obj: ^Bpf_Object, name: cstring) -> c.int ---
 
 	bpf_program__name :: proc(prog: ^Bpf_Program) -> cstring ---
+	bpf_program__fd :: proc(prog: ^Bpf_Program) -> c.int ---
+	bpf_prog_get_info_by_fd :: proc(prog_fd: c.int, info: ^Bpf_Info, info_len: ^u32) -> c.int ---
+	bpf_link_get_info_by_fd :: proc(link_fd: c.int, info: ^Bpf_Info, info_len: ^u32) -> c.int ---
+	bpf_prog_load :: proc(prog_type: c.int, name: cstring, license: cstring, insns: rawptr, insn_cnt: c.size_t, opts: rawptr) -> c.int ---
 	bpf_program__attach :: proc(prog: ^Bpf_Program) -> ^Bpf_Link ---
 	bpf_program__attach_iter :: proc(prog: ^Bpf_Program, opts: ^Bpf_Iter_Attach_Opts) -> ^Bpf_Link ---
 

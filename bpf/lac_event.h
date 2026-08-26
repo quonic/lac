@@ -24,7 +24,7 @@ struct lac_config {
 
 /* Per-task record marking a task as part of a registered game. */
 struct lac_task {
-	/* Never 0: lacd numbers sessions from 1. */
+	/* Never 0. Session 1 is lacd itself; games are numbered from 2. */
 	__u64 session;
 	/* Rate limit for mapping events; only used on a thread-group leader. */
 	__u64 last_map_event_ns;
@@ -45,6 +45,7 @@ enum lac_event_kind {
 	LAC_EVENT_BPF_PROG = 5,
 	LAC_EVENT_KERNEL_ACCESS = 6,
 	LAC_EVENT_PERF = 7,
+	LAC_EVENT_MODULE_FREE = 8,
 };
 
 /* Starts every record in the ring buffer. */
@@ -212,6 +213,48 @@ struct lac_perf_event {
 	__u32 pad;
 };
 
+/* A kernel module was removed, or its loading failed after it was reported. */
+struct lac_module_free_event {
+	struct lac_event_header header;
+	struct lac_actor actor;
+	char name[LAC_MODULE_NAME_LEN];
+};
+
+/*
+ * Indexes into the `counters` map, which lacd reads to check on the kernel
+ * side. The hook counters only count calls made by lacd itself: lacd does
+ * something that must reach each hook and then looks whether it did.
+ */
+enum lac_counter {
+	/* Events that found the buffer full. */
+	LAC_COUNTER_DROPPED = 0,
+	LAC_COUNTER_PTRACE_ACCESS_CHECK = 1,
+	LAC_COUNTER_MMAP_FILE = 2,
+	LAC_COUNTER_FILE_MPROTECT = 3,
+	LAC_COUNTER_PERF_EVENT_ALLOC = 4,
+	LAC_COUNTER_BPF_PROG_LOAD = 5,
+	LAC_COUNTER_COUNT = 6,
+};
+
+/* One process, as written by the lac_dump_tasks iterator. */
+struct lac_task_record {
+	__u64 start_ns;
+	/* 0 if the process is not part of a session. */
+	__u64 session;
+	__u32 tgid;
+	__u32 pad;
+};
+
+/* One loaded eBPF program, as written by the lac_dump_bpf_progs iterator. */
+struct lac_prog_record {
+	__u64 load_time_ns;
+	__u32 id;
+	__u32 prog_type;
+	__u32 attach_type;
+	__u32 uid;
+	char name[LAC_PROG_NAME_LEN];
+};
+
 #define LAC_VMA_WRITABLE 0x1
 #define LAC_VMA_FILE     0x2
 /* The file has no name left in any directory. */
@@ -242,6 +285,9 @@ _Static_assert(sizeof(struct lac_perf_event) == 120, "lac_perf_event layout chan
 _Static_assert(sizeof(struct lac_access_event) == 104, "lac_access_event layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_map_event) == 48, "lac_map_event layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_process_event) == 48, "lac_process_event layout changed; update lacd/kernel.odin");
+_Static_assert(sizeof(struct lac_module_free_event) == 136, "lac_module_free_event layout changed; update lacd/kernel.odin");
+_Static_assert(sizeof(struct lac_task_record) == 24, "lac_task_record layout changed; update lacd/kernel.odin");
+_Static_assert(sizeof(struct lac_prog_record) == 40, "lac_prog_record layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_vma_record) == 32, "lac_vma_record layout changed; update lacd/kernel.odin");
 
 #endif

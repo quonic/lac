@@ -136,35 +136,7 @@ snapshot :: proc(d: ^Daemon, tgid: u32, p: ^Process) {
 	info := Bpf_Iter_Task_Info {
 		tid = tgid,
 	}
-	opts := Bpf_Iter_Attach_Opts {
-		sz            = size_of(Bpf_Iter_Attach_Opts),
-		link_info     = &info,
-		link_info_len = size_of(info),
-	}
-	link := bpf_program__attach_iter(d.vma_iterator, &opts)
-	if link == nil {
-		return
-	}
-	defer bpf_link__destroy(link)
-	iter_fd := bpf_iter_create(bpf_link__fd(link))
-	if iter_fd < 0 {
-		return
-	}
-	fd := linux.Fd(iter_fd)
-	defer linux.close(fd)
-
-	data := make([dynamic]u8, context.temp_allocator)
-	chunk: [8192]u8
-	for {
-		n, errno := linux.read(fd, chunk[:])
-		if errno == .EINTR || errno == .EAGAIN {
-			continue
-		}
-		if errno != .NONE || n == 0 {
-			break
-		}
-		append(&data, ..chunk[:n])
-	}
+	data, _ := read_iterator(d.vma_iterator, &info)
 	// A live process has at least its own program mapped; nothing at all
 	// means it is gone.
 	if len(data) < size_of(Vma_Record) {
@@ -229,4 +201,45 @@ report_mapping :: proc(d: ^Daemon, tgid: u32, session: u64, record: ^Vma_Record)
 	write_json_digest(&b, digest, problem)
 	strings.write_byte(&b, '}')
 	fmt.println(strings.to_string(b))
+}
+
+// Runs one of the kernel side's iterator programs and returns everything it
+// wrote. `task` narrows a task iterator to one process. The result lasts
+// until the temporary allocator is next emptied.
+read_iterator :: proc(prog: ^Bpf_Program, task: ^Bpf_Iter_Task_Info = nil) -> (data: []u8, ok: bool) {
+	opts := Bpf_Iter_Attach_Opts {
+		sz = size_of(Bpf_Iter_Attach_Opts),
+	}
+	if task != nil {
+		opts.link_info = task
+		opts.link_info_len = size_of(task^)
+	}
+	link := bpf_program__attach_iter(prog, &opts)
+	if link == nil {
+		return nil, false
+	}
+	defer bpf_link__destroy(link)
+	iter_fd := bpf_iter_create(bpf_link__fd(link))
+	if iter_fd < 0 {
+		return nil, false
+	}
+	fd := linux.Fd(iter_fd)
+	defer linux.close(fd)
+
+	buffer := make([dynamic]u8, context.temp_allocator)
+	chunk: [8192]u8
+	for {
+		n, errno := linux.read(fd, chunk[:])
+		if errno == .EINTR || errno == .EAGAIN {
+			continue
+		}
+		if errno != .NONE {
+			return nil, false
+		}
+		if n == 0 {
+			break
+		}
+		append(&buffer, ..chunk[:n])
+	}
+	return buffer[:], true
 }

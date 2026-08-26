@@ -30,6 +30,13 @@ whole machine and from the moment it starts:
   `/dev/mem`;
 - changes to the kernel's taint flags and lockdown mode.
 
+And it checks what it is told:
+
+- that the processes and modules the kernel side sees are the ones `/proc`
+  and `/sys` list;
+- that its own hooks are still attached and still run;
+- and it prints a heartbeat, so that silence can be told from being stopped.
+
 Reports are printed locally; nothing is signed or sent anywhere yet.
 
 ## Layout
@@ -38,6 +45,7 @@ Reports are printed locally; nothing is signed or sent anywhere yet.
 |---|---|---|
 | `bpf/` | Kernel-side eBPF programs (C) | GPL-2.0-only |
 | `lacd/` | Daemon that loads them and prints records (Odin) | AGPL-3.0-or-later |
+| `lacd/crosscheck/` | The comparisons between lists, with unit tests | AGPL-3.0-or-later |
 | `client/` | Library a game builds in to register itself (C) | MPL-2.0 |
 | `tests/fixtures/` | A stand-in game and a stand-in cheat, for the tests | AGPL-3.0-or-later |
 | `tests/vm/`, `tools/vmtest` | End-to-end tests that run in a VM | AGPL-3.0-or-later |
@@ -74,7 +82,9 @@ make
 make vm-test
 ```
 
-This boots the host's kernel in a throwaway guest, runs `tests/vm/guest.sh` as
+`make` also runs the unit tests of `lacd/crosscheck`, which need no VM.
+
+`make vm-test` boots the host's kernel in a throwaway guest, runs `tests/vm/guest.sh` as
 root inside it, and exits 0 only if every test passed. The guest sees the host
 filesystem read-only under a discarded overlay. Output is one `ok` / `not ok`
 line per test, ending in `LAC_VM_RESULT=pass` or `fail`; the full log is kept
@@ -93,8 +103,11 @@ The daemon needs root. It listens on `/run/lac/lacd.sock` unless told
 otherwise:
 
 ```sh
-build/lacd [--socket <path>]
+build/lacd [--socket <path>] [--heartbeat <seconds>]
 ```
+
+`--heartbeat` sets how often lacd checks on itself and prints a heartbeat;
+the default is 10 seconds.
 
 A game registers with one call from `client/lac_client.h`:
 
@@ -107,6 +120,9 @@ The kernel tells lacd which process is on the other end of the socket, so a
 process can only register itself. Registration covers the process, its
 threads, and every process it starts afterwards, until they exit.
 
+lacd registers itself as session 1 when it starts, so that a process reaching
+into lacd is reported the same way. Games are numbered from 2.
+
 On the wire, registration is one packet each way on a `SOCK_SEQPACKET` unix
 socket: `register`, answered by `ok <session id>` or `error <reason>`.
 
@@ -117,14 +133,18 @@ lacd prints one JSON object per line.
 | `type` | When | Notable fields |
 |---|---|---|
 | `platform` | At startup | See below |
+| `existing_bpf_prog` | At startup, once for each eBPF program already loaded | `id`, `prog_type`, `name`, `uid`, `loaded_boot_ns` |
+| `existing_bpf_progs` | At startup, after those | `listed`, `count` |
 | `ready` | Hooks attached and socket open | `programs`, `socket` |
-| `session` | A game registered | `session`, `tgid`, `uid` |
+| `session` | lacd started, or a game registered | `session`, `tgid`, `uid`, `role` (`lacd` or `game`) |
 | `event` | The kernel side saw something | `seq`, `kind`, and the fields of that kind |
 | `actor` | A process first did something from the list below | `exe`, `sha256`, `ancestors` |
 | `mapping` | A file is newly mapped as executable in a game process | `path`, `sha256`, `deleted`, `memory_backed` |
 | `anon_exec` | A game process's executable memory without a file changed | `regions`, `bytes`, `writable_regions` |
 | `module` | After a `module_load` event | `name`, `path`, `sha256` |
 | `kernel_state` | The taint flags or the lockdown mode changed | `tainted`, `lockdown` |
+| `heartbeat` | At startup and at every interval | See below |
+| `mismatch` | Two lists of the same thing keep disagreeing | `check`, `problem`, and `tgid` or `name` |
 
 Events come straight from the kernel side and carry a sequence number that is
 assigned before the event is queued, so a gap in `seq` means events were
@@ -137,6 +157,7 @@ dropped. Their `kind` is one of:
 | `process` | A process joined the session, switched programs, or ended | `change` (`fork`, `exec` or `exit`), `tgid`, `parent_tgid` |
 | `perf` | A performance event was opened on a game process, or a user-space probe was placed anywhere | `session`, `target_tgid`, `pmu`, `config`, `bp_type`, `actor_*` |
 | `module_load` | A kernel module was loaded | `name`, `taints`, `from_file`, `path`, `actor_*` |
+| `module_free` | A kernel module was removed | `name`, `actor_*` |
 | `bpf_prog` | An eBPF program was loaded | `prog_type`, `attach_type`, `name`, `actor_*` |
 | `kernel_access` | A process opened a way into kernel or physical memory | `access`, `actor_*` |
 
@@ -180,6 +201,48 @@ programs as a matter of routine.
   exists to forbid; one event is sent per process per kind.
   `unsigned_module` means the kernel accepted a module without a valid
   signature.
+
+### Heartbeats
+
+```json
+{"type":"heartbeat","count":6,"uptime_ns":5072843346,"last_seq":42,"dropped":0,
+ "hooks_checked":5,"hooks_silent":[],"links_checked":13,"links_lost":[],
+ "processes_checked":true,"modules_checked":true,"mismatches":0}
+```
+
+| Field | Meaning |
+|---|---|
+| `count` | Goes up by one each time; a missing number means a missing record |
+| `last_seq` | `seq` of the last event lacd printed, so events cut off the end show |
+| `dropped` | Events the kernel side could not queue, since lacd started |
+| `hooks_silent` | Hooks that did not notice lacd setting them off |
+| `links_lost` | Programs that are no longer attached the way lacd attached them |
+| `processes_checked`, `modules_checked` | False if lacd could not get the lists to compare |
+| `mismatches` | `mismatch` records printed so far |
+
+Before each heartbeat lacd does something harmless that must reach a hook,
+such as mapping a page nothing can use, and asks the kernel side whether its
+program ran. Five of the thirteen hooks can be set off this way:
+`ptrace_access_check`, `mmap_file`, `file_mprotect`, `perf_event_alloc` and
+`bpf_prog_load`. The rest would need a process to be started or a module to
+be loaded, and are only covered by `links_lost`.
+
+### Mismatches
+
+Which processes and modules exist is something any user can read, so lacd
+does not report it. It reports when what users can read does not match what
+the kernel side sees:
+
+| `check` | `problem` | Meaning |
+|---|---|---|
+| `process` | `not_in_proc` | The kernel side lists a process that `/proc` does not; `reachable` says whether `/proc/<tgid>` can still be opened by number |
+| `process` | `not_in_kernel_list` | `/proc` lists a process that the kernel side does not |
+| `module` | `not_in_proc_modules` | A module under `/sys/module` has no line in `/proc/modules` |
+| `module` | `not_in_sysfs` | The other way round |
+| `module` | `loaded_but_unlisted` | lac saw the module loaded and never removed, and neither lists it |
+
+The lists cannot be read at one instant, so a disagreement is only reported
+once it has been found at two heartbeats in a row. Each one is reported once.
 
 ### What lacd looks at
 
@@ -249,8 +312,13 @@ holds a key the owner enrolled.
   but no `mapping` record.
 - Changing the pages of a file that is already mapped is not detected.
 - Events about the kernel start when lacd does. Modules loaded earlier appear
-  only in `tainted_modules`, and only if they carry a taint flag; eBPF
-  programs loaded earlier are not listed at all.
+  only in `tainted_modules`, and only if they carry a taint flag, and are
+  compared between `/proc/modules` and `/sys/module` only.
+- The checks lacd runs on itself and on the lists run on the machine being
+  judged. They catch lists that were made to disagree and hooks that stopped
+  working; whoever controls the kernel can make everything agree. Nothing
+  outside the machine checks that heartbeats keep coming yet.
+- A `mismatch` takes two heartbeats to be reported, so 20 seconds by default.
 - A performance event opened on a whole CPU instead of on a process observes
   the game too, and is not reported.
 - User-space probes created through tracefs are not reported. Probes attached

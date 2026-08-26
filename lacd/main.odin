@@ -13,6 +13,8 @@ import "core:sys/linux"
 import "core:sys/posix"
 import "core:time"
 
+import "crosscheck"
+
 BPF_OBJECT := #load("../build/lac.bpf.o")
 
 // Also LAC_DEFAULT_SOCKET in client/lac_client.h.
@@ -61,10 +63,35 @@ Daemon :: struct {
 	// The taint flags and lockdown mode last printed, and when to look again.
 	kernel_state:    string,
 	state_check_due: i64, // in now_ns() time
+
+	// For lacd's checks on itself; see selfcheck.odin.
+	attached:           [dynamic]Attached,
+	counters_fd:        c.int,
+	canary_page:        rawptr,
+	heartbeat_interval: i64,
+	heartbeat_due:      i64, // in now_ns() time
+	heartbeats:         u64,
+	last_seq:           u64,
+	seen_events:        bool,
+
+	// For comparing the kernel's lists with each other; see consistency.odin.
+	task_iterator:     ^Bpf_Program,
+	prog_iterator:     ^Bpf_Program,
+	own_programs:      map[u32]struct{},
+	// Modules seen being loaded and not removed since.
+	loaded_modules:    map[string]struct{},
+	// What the last comparison found, to see whether it lasts.
+	unlisted_tasks:    [dynamic]crosscheck.Task,
+	unknown_tasks:     [dynamic]crosscheck.Task,
+	module_mismatches: [dynamic]crosscheck.Module_Mismatch,
+	// Mismatch records already printed, and how many there were.
+	reported:          map[string]struct{},
+	mismatches:        u64,
 }
 
 main :: proc() {
 	socket_path := DEFAULT_SOCKET
+	heartbeat_seconds: i64 = DEFAULT_HEARTBEAT_SECONDS
 
 	args := os.args[1:]
 	for i := 0; i < len(args); i += 1 {
@@ -78,6 +105,15 @@ main :: proc() {
 				usage()
 			}
 			socket_path = args[i]
+		case "--heartbeat":
+			i += 1
+			if i >= len(args) {
+				usage()
+			}
+			ok: bool
+			if heartbeat_seconds, ok = parse_heartbeat(args[i]); !ok {
+				usage()
+			}
 		case:
 			usage()
 		}
@@ -85,7 +121,8 @@ main :: proc() {
 
 	d: Daemon
 	d.started = time.tick_now()
-	d.next_session = 1
+	d.next_session = LACD_SESSION + 1
+	d.heartbeat_interval = heartbeat_seconds * 1000 * MILLISECOND
 	for &fd in d.clients {
 		fd = -1
 	}
@@ -103,10 +140,10 @@ main :: proc() {
 	}
 
 	d.tasks_fd = find_map(obj, "protected_tasks")
-	d.vma_iterator = bpf_object__find_program_by_name(obj, "lac_dump_exec_vmas")
-	if d.vma_iterator == nil {
-		die_errno("find program lac_dump_exec_vmas")
-	}
+	d.counters_fd = find_map(obj, "counters")
+	d.vma_iterator = find_program(obj, "lac_dump_exec_vmas")
+	d.task_iterator = find_program(obj, "lac_dump_tasks")
+	d.prog_iterator = find_program(obj, "lac_dump_bpf_progs")
 	d.ring = ring_buffer__new(find_map(obj, "events"), handle_event, &d, nil)
 	if d.ring == nil {
 		die_errno("open ring buffer")
@@ -128,17 +165,19 @@ main :: proc() {
 	}
 
 	// The links stay open until the process exits; the kernel detaches then.
-	// The iterator is attached per use, in snapshot().
-	programs := 0
+	// The iterators are attached per use.
 	for prog := bpf_object__next_program(obj, nil); prog != nil; prog = bpf_object__next_program(obj, prog) {
-		if prog == d.vma_iterator {
+		d.own_programs[program_id(prog)] = {}
+		if prog == d.vma_iterator || prog == d.task_iterator || prog == d.prog_iterator {
 			continue
 		}
-		if bpf_program__attach(prog) == nil {
+		link := bpf_program__attach(prog)
+		if link == nil {
 			die_errno(fmt.tprintf("attach %s", bpf_program__name(prog)))
 		}
-		programs += 1
+		remember_link(&d, prog, link)
 	}
+	programs := len(d.attached)
 
 	// Listen only once the hooks are attached, so a game is never told it is
 	// registered while nothing is watching.
@@ -157,6 +196,7 @@ main :: proc() {
 	print_platform()
 	d.kernel_state = strings.clone(kernel_state())
 	d.state_check_due = now_ns(&d) + KERNEL_STATE_INTERVAL
+	print_existing_bpf_progs(&d)
 	{
 		b := strings.builder_make(context.temp_allocator)
 		fmt.sbprintf(&b, `{{"type":"ready","programs":%d,"socket":`, programs)
@@ -164,6 +204,14 @@ main :: proc() {
 		strings.write_byte(&b, '}')
 		fmt.println(strings.to_string(b))
 	}
+	register_self(&d)
+
+	// A page of its own for lacd to change the protection of; see
+	// set_off_hooks.
+	if page, map_errno := linux.mmap(0, PAGE_SIZE, {}, {.PRIVATE, .ANONYMOUS}); map_errno == .NONE {
+		d.canary_page = page
+	}
+	heartbeat(&d)
 
 	ready: [16]linux.EPoll_Event
 	for {
@@ -190,13 +238,16 @@ main :: proc() {
 		if now_ns(&d) >= d.state_check_due {
 			check_kernel_state(&d)
 		}
+		if now_ns(&d) >= d.heartbeat_due {
+			heartbeat(&d)
+		}
 		free_all(context.temp_allocator)
 	}
 }
 
 // Milliseconds until lacd next has something to do without being woken.
 next_timeout :: proc(d: ^Daemon) -> i32 {
-	wait := max(d.state_check_due - now_ns(d), 0)
+	wait := max(min(d.state_check_due, d.heartbeat_due) - now_ns(d), 0)
 	timeout := i32((wait + MILLISECOND - 1) / MILLISECOND)
 	if snapshot := next_snapshot_timeout(d); snapshot >= 0 {
 		timeout = min(timeout, snapshot)
@@ -207,6 +258,35 @@ next_timeout :: proc(d: ^Daemon) -> i32 {
 // Nanoseconds since lacd started, on a clock that never goes backwards.
 now_ns :: proc(d: ^Daemon) -> i64 {
 	return i64(time.tick_since(d.started))
+}
+
+find_program :: proc(obj: ^Bpf_Object, name: cstring) -> ^Bpf_Program {
+	prog := bpf_object__find_program_by_name(obj, name)
+	if prog == nil {
+		die_errno(fmt.tprintf("find program %s", name))
+	}
+	return prog
+}
+
+// Makes lacd itself the first session, so that a process reaching into lacd
+// is reported the same way as one reaching into a game.
+register_self :: proc(d: ^Daemon) {
+	pid := linux.getpid()
+	pidfd, errno := linux.pidfd_open(pid, {})
+	if errno != .NONE {
+		die_linux("open a handle on lacd itself", errno)
+	}
+	defer linux.close(linux.Fd(pidfd))
+
+	key := c.int(pidfd)
+	record := Task_Record {
+		session = LACD_SESSION,
+	}
+	if rc := bpf_map_update_elem(d.tasks_fd, &key, &record, BPF_NOEXIST); rc < 0 {
+		die_code("register lacd itself", rc)
+	}
+	fmt.printfln(`{{"type":"session","session":%d,"tgid":%d,"uid":%d,"role":"lacd"}}`, LACD_SESSION, pid, linux.getuid())
+	schedule_snapshot(d, track_process(d, u32(pid), LACD_SESSION), false)
 }
 
 find_map :: proc(obj: ^Bpf_Object, name: cstring) -> c.int {
@@ -341,7 +421,7 @@ register_peer :: proc(d: ^Daemon, sock: linux.Fd, reply: []u8) -> string {
 		return "error registration failed"
 	case:
 		d.next_session += 1
-		fmt.printfln(`{{"type":"session","session":%d,"tgid":%d,"uid":%d}}`, record.session, cred.pid, cred.uid)
+		fmt.printfln(`{{"type":"session","session":%d,"tgid":%d,"uid":%d,"role":"game"}}`, record.session, cred.pid, cred.uid)
 		// Report what the game had mapped before it registered, which is
 		// where a library preloaded into it shows up.
 		schedule_snapshot(d, track_process(d, u32(cred.pid), record.session), false)
@@ -362,7 +442,7 @@ peer_option :: proc(sock: linux.Fd, option: int, value: ^$T) -> linux.Errno {
 }
 
 usage :: proc() -> ! {
-	fmt.eprintln("usage: lacd [--socket <path>]")
+	fmt.eprintln("usage: lacd [--socket <path>] [--heartbeat <seconds>]")
 	fmt.eprintln("       lacd --platform")
 	os.exit(2)
 }

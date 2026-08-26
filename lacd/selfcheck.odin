@@ -1,0 +1,206 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package main
+
+// lacd checking on itself. At a fixed interval it prints a heartbeat record,
+// so that a receiver can tell a quiet machine from a lacd that has stopped,
+// and before each one it checks that its kernel side is still in place:
+//
+//   - that each hook is still attached to the program lacd loaded, and
+//   - for the hooks lacd can safely set off itself, that doing so still
+//     reaches the program.
+//
+// None of this is proof against someone who controls the kernel; it catches
+// lacd being interfered with by less than that, and plain breakage.
+
+import "base:intrinsics"
+import "core:fmt"
+import "core:strings"
+import "core:sys/linux"
+
+DEFAULT_HEARTBEAT_SECONDS :: 10
+
+// A hook program and the link that attaches it.
+Attached :: struct {
+	name:    cstring,
+	link:    ^Bpf_Link,
+	link_id: u32,
+	prog_id: u32,
+}
+
+// The hooks lacd sets off itself, and the counter the kernel side keeps of
+// lacd's own calls to each.
+Canary :: struct {
+	counter: Counter,
+	hook:    string,
+}
+
+CANARIES :: [?]Canary {
+	{.Ptrace_Access_Check, "ptrace_access_check"},
+	{.Mmap_File, "mmap_file"},
+	{.File_Mprotect, "file_mprotect"},
+	{.Perf_Event_Alloc, "perf_event_alloc"},
+	{.Bpf_Prog_Load, "bpf_prog_load"},
+}
+
+PAGE_SIZE :: 4096
+
+// The id the kernel gave a loaded program, or 0.
+program_id :: proc(prog: ^Bpf_Program) -> u32 {
+	info: Bpf_Info
+	size: u32 = size_of(info)
+	if bpf_prog_get_info_by_fd(bpf_program__fd(prog), &info, &size) < 0 {
+		return 0
+	}
+	return info.id
+}
+
+// Remembers a link as it was when lacd made it.
+remember_link :: proc(d: ^Daemon, prog: ^Bpf_Program, link: ^Bpf_Link) {
+	info: Bpf_Info
+	size: u32 = size_of(info)
+	bpf_link_get_info_by_fd(bpf_link__fd(link), &info, &size)
+	append(&d.attached, Attached{bpf_program__name(prog), link, info.id, info.prog_id})
+}
+
+read_counter :: proc(d: ^Daemon, counter: Counter) -> u64 {
+	key := u32(counter)
+	value: u64
+	bpf_map_lookup_elem(d.counters_fd, &key, &value)
+	return value
+}
+
+// Does one harmless thing for each hook in CANARIES. Whether it succeeds
+// does not matter: the kernel consults the hook before deciding.
+set_off_hooks :: proc(d: ^Daemon) {
+	// Asking about another process's program: an access check.
+	target: [1]u8
+	linux.readlink("/proc/1/exe", target[:])
+
+	// A page nothing can touch, mapped and unmapped again.
+	if page, errno := linux.mmap(0, PAGE_SIZE, {}, {.PRIVATE, .ANONYMOUS}); errno == .NONE {
+		linux.munmap(page, PAGE_SIZE)
+	}
+
+	// The protection of lacd's own spare page, changed and changed back.
+	if d.canary_page != nil {
+		linux.mprotect(d.canary_page, PAGE_SIZE, {.READ})
+		linux.mprotect(d.canary_page, PAGE_SIZE, {})
+	}
+
+	// A performance event that counts nothing, on lacd itself.
+	Perf_Attr :: struct {
+		type:   u32,
+		size:   u32,
+		config: u64,
+		_:      [3]u64,
+		flags:  u64,
+		_:      [2]u64,
+	}
+	PERF_TYPE_SOFTWARE :: 1
+	PERF_COUNT_SW_DUMMY :: 9
+	PERF_DISABLED :: 1
+	PERF_FLAG_FD_CLOEXEC :: 8
+	attr := Perf_Attr {
+		type   = PERF_TYPE_SOFTWARE,
+		size   = size_of(Perf_Attr),
+		config = PERF_COUNT_SW_DUMMY,
+		flags  = PERF_DISABLED,
+	}
+	minus_one := ~uintptr(0)
+	perf_fd := int(intrinsics.syscall(
+		linux.SYS_perf_event_open,
+		uintptr(&attr), 0, minus_one, minus_one, PERF_FLAG_FD_CLOEXEC,
+	))
+	if perf_fd >= 0 {
+		linux.close(linux.Fd(perf_fd))
+	}
+
+	// The smallest eBPF program there is: "return 0".
+	instructions := [2]u64{0xb7, 0x95}
+	prog_fd := bpf_prog_load(BPF_PROG_TYPE_SOCKET_FILTER, nil, "GPL", &instructions, len(instructions), nil)
+	if prog_fd >= 0 {
+		linux.close(linux.Fd(prog_fd))
+	}
+}
+
+// Sets off the hooks and writes the ones that did not notice as a JSON array.
+write_silent_hooks :: proc(d: ^Daemon, b: ^strings.Builder) {
+	canaries := CANARIES
+	before: [len(CANARIES)]u64
+	for canary, i in canaries {
+		before[i] = read_counter(d, canary.counter)
+	}
+	set_off_hooks(d)
+
+	strings.write_byte(b, '[')
+	first := true
+	for canary, i in canaries {
+		if read_counter(d, canary.counter) != before[i] {
+			continue
+		}
+		if !first {
+			strings.write_byte(b, ',')
+		}
+		first = false
+		fmt.sbprintf(b, `"%s"`, canary.hook)
+	}
+	strings.write_byte(b, ']')
+}
+
+// Writes the programs whose link is gone, or is no longer the link lacd
+// made, as a JSON array.
+write_lost_links :: proc(d: ^Daemon, b: ^strings.Builder) {
+	strings.write_byte(b, '[')
+	first := true
+	for attached in d.attached {
+		info: Bpf_Info
+		size: u32 = size_of(info)
+		rc := bpf_link_get_info_by_fd(bpf_link__fd(attached.link), &info, &size)
+		if rc == 0 && info.id == attached.link_id && info.prog_id == attached.prog_id {
+			continue
+		}
+		if !first {
+			strings.write_byte(b, ',')
+		}
+		first = false
+		write_json_string(b, transmute([]u8)string(attached.name))
+	}
+	strings.write_byte(b, ']')
+}
+
+heartbeat :: proc(d: ^Daemon) {
+	d.heartbeat_due = now_ns(d) + d.heartbeat_interval
+	d.heartbeats += 1
+
+	processes_checked := check_processes(d)
+	modules_checked := check_modules(d)
+
+	b := strings.builder_make(context.temp_allocator)
+	fmt.sbprintf(&b, `{{"type":"heartbeat","count":%d,"uptime_ns":%d,"last_seq":`, d.heartbeats, now_ns(d))
+	if d.seen_events {
+		fmt.sbprintf(&b, "%d", d.last_seq)
+	} else {
+		strings.write_string(&b, "null")
+	}
+	fmt.sbprintf(&b, `,"dropped":%d,"hooks_checked":%d,"hooks_silent":`, read_counter(d, .Dropped), len(CANARIES))
+	write_silent_hooks(d, &b)
+	fmt.sbprintf(&b, `,"links_checked":%d,"links_lost":`, len(d.attached))
+	write_lost_links(d, &b)
+	fmt.sbprintf(
+		&b,
+		`,"processes_checked":%v,"modules_checked":%v,"mismatches":%d}}`,
+		processes_checked, modules_checked, d.mismatches,
+	)
+	fmt.println(strings.to_string(b))
+}
+
+// Checks the argument of --heartbeat.
+parse_heartbeat :: proc(text: string) -> (seconds: i64, ok: bool) {
+	for ch in transmute([]u8)text {
+		if ch < '0' || ch > '9' || seconds > 86400 {
+			return 0, false
+		}
+		seconds = seconds * 10 + i64(ch - '0')
+	}
+	return seconds, text != "" && seconds > 0 && seconds <= 86400
+}

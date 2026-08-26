@@ -17,6 +17,8 @@ handle_event :: proc "c" (ctx: rawptr, data: rawptr, size: c.size_t) -> c.int {
 		return 0
 	}
 	header := (^Event_Header)(data)
+	d.last_seq = header.seq
+	d.seen_events = true
 
 	switch header.kind {
 	case .Access:
@@ -36,6 +38,10 @@ handle_event :: proc "c" (ctx: rawptr, data: rawptr, size: c.size_t) -> c.int {
 	case .Module:
 		if size >= size_of(Module_Event) {
 			on_module_event(d, (^Module_Event)(data))
+		}
+	case .Module_Free:
+		if size >= size_of(Module_Free_Event) {
+			on_module_free_event(d, (^Module_Free_Event)(data))
 		}
 	case .Bpf_Prog:
 		if size >= size_of(Bpf_Prog_Event) {

@@ -15,6 +15,8 @@ import "core:strings"
 // changed.
 KERNEL_STATE_INTERVAL :: 2000 * MILLISECOND
 
+MAX_TRACKED_MODULES :: 4096
+
 on_module_event :: proc(d: ^Daemon, ev: ^Module_Event) {
 	from_file := .From_File in ev.flags
 	path := ""
@@ -50,6 +52,31 @@ on_module_event :: proc(d: ^Daemon, ev: ^Module_Event) {
 	report_actor(d, &ev.actor)
 	// Loading a module is the usual way the taint flags change.
 	check_kernel_state(d)
+
+	// Remembered until it is removed, to compare with the kernel's lists.
+	if name := string(cstring(raw_data(ev.name[:]))); name not_in d.loaded_modules {
+		if len(d.loaded_modules) >= MAX_TRACKED_MODULES {
+			for old in d.loaded_modules {
+				delete(old)
+			}
+			clear(&d.loaded_modules)
+		}
+		d.loaded_modules[strings.clone(name)] = {}
+	}
+}
+
+on_module_free_event :: proc(d: ^Daemon, ev: ^Module_Free_Event) {
+	b := strings.builder_make(context.temp_allocator)
+	begin_event(&b, &ev.header, "module_free")
+	strings.write_string(&b, `"name":`)
+	write_json_string(&b, ev.name[:])
+	strings.write_byte(&b, ',')
+	finish_with_actor(&b, &ev.actor)
+
+	if name := string(cstring(raw_data(ev.name[:]))); name in d.loaded_modules {
+		key, _ := delete_key(&d.loaded_modules, name)
+		delete(key)
+	}
 }
 
 // The kernel has already read the file by the time lacd hears of it, and all

@@ -81,7 +81,23 @@ struct {
 	__type(value, struct module_file);
 } module_files SEC(".maps");
 
+/* Indexed by enum lac_counter. */
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, LAC_COUNTER_COUNT);
+	__type(key, __u32);
+	__type(value, __u64);
+} counters SEC(".maps");
+
 static __u64 next_seq;
+
+static __always_inline void count(__u32 which)
+{
+	__u64 *value = bpf_map_lookup_elem(&counters, &which);
+
+	if (value)
+		__sync_fetch_and_add(value, 1);
+}
 
 /*
  * The record of the process a task belongs to, or NULL if it is not part of
@@ -122,8 +138,10 @@ static __always_inline void *reserve_event(__u32 kind, __u64 size)
 	struct lac_event_header *header;
 
 	header = bpf_ringbuf_reserve(&events, size, 0);
-	if (!header)
+	if (!header) {
+		count(LAC_COUNTER_DROPPED);
 		return NULL;
+	}
 	header->ts_boot_ns = bpf_ktime_get_boot_ns();
 	header->seq = seq;
 	header->kind = kind;
@@ -237,12 +255,16 @@ SEC("lsm/ptrace_access_check")
 int BPF_PROG(lac_ptrace_access_check, struct task_struct *child,
 	     unsigned int mode, int ret)
 {
-	__u64 target_session = session_of(child);
 	struct lac_access_event *ev;
+	__u64 target_session;
 
-	if (!target_session)
+	/* What lacd does to inspect a process is not reported, only counted. */
+	if (is_lacd(bpf_get_current_pid_tgid() >> 32)) {
+		count(LAC_COUNTER_PTRACE_ACCESS_CHECK);
 		return ret;
-	if (is_lacd(bpf_get_current_pid_tgid() >> 32))
+	}
+	target_session = session_of(child);
+	if (!target_session)
 		return ret;
 
 	ev = reserve_event(LAC_EVENT_ACCESS, sizeof(*ev));
@@ -309,6 +331,8 @@ int BPF_PROG(lac_mmap_file, struct file *file, unsigned long reqprot,
 {
 	__u32 map_flags = 0;
 
+	if (is_lacd(bpf_get_current_pid_tgid() >> 32))
+		count(LAC_COUNTER_MMAP_FILE);
 	if (!(prot & PROT_EXEC))
 		return ret;
 	if (!file)
@@ -330,6 +354,8 @@ int BPF_PROG(lac_file_mprotect, struct vm_area_struct *vma,
 	unsigned long vm_flags = vma->vm_flags;
 	__u32 map_flags = LAC_MAP_MPROTECT;
 
+	if (is_lacd(bpf_get_current_pid_tgid() >> 32))
+		count(LAC_COUNTER_FILE_MPROTECT);
 	if (!(prot & PROT_EXEC))
 		return ret;
 	if ((vm_flags & VM_EXEC) && (!(prot & PROT_WRITE) || (vm_flags & VM_WRITE)))
@@ -362,6 +388,10 @@ int BPF_PROG(lac_perf_event_alloc, struct perf_event *event, int ret)
 	__u32 target_tgid = 0;
 	__u32 key = 0;
 
+	if (is_lacd(bpf_get_current_pid_tgid() >> 32)) {
+		count(LAC_COUNTER_PERF_EVENT_ALLOC);
+		return ret;
+	}
 	if (target) {
 		target_session = session_of(target);
 		if (target_session)
@@ -372,8 +402,6 @@ int BPF_PROG(lac_perf_event_alloc, struct perf_event *event, int ret)
 		if (!cfg || !cfg->uprobe_type || cfg->uprobe_type != type)
 			return ret;
 	}
-	if (is_lacd(bpf_get_current_pid_tgid() >> 32))
-		return ret;
 
 	ev = reserve_event(LAC_EVENT_PERF, sizeof(*ev));
 	if (!ev)
@@ -485,6 +513,25 @@ int BPF_PROG(lac_module_load, struct module *mod)
 }
 
 /*
+ * A module leaving the kernel. Together with lac_module_load this lets lacd
+ * know which modules ought to be loaded, to compare with what the kernel's
+ * lists say.
+ */
+SEC("tp_btf/module_free")
+int BPF_PROG(lac_module_free, struct module *mod)
+{
+	struct lac_module_free_event *ev;
+
+	ev = reserve_event(LAC_EVENT_MODULE_FREE, sizeof(*ev));
+	if (!ev)
+		return 0;
+	fill_actor(&ev->actor);
+	__builtin_memcpy(ev->name, mod->name, sizeof(ev->name));
+	bpf_ringbuf_submit(ev, 0);
+	return 0;
+}
+
+/*
  * An eBPF program being loaded. Programs can read the memory of any process,
  * so what else is loaded matters as much as which modules are.
  *
@@ -497,8 +544,10 @@ int BPF_PROG(lac_bpf_prog_load, struct bpf_prog *prog, union bpf_attr *attr)
 {
 	struct lac_bpf_prog_event *ev;
 
-	if (is_lacd(bpf_get_current_pid_tgid() >> 32))
+	if (is_lacd(bpf_get_current_pid_tgid() >> 32)) {
+		count(LAC_COUNTER_BPF_PROG_LOAD);
 		return 0;
+	}
 
 	ev = reserve_event(LAC_EVENT_BPF_PROG, sizeof(*ev));
 	if (!ev)
@@ -636,6 +685,56 @@ int lac_dump_exec_vmas(struct bpf_iter__task_vma *ctx)
 			record.flags |= LAC_VMA_MEMORY;
 	}
 
+	bpf_seq_write(seq, &record, sizeof(record));
+	return 0;
+}
+
+/*
+ * Writes one lac_task_record for each process the kernel knows of. lacd
+ * compares this with the processes that /proc lists.
+ */
+SEC("iter/task")
+int lac_dump_tasks(struct bpf_iter__task *ctx)
+{
+	struct seq_file *seq = ctx->meta->seq;
+	struct task_struct *task = ctx->task;
+	struct lac_task_record record = {};
+	struct lac_task *session;
+
+	/* Threads are visited too; /proc lists processes. */
+	if (!task || task->pid != task->tgid)
+		return 0;
+
+	session = bpf_task_storage_get(&protected_tasks, task, 0, 0);
+	record.start_ns = task->start_boottime;
+	record.session = session ? session->session : 0;
+	record.tgid = task->tgid;
+	bpf_seq_write(seq, &record, sizeof(record));
+	return 0;
+}
+
+/*
+ * Writes one lac_prog_record for each eBPF program that is loaded, which is
+ * how lacd learns of the ones loaded before it started.
+ */
+SEC("iter/bpf_prog")
+int lac_dump_bpf_progs(struct bpf_iter__bpf_prog *ctx)
+{
+	struct seq_file *seq = ctx->meta->seq;
+	struct bpf_prog *prog = ctx->prog;
+	struct lac_prog_record record = {};
+	struct bpf_prog_aux *aux;
+
+	if (!prog)
+		return 0;
+
+	aux = prog->aux;
+	record.load_time_ns = aux->load_time;
+	record.id = aux->id;
+	record.prog_type = prog->type;
+	record.attach_type = prog->expected_attach_type;
+	record.uid = aux->user->uid.val;
+	__builtin_memcpy(record.name, aux->name, sizeof(record.name));
 	bpf_seq_write(seq, &record, sizeof(record));
 	return 0;
 }

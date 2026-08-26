@@ -74,9 +74,11 @@ inject_hash=$(sha256 "$build/libinject.so")
 # A device node like /dev/zero, but somewhere that allows executable mappings.
 mknod "$work/device" c 1 5
 
-"$build/lacd" --socket "$socket" >"$events" 2>"$work/lacd.err" &
+"$build/lacd" --socket "$socket" --heartbeat 1 >"$events" 2>"$work/lacd.err" &
 lacd=$!
 check "lacd loads and attaches" wait_for '"type":"ready"'
+check "lacd says whether it could list the eBPF programs loaded before it" \
+	seen '"type":"existing_bpf_progs","listed":true,"count":[0-9]'
 check "lacd prints a platform record" seen '"type":"platform","secure_boot":'
 check "the platform record lists modules that carry taint flags" seen '"tainted_modules":\['
 
@@ -97,6 +99,17 @@ else
 	not_ok "a game registers over the socket"
 	cat "$work/game.err"
 fi
+
+# --- lacd watching itself ---
+
+check "lacd is itself the first session" \
+	seen "\"type\":\"session\",\"session\":1,\"tgid\":$lacd,.*\"role\":\"lacd\""
+reported "access to lacd itself is reported" 1 "$lacd" vmread
+check "lacd's own program is reported with its hash" \
+	wait_for "\"type\":\"mapping\",\"session\":1,\"tgid\":$lacd,\"path\":\"[^\"]*/lacd\",.*\"sha256\":\"$(sha256 "$build/lacd")\""
+check "lacd prints heartbeats" wait_for '"type":"heartbeat","count":3,'
+check "a heartbeat says that the hooks and the lists were checked" \
+	seen '"type":"heartbeat",.*"hooks_checked":5,"hooks_silent":\[\],"links_checked":1[0-9],"links_lost":\[\],"processes_checked":true,"modules_checked":true,"mismatches":0}'
 
 # --- Access from other processes ---
 
@@ -219,6 +232,8 @@ check "a module loaded from a file is reported with its path" \
 check "the file a module came from is hashed" \
 	wait_for "$(module dummy "\"$work/dummy.ko\"" "\"sha256\":\"$(sha256 "$work/dummy.ko")\"")"
 rmmod dummy
+check "a module being removed is reported" \
+	wait_for '"kind":"module_free","name":"dummy",.*"actor_comm":"rmmod"}'
 
 insmod "$modules/ifb.ko.xz" || not_ok "fixture: insmod ifb.ko.xz"
 check "a compressed module is reported with the file as it is on disk" \
@@ -285,6 +300,10 @@ check "another eBPF program being loaded is reported" \
 check "the loader of an eBPF program is named and hashed" \
 	wait_for "\"type\":\"actor\",\"tgid\":$second,.*\"exe\":\"[^\"]*/lacd\",\"sha256\":\"$(sha256 "$build/lacd")\""
 wait_for '"type":"ready"' "$work/second.out"
+check "eBPF programs loaded before lacd started are listed" \
+	grep -q '"type":"existing_bpf_prog",.*"prog_type":"lsm",.*"name":"lac_mmap_file"' "$work/second.out"
+check "lacd does not list its own programs among them" \
+	[ "$(grep -c '"type":"existing_bpf_prog",.*"name":"lac_mmap_file"' "$work/second.out")" -eq 1 ]
 kill "$second"
 wait "$second" 2>/dev/null
 
@@ -294,7 +313,7 @@ idle=$!
 if wait_for '^idle' "$work/idle.out"; then
 	"$build/game" "$socket" >"$work/game2.out" 2>"$work/game2.err" &
 	game2=$!
-	check "a game registers while 200 idle connections are open" wait_for '^session=2 ' "$work/game2.out"
+	check "a game registers while 200 idle connections are open" wait_for '^session=3 ' "$work/game2.out"
 	cat "$work/game2.err"
 	kill "$game2"
 else
@@ -341,6 +360,21 @@ else
 	not_ok "sequence numbers are contiguous ($total events, last seq ${last:-none})"
 fi
 
+# Everything above started, stopped, loaded and removed things while lacd
+# compared the kernel's lists once a second; none of it may look like a
+# disagreement, and no hook may have gone quiet.
+beats=$(count '"type":"heartbeat"')
+if seen '"type":"mismatch"' || seen '"mismatches":[1-9]'; then
+	not_ok "ordinary activity is not taken for a disagreement between lists ($beats heartbeats)"
+else
+	ok "ordinary activity is not taken for a disagreement between lists ($beats heartbeats)"
+fi
+if seen '"hooks_silent":\["' || seen '"links_lost":\["' || seen '_checked":false'; then
+	not_ok "every heartbeat found the hooks in place"
+else
+	ok "every heartbeat found the hooks in place"
+fi
+
 kill "$lacd" "$bystander" 2>/dev/null
 
 if [ "$failed" -ne 0 ]; then
@@ -360,4 +394,6 @@ grep -E '"type":"anon_exec"|"kind":"exec_map"' "$events" | head -n 6
 grep '"kind":"process"' "$events" | head -n 3
 grep -E '"kind":"(perf|module_load|kernel_access)"|"type":"(module|kernel_state)"' "$events"
 grep '"kind":"bpf_prog"' "$events" | head -n 3
+grep -E '"type":"heartbeat"' "$events" | tail -n 2
+grep '"type":"existing_bpf_prog"' "$work/second.out" | head -n 3
 echo "LAC_VM_RESULT=pass"

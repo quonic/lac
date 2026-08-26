@@ -28,6 +28,7 @@ Event_Kind :: enum u32 {
 	Bpf_Prog      = 5,
 	Kernel_Access = 6,
 	Perf          = 7,
+	Module_Free   = 8,
 }
 
 Event_Header :: struct {
@@ -153,6 +154,40 @@ Perf_Event :: struct {
 	_:              u32,
 }
 
+Module_Free_Event :: struct {
+	using header: Event_Header,
+	actor:        Actor,
+	name:         [MODULE_NAME_LEN]u8,
+}
+
+// Indexes into the `counters` map.
+Counter :: enum u32 {
+	Dropped             = 0,
+	Ptrace_Access_Check = 1,
+	Mmap_File           = 2,
+	File_Mprotect       = 3,
+	Perf_Event_Alloc    = 4,
+	Bpf_Prog_Load       = 5,
+}
+
+// struct lac_task_record: one process, from the lac_dump_tasks iterator.
+Listed_Task :: struct {
+	start_ns: u64,
+	session:  u64,
+	tgid:     u32,
+	_:        u32,
+}
+
+// struct lac_prog_record: one program, from the lac_dump_bpf_progs iterator.
+Listed_Prog :: struct {
+	load_time_ns: u64,
+	id:           u32,
+	prog_type:    u32,
+	attach_type:  u32,
+	uid:          u32,
+	name:         [PROG_NAME_LEN]u8,
+}
+
 Vma_Flag :: enum u32 {
 	Writable,
 	File,
@@ -179,7 +214,14 @@ Vma_Record :: struct {
 #assert(size_of(Bpf_Prog_Event) == 104)
 #assert(size_of(Kernel_Access_Event) == 88)
 #assert(size_of(Perf_Event) == 120)
+#assert(size_of(Module_Free_Event) == 136)
+#assert(size_of(Listed_Task) == 24)
+#assert(size_of(Listed_Prog) == 40)
 #assert(size_of(Vma_Record) == 32)
+
+// lacd is itself the first session, so that what is done to it is reported
+// like what is done to a game. Games are numbered from 2.
+LACD_SESSION :: 1
 
 // From include/linux/ptrace.h.
 PTRACE_MODE_ATTACH :: 0x02

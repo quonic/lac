@@ -39,7 +39,7 @@ $(BUILD)/lac.bpf.o: bpf/lac.bpf.c bpf/lac_event.h $(BUILD)/vmlinux.h $(LIBBPF_A)
 		-I$(BUILD) -I$(LIBBPF_OUT) -Ibpf -c $< -o $(BUILD)/lac.bpf.unlinked.o
 	$(BPFTOOL) gen object $@ $(BUILD)/lac.bpf.unlinked.o
 
-$(BUILD)/lacd: $(wildcard lacd/*.odin) $(BUILD)/lac.bpf.o $(LIBBPF_A)
+$(BUILD)/lacd: $(wildcard lacd/*.odin lacd/crosscheck/*.odin) $(BUILD)/lac.bpf.o $(LIBBPF_A)
 	$(ODIN) build lacd -out:$@ -o:speed -vet
 
 $(BUILD)/poke: tests/fixtures/poke.c
@@ -57,6 +57,7 @@ $(BUILD)/libinject.so: tests/fixtures/inject.c
 # Fails if the BPF object can read or write user memory.
 check: $(BUILD)/lac.bpf.o
 	tools/check-bpf-no-usermem $<
+	$(ODIN) test lacd/crosscheck -out:$(BUILD)/crosscheck-test -vet
 
 # Boots a throwaway VM and runs the end-to-end tests inside it as root.
 vm-test: all
