@@ -191,7 +191,7 @@ heartbeat :: proc(d: ^Daemon) {
 		`,"processes_checked":%v,"modules_checked":%v,"mismatches":%d}}`,
 		processes_checked, modules_checked, d.mismatches,
 	)
-	fmt.println(strings.to_string(b))
+	emit(d, 0, strings.to_string(b), .Passing)
 }
 
 // Checks the argument of --heartbeat.

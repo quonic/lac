@@ -6,6 +6,7 @@
 #ifndef LAC_CLIENT_H
 #define LAC_CLIENT_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -22,9 +23,44 @@ extern "C" {
  *
  * socket_path may be NULL for LAC_DEFAULT_SOCKET. On success returns 0 and
  * stores the session id in *session; on failure returns a negative errno
- * value. Never blocks for more than about two seconds.
+ * value, -EUSERS if lacd already has as many sessions as it allows. Never
+ * blocks for more than about two seconds.
  */
 int lac_register(const char *socket_path, uint64_t *session);
+
+/* Large enough for any reply to lac_report() or lac_attest(). */
+#define LAC_REPLY_MAX 65536
+
+/*
+ * Fetches the records lacd has for this process's session that come after
+ * record number `after` (0 for the beginning), with lacd's signed statement
+ * about them. The reply is text for whoever judges the session, to be passed
+ * on unchanged; lac-verify checks it.
+ *
+ * `nonce` comes from that judge too: 1 to 64 lower-case hex digits, new for
+ * every request, which is what shows them that the reply is fresh.
+ *
+ * One reply holds a limited number of records. The statement in it says
+ * which was the last one and which is the latest there is; call again with
+ * `after` set to the former until the two are equal.
+ *
+ * Returns the length of the reply stored in `reply`, which is also
+ * NUL-terminated, or a negative errno value: -EPERM if this process is not
+ * registered, -EINVAL if lacd rejected the request, -EMSGSIZE if `size` is
+ * too small (LAC_REPLY_MAX always suffices).
+ */
+long lac_report(const char *socket_path, uint64_t after, const char *nonce,
+		char *reply, size_t size);
+
+/*
+ * Fetches a statement from the machine's TPM that ties the key lacd signs
+ * with to the state the machine booted into. Arguments and result are as for
+ * lac_report(). Returns -ENODEV if the machine has no usable TPM and -EBUSY
+ * if lacd was asked too soon after the last time, in which case wait a
+ * second. This can take several seconds on a slow TPM.
+ */
+long lac_attest(const char *socket_path, const char *nonce, char *reply,
+		size_t size);
 
 #ifdef __cplusplus
 }

@@ -127,6 +127,7 @@ on_process_event :: proc(d: ^Daemon, ev: ^Process_Event) {
 		schedule_snapshot(d, p, false)
 	case .Exit:
 		forget_process(d, ev.tgid)
+		close_log_if_over(d, ev.session)
 	}
 }
 
@@ -164,7 +165,8 @@ snapshot :: proc(d: ^Daemon, tgid: u32, p: ^Process) {
 
 	if anon != p.anon {
 		p.anon = anon
-		fmt.printfln(
+		emitf(
+			d, p.session,
 			`{{"type":"anon_exec","session":%d,"tgid":%d,"regions":%d,"bytes":%d,"writable_regions":%d}}`,
 			p.session, tgid, anon.regions, anon.bytes, anon.writable_regions,
 		)
@@ -200,7 +202,7 @@ report_mapping :: proc(d: ^Daemon, tgid: u32, session: u64, record: ^Vma_Record)
 	strings.write_byte(&b, ',')
 	write_json_digest(&b, digest, problem)
 	strings.write_byte(&b, '}')
-	fmt.println(strings.to_string(b))
+	emit(d, session, strings.to_string(b))
 }
 
 // Runs one of the kernel side's iterator programs and returns everything it

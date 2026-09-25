@@ -32,7 +32,7 @@ report_mismatch :: proc(d: ^Daemon, record: string) {
 	}
 	d.reported[strings.clone(record)] = {}
 	d.mismatches += 1
-	fmt.println(record)
+	emit(d, 0, record)
 }
 
 // The names in a directory. The result lasts until the temporary allocator
@@ -68,13 +68,17 @@ list_directory :: proc(path: cstring) -> (names: []string, ok: bool) {
 	return result[:], true
 }
 
-// Every process, as the kernel side lists them.
-list_kernel_tasks :: proc(d: ^Daemon) -> (tasks: []crosscheck.Task, ok: bool) {
+// Every process, as the kernel side lists them. Those that belong to a
+// session are also noted in `in_sessions`, if given, by process id.
+list_kernel_tasks :: proc(d: ^Daemon, in_sessions: ^map[u32]u64 = nil) -> (tasks: []crosscheck.Task, ok: bool) {
 	data := read_iterator(d.task_iterator) or_return
 	result := make([dynamic]crosscheck.Task, context.temp_allocator)
 	for offset := 0; offset + size_of(Listed_Task) <= len(data); offset += size_of(Listed_Task) {
 		record := (^Listed_Task)(&data[offset])
 		append(&result, crosscheck.Task{record.tgid, record.start_ns})
+		if in_sessions != nil && record.session != 0 {
+			in_sessions[record.tgid] = record.session
+		}
 	}
 	// There is always at least lacd itself.
 	return result[:], len(result) > 0
@@ -96,7 +100,9 @@ list_proc_pids :: proc() -> (pids: []u32, ok: bool) {
 check_processes :: proc(d: ^Daemon) -> bool {
 	before := list_kernel_tasks(d) or_return
 	listed := list_proc_pids() or_return
-	after := list_kernel_tasks(d) or_return
+	in_sessions := make(map[u32]u64, context.temp_allocator)
+	after := list_kernel_tasks(d, &in_sessions) or_return
+	forget_ended(d, in_sessions)
 
 	// A finding counts once it has been made twice in a row.
 	unlisted := crosscheck.unlisted_tasks(before, after, listed, context.temp_allocator)
@@ -130,6 +136,23 @@ check_processes :: proc(d: ^Daemon) -> bool {
 	clear(&d.unknown_tasks)
 	append(&d.unknown_tasks, ..unknown[:])
 	return true
+}
+
+// lacd hears of a process ending through an event, and an event can be lost
+// when the buffer is full. So what it keeps per process and per session is
+// also dropped once the kernel no longer lists the process.
+forget_ended :: proc(d: ^Daemon, in_sessions: map[u32]u64) {
+	ended := make([dynamic]u32, context.temp_allocator)
+	for tgid, p in d.processes {
+		if session, alive := in_sessions[tgid]; !alive || session != p.session {
+			append(&ended, tgid)
+		}
+	}
+	for tgid in ended {
+		session := d.processes[tgid].session
+		forget_process(d, tgid)
+		close_log_if_over(d, session)
+	}
 }
 
 // The first word of each line of /proc/modules.
@@ -204,7 +227,7 @@ check_modules :: proc(d: ^Daemon) -> bool {
 print_existing_bpf_progs :: proc(d: ^Daemon) {
 	data, ok := read_iterator(d.prog_iterator)
 	if !ok {
-		fmt.println(`{"type":"existing_bpf_progs","listed":false}`)
+		emit(d, 0, `{"type":"existing_bpf_progs","listed":false}`, .Pinned)
 		return
 	}
 	count := 0
@@ -222,7 +245,7 @@ print_existing_bpf_progs :: proc(d: ^Daemon) {
 		)
 		write_json_string(&b, record.name[:])
 		fmt.sbprintf(&b, `,"uid":%d,"loaded_boot_ns":%d}}`, record.uid, record.load_time_ns)
-		fmt.println(strings.to_string(b))
+		emit(d, 0, strings.to_string(b), .Pinned)
 	}
-	fmt.printfln(`{{"type":"existing_bpf_progs","listed":true,"count":%d}}`, count)
+	emit(d, 0, fmt.tprintf(`{{"type":"existing_bpf_progs","listed":true,"count":%d}}`, count), .Pinned)
 }

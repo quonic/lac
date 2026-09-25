@@ -4,15 +4,23 @@
  * SOCK_SEQPACKET unix socket:
  *
  *   -> "register"
- *   <- "ok <session id in decimal>"   or   "error <reason>"
+ *   <- "ok <session id in decimal>"
  *
- * lacd identifies the caller from the socket itself, so the request carries
- * no process id.
+ *   -> "report <record number in decimal> <nonce>"
+ *   <- records, a statement and a signature, one per line
+ *
+ *   -> "attest <nonce>"
+ *   <- an attestation record, on one line
+ *
+ * or, in reply to any of them, "error <reason>". lacd identifies the caller
+ * from the socket itself, so no request carries a process id.
  */
 #define _GNU_SOURCE
 #include "lac_client.h"
 
 #include <errno.h>
+#include <inttypes.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -20,13 +28,32 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-int lac_register(const char *socket_path, uint64_t *session)
+#define ERROR_PREFIX "error "
+
+static const struct {
+	const char *reason;
+	int error;
+} errors[] = {
+	{ "not registered", EPERM },
+	{ "too many sessions", EUSERS },
+	{ "bad request", EINVAL },
+	{ "no such record", EINVAL },
+	{ "busy", EBUSY },
+	{ "no tpm", ENODEV },
+	{ "tpm failed", EIO },
+};
+
+/*
+ * Sends one request and stores the NUL-terminated reply. Returns the
+ * reply's length or a negative errno value.
+ */
+static long transact(const char *socket_path, const char *request,
+		     char *reply, size_t size, int timeout_seconds)
 {
-	static const char request[] = "register";
-	struct timeval timeout = { .tv_sec = 2 };
+	struct timeval timeout = { .tv_sec = timeout_seconds };
 	struct sockaddr_un addr = { .sun_family = AF_UNIX };
-	char reply[64];
-	char *end;
+	const char *reason;
+	size_t i;
 	ssize_t n;
 	int err;
 	int fd;
@@ -36,23 +63,50 @@ int lac_register(const char *socket_path, uint64_t *session)
 	if (strlen(socket_path) >= sizeof(addr.sun_path))
 		return -ENAMETOOLONG;
 	strcpy(addr.sun_path, socket_path);
+	if (size < 2)
+		return -EMSGSIZE;
 
 	fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
 	if (fd < 0)
 		return -errno;
 
+	/* MSG_TRUNC makes recv report the packet's full length. */
 	if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) < 0 ||
 	    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0 ||
 	    connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 ||
-	    send(fd, request, sizeof(request) - 1, MSG_NOSIGNAL) < 0 ||
-	    (n = recv(fd, reply, sizeof(reply) - 1, 0)) < 0) {
+	    send(fd, request, strlen(request), MSG_NOSIGNAL) < 0 ||
+	    (n = recv(fd, reply, size - 1, MSG_TRUNC)) < 0) {
 		err = -errno;
 		close(fd);
 		return err;
 	}
 	close(fd);
+	if ((size_t)n > size - 1)
+		return -EMSGSIZE;
+	/* lacd closes without replying if it could not make sense of us. */
+	if (n == 0)
+		return -EPROTO;
 	reply[n] = '\0';
 
+	if (strncmp(reply, ERROR_PREFIX, strlen(ERROR_PREFIX)) != 0)
+		return n;
+	reason = reply + strlen(ERROR_PREFIX);
+	for (i = 0; i < sizeof(errors) / sizeof(errors[0]); i++) {
+		if (!strcmp(reason, errors[i].reason))
+			return -errors[i].error;
+	}
+	return -EPROTO;
+}
+
+int lac_register(const char *socket_path, uint64_t *session)
+{
+	char reply[64];
+	char *end;
+	long n;
+
+	n = transact(socket_path, "register", reply, sizeof(reply), 2);
+	if (n < 0)
+		return n;
 	if (strncmp(reply, "ok ", 3) != 0)
 		return -EPROTO;
 	errno = 0;
@@ -60,4 +114,26 @@ int lac_register(const char *socket_path, uint64_t *session)
 	if (errno || end == reply + 3 || *end != '\0' || *session == 0)
 		return -EPROTO;
 	return 0;
+}
+
+long lac_report(const char *socket_path, uint64_t after, const char *nonce,
+		char *reply, size_t size)
+{
+	char request[128];
+
+	if (snprintf(request, sizeof(request), "report %" PRIu64 " %s", after,
+		     nonce) >= (int)sizeof(request))
+		return -EINVAL;
+	return transact(socket_path, request, reply, size, 2);
+}
+
+long lac_attest(const char *socket_path, const char *nonce, char *reply,
+		size_t size)
+{
+	char request[128];
+
+	if (snprintf(request, sizeof(request), "attest %s", nonce) >=
+	    (int)sizeof(request))
+		return -EINVAL;
+	return transact(socket_path, request, reply, size, 10);
 }

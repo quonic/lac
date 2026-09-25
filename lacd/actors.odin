@@ -76,7 +76,9 @@ report_actor :: proc(d: ^Daemon, actor: ^Actor) {
 		pid = parent
 	}
 	strings.write_string(&b, "]}")
-	fmt.println(strings.to_string(b))
+	// Not tied to the session that was reached into: the same process may
+	// turn to another game next, and is only described once.
+	emit(d, 0, strings.to_string(b))
 }
 
 // The program a process is running and its hash. /proc/<pid>/exe leads to

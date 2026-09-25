@@ -25,8 +25,8 @@ EFI_ATTRIBUTES_SIZE :: 4
 EFI_CERT_X509 :: [16]u8{0xa1, 0x59, 0xc0, 0xa5, 0xe4, 0x94, 0xa7, 0x4a, 0x87, 0xb5, 0xab, 0x15, 0x5c, 0x2b, 0xf0, 0x72}
 EFI_CERT_SHA256 :: [16]u8{0x26, 0x16, 0xc4, 0xc1, 0x4c, 0x50, 0x92, 0x40, 0xac, 0xa9, 0x41, 0xf9, 0x36, 0x93, 0x43, 0x28}
 
-// Prints the record. A value the machine does not expose is null.
-print_platform :: proc() {
+// The record. A value the machine does not expose is null.
+platform_record :: proc() -> string {
 	b := strings.builder_make(context.temp_allocator)
 
 	strings.write_string(&b, `{"type":"platform","secure_boot":`)
@@ -52,7 +52,7 @@ print_platform :: proc() {
 	write_signature_lists(&b, "MokListRT" + SHIM_LOCK)
 
 	strings.write_string(&b, "}")
-	fmt.println(strings.to_string(b))
+	return strings.to_string(b)
 }
 
 read_efi_variable :: proc(name: string) -> (value: []u8, ok: bool) {

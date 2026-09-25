@@ -31,7 +31,7 @@ on_module_event :: proc(d: ^Daemon, ev: ^Module_Event) {
 	fmt.sbprintf(&b, `,"taints":%d,"from_file":%v,"path":`, ev.taints, from_file)
 	write_json_string_or_null(&b, path)
 	fmt.sbprintf(&b, `,"file_ino":%d,"file_size":%d,`, ev.file_ino, ev.file_size)
-	finish_with_actor(&b, &ev.actor)
+	finish_with_actor(d, 0, &b, &ev.actor)
 
 	// A module given to the kernel from memory has no file to hash, and lacd
 	// does not read the memory it came from.
@@ -47,7 +47,7 @@ on_module_event :: proc(d: ^Daemon, ev: ^Module_Event) {
 	strings.write_byte(&b, ',')
 	write_json_digest(&b, digest, problem)
 	strings.write_byte(&b, '}')
-	fmt.println(strings.to_string(b))
+	emit(d, 0, strings.to_string(b))
 
 	report_actor(d, &ev.actor)
 	// Loading a module is the usual way the taint flags change.
@@ -71,7 +71,7 @@ on_module_free_event :: proc(d: ^Daemon, ev: ^Module_Free_Event) {
 	strings.write_string(&b, `"name":`)
 	write_json_string(&b, ev.name[:])
 	strings.write_byte(&b, ',')
-	finish_with_actor(&b, &ev.actor)
+	finish_with_actor(d, 0, &b, &ev.actor)
 
 	if name := string(cstring(raw_data(ev.name[:]))); name in d.loaded_modules {
 		key, _ := delete_key(&d.loaded_modules, name)
@@ -117,7 +117,7 @@ on_bpf_prog_event :: proc(d: ^Daemon, ev: ^Bpf_Prog_Event) {
 	)
 	write_json_string(&b, ev.name[:])
 	strings.write_byte(&b, ',')
-	finish_with_actor(&b, &ev.actor)
+	finish_with_actor(d, 0, &b, &ev.actor)
 
 	report_actor(d, &ev.actor)
 }
@@ -171,7 +171,7 @@ on_kernel_access_event :: proc(d: ^Daemon, ev: ^Kernel_Access_Event) {
 	b := strings.builder_make(context.temp_allocator)
 	begin_event(&b, &ev.header, "kernel_access")
 	fmt.sbprintf(&b, `"access":"%s",`, access)
-	finish_with_actor(&b, &ev.actor)
+	finish_with_actor(d, 0, &b, &ev.actor)
 
 	report_actor(d, &ev.actor)
 }
@@ -186,7 +186,7 @@ on_perf_event :: proc(d: ^Daemon, ev: ^Perf_Event) {
 		`"session":%d,"target_tgid":%d,"pmu":"%s","pmu_type":%d,"config":%d,"bp_type":%d,"actor_session":%d,`,
 		ev.target_session, ev.target_tgid, pmu, ev.type, ev.config, ev.bp_type, ev.actor_session,
 	)
-	finish_with_actor(&b, &ev.actor)
+	finish_with_actor(d, ev.target_session, &b, &ev.actor)
 
 	report_actor(d, &ev.actor)
 }
@@ -245,5 +245,5 @@ check_kernel_state :: proc(d: ^Daemon) {
 	}
 	delete(d.kernel_state)
 	d.kernel_state = strings.clone(state)
-	fmt.printfln(`{{"type":"kernel_state",%s}}`, state)
+	emitf(d, 0, `{{"type":"kernel_state",%s}}`, state)
 }

@@ -1,0 +1,371 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package evidence
+
+import "core:crypto/ecdsa"
+import "core:crypto/ed25519"
+import "core:fmt"
+import "core:strings"
+import "core:testing"
+
+NONCE :: "00112233aabbccdd"
+
+@(private = "file")
+Fixture :: struct {
+	private_key: ed25519.Private_Key,
+	key:         string,
+	log:         Log,
+}
+
+@(private = "file")
+make_fixture :: proc(f: ^Fixture, records: int, limit := 1 << 20) {
+	assert(ed25519.private_key_generate(&f.private_key))
+	key: [KEY_SIZE]u8
+	ed25519.private_key_public_bytes(&f.private_key, key[:])
+	f.key = strings.clone(to_hex(key[:]), context.temp_allocator)
+	log_init(&f.log, key[:], 2, limit, context.temp_allocator)
+	for i in 1 ..= records {
+		log_append(&f.log, fmt.tprintf(`{{"type":"test","number":%d}}`, i))
+	}
+}
+
+@(private = "file")
+fetch :: proc(f: ^Fixture, after: u64, max_bytes := 1 << 16) -> string {
+	report, ok := build_report(&f.log, &f.private_key, after, NONCE, max_bytes, context.temp_allocator)
+	assert(ok)
+	return report
+}
+
+@(test)
+a_report_from_the_start_verifies :: proc(t: ^testing.T) {
+	f: Fixture
+	make_fixture(&f, 5)
+
+	report := verify_report(fetch(&f, 0), {nonce = NONCE}, context.temp_allocator)
+	testing.expect_value(t, report.problem, "")
+	testing.expect(t, report.valid)
+	testing.expect(t, report.continuous)
+	testing.expect_value(t, report.session, 2)
+	testing.expect_value(t, report.first, 1)
+	testing.expect_value(t, report.last, 5)
+	testing.expect_value(t, report.lost, 0)
+	testing.expect_value(t, len(report.records), 5)
+	testing.expect_value(t, report.key, f.key)
+}
+
+@(test)
+a_later_report_continues_the_earlier_one :: proc(t: ^testing.T) {
+	f: Fixture
+	make_fixture(&f, 3)
+	earlier := verify_report(fetch(&f, 0), {nonce = NONCE}, context.temp_allocator)
+	log_append(&f.log, `{"type":"test","number":4}`)
+
+	later := verify_report(
+		fetch(&f, earlier.last),
+		{nonce = NONCE, after = earlier.last, key = earlier.key, chain = earlier.chain},
+		context.temp_allocator,
+	)
+	testing.expect_value(t, later.problem, "")
+	testing.expect(t, later.continuous)
+	testing.expect_value(t, later.first, 4)
+	testing.expect_value(t, later.last, 4)
+
+	// The same reply does not pass for a continuation of something else.
+	other := verify_report(
+		fetch(&f, earlier.last),
+		{nonce = NONCE, after = earlier.last, key = earlier.key, chain = later.chain},
+		context.temp_allocator,
+	)
+	testing.expect_value(t, other.problem, "chain does not continue the last report")
+}
+
+@(test)
+a_report_with_nothing_new_verifies :: proc(t: ^testing.T) {
+	f: Fixture
+	make_fixture(&f, 3)
+	earlier := verify_report(fetch(&f, 0), {nonce = NONCE}, context.temp_allocator)
+
+	again := verify_report(
+		fetch(&f, 3),
+		{nonce = NONCE, after = 3, key = earlier.key, chain = earlier.chain},
+		context.temp_allocator,
+	)
+	testing.expect_value(t, again.problem, "")
+	testing.expect_value(t, len(again.records), 0)
+	testing.expect_value(t, again.chain, earlier.chain)
+}
+
+@(test)
+asking_past_the_end_is_refused :: proc(t: ^testing.T) {
+	f: Fixture
+	make_fixture(&f, 3)
+	_, ok := build_report(&f.log, &f.private_key, 4, NONCE, 1 << 16, context.temp_allocator)
+	testing.expect(t, !ok)
+}
+
+@(test)
+a_changed_record_is_caught :: proc(t: ^testing.T) {
+	f: Fixture
+	make_fixture(&f, 5)
+	changed, _ := strings.replace(fetch(&f, 0), `"number":3`, `"number":7`, 1, context.temp_allocator)
+
+	report := verify_report(changed, {nonce = NONCE}, context.temp_allocator)
+	testing.expect(t, !report.valid)
+	testing.expect_value(t, report.problem, "records do not match the signed chain")
+}
+
+@(test)
+a_removed_record_is_caught :: proc(t: ^testing.T) {
+	f: Fixture
+	make_fixture(&f, 5)
+	shortened, _ := strings.replace(fetch(&f, 0), `{"type":"test","number":3}` + "\n", "", 1, context.temp_allocator)
+
+	report := verify_report(shortened, {nonce = NONCE}, context.temp_allocator)
+	testing.expect_value(t, report.problem, "record numbers do not add up")
+}
+
+@(test)
+reordered_records_are_caught :: proc(t: ^testing.T) {
+	f: Fixture
+	make_fixture(&f, 2)
+	original := fetch(&f, 0)
+	one := `{"type":"test","number":1}` + "\n"
+	two := `{"type":"test","number":2}` + "\n"
+	swapped := strings.concatenate({two, one, original[len(one) + len(two):]}, context.temp_allocator)
+
+	report := verify_report(swapped, {nonce = NONCE}, context.temp_allocator)
+	testing.expect_value(t, report.problem, "records do not match the signed chain")
+}
+
+@(test)
+a_changed_statement_is_caught :: proc(t: ^testing.T) {
+	f: Fixture
+	make_fixture(&f, 5)
+	changed, _ := strings.replace(fetch(&f, 0), `"latest":5`, `"latest":9`, 1, context.temp_allocator)
+
+	report := verify_report(changed, {nonce = NONCE}, context.temp_allocator)
+	testing.expect_value(t, report.problem, "bad signature")
+}
+
+@(test)
+an_answer_to_another_question_is_caught :: proc(t: ^testing.T) {
+	f: Fixture
+	make_fixture(&f, 5)
+	report := fetch(&f, 2)
+
+	testing.expect_value(
+		t,
+		verify_report(report, {nonce = "ffff", after = 2}, context.temp_allocator).problem,
+		"not an answer to this nonce",
+	)
+	testing.expect_value(
+		t,
+		verify_report(report, {nonce = NONCE, after = 0}, context.temp_allocator).problem,
+		"not an answer to this request",
+	)
+}
+
+@(test)
+another_key_is_caught :: proc(t: ^testing.T) {
+	f, impostor: Fixture
+	make_fixture(&f, 5)
+	make_fixture(&impostor, 5)
+
+	report := verify_report(fetch(&impostor, 0), {nonce = NONCE, key = f.key}, context.temp_allocator)
+	testing.expect_value(t, report.problem, "signed by a different key")
+}
+
+@(test)
+dropped_records_are_counted_not_hidden :: proc(t: ^testing.T) {
+	f: Fixture
+	// Room for about three of the ten records.
+	make_fixture(&f, 10, 80)
+
+	report := verify_report(fetch(&f, 0), {nonce = NONCE}, context.temp_allocator)
+	testing.expect_value(t, report.problem, "")
+	testing.expect(t, report.lost > 0)
+	testing.expect(t, !report.continuous)
+	testing.expect_value(t, report.last, 10)
+	testing.expect_value(t, report.first, 1 + report.lost)
+	testing.expect_value(t, u64(len(report.records)), 10 - report.lost)
+}
+
+@(test)
+a_long_log_comes_in_parts_that_join_up :: proc(t: ^testing.T) {
+	f: Fixture
+	make_fixture(&f, 20)
+
+	expected := Expectation {
+		nonce = NONCE,
+	}
+	parts, total := 0, 0
+	for {
+		report := verify_report(fetch(&f, expected.after, 100), expected, context.temp_allocator)
+		testing.expect_value(t, report.problem, "")
+		testing.expect(t, report.continuous)
+		if !report.valid {
+			return
+		}
+		parts += 1
+		total += len(report.records)
+		expected.after, expected.key, expected.chain = report.last, report.key, report.chain
+		if report.last == report.latest {
+			break
+		}
+	}
+	testing.expect(t, parts > 1)
+	testing.expect_value(t, total, 20)
+}
+
+@(test)
+nonces_are_lower_case_hex :: proc(t: ^testing.T) {
+	testing.expect(t, valid_nonce("0a1b"))
+	testing.expect(t, !valid_nonce(""))
+	testing.expect(t, !valid_nonce("0A1B"))
+	testing.expect(t, !valid_nonce(`a","key":"`))
+	testing.expect(t, !valid_nonce(strings.repeat("a", MAX_NONCE_LENGTH + 1, context.temp_allocator)))
+}
+
+// A quote as a TPM would produce it, signed with a key made for the test.
+@(private = "file")
+Quoted :: struct {
+	record: string,
+	key:    string,
+	ak:     string,
+}
+
+@(private = "file")
+put :: proc(b: ^[dynamic]u8, value: u64, size: uint) {
+	for i := size; i > 0; i -= 1 {
+		append(b, u8(value >> (8 * (i - 1))))
+	}
+}
+
+@(private = "file")
+make_quote :: proc(nonce: string, quoted_values, sent_values: []Digest) -> (q: Quoted) {
+	ak_private: ecdsa.Private_Key
+	assert(ecdsa.private_key_generate(&ak_private, .SECP256R1))
+	ak: [AK_SIZE]u8
+	ecdsa.private_key_public_bytes(&ak_private, ak[:])
+
+	key: [KEY_SIZE]u8
+	for &b, i in key {
+		b = u8(i)
+	}
+	qualifying := qualifying_data(key[:], nonce)
+	digest := pcr_digest(quoted_values)
+
+	quote := make([dynamic]u8, context.temp_allocator)
+	put(&quote, TPM_GENERATED_VALUE, 4)
+	put(&quote, TPM_ST_ATTEST_QUOTE, 2)
+	put(&quote, 4, 2) // the signing key's name
+	append(&quote, 1, 2, 3, 4)
+	put(&quote, len(qualifying), 2)
+	append(&quote, ..qualifying[:])
+	put(&quote, 123456, 8) // clock
+	put(&quote, 7, 4) // resets
+	put(&quote, 1, 4) // restarts
+	put(&quote, 1, 1)
+	put(&quote, 0x2024, 8) // firmware
+	put(&quote, 1, 4) // one selection
+	put(&quote, TPM_ALG_SHA256, 2)
+	put(&quote, 3, 1)
+	mask := u32(1) << uint(len(quoted_values)) - 1
+	append(&quote, u8(mask), u8(mask >> 8), u8(mask >> 16))
+	put(&quote, len(digest), 2)
+	append(&quote, ..digest[:])
+
+	signature: [QUOTE_SIGNATURE_SIZE]u8
+	assert(ecdsa.sign_raw(&ak_private, .SHA256, quote[:], signature[:]))
+
+	b := strings.builder_make(context.temp_allocator)
+	write_attestation(&b, nonce, key[:], ak[:], quote[:], signature[:], sent_values)
+	q.record = strings.to_string(b)
+	q.key = strings.clone(to_hex(key[:]), context.temp_allocator)
+	q.ak = strings.clone(to_hex(ak[:]), context.temp_allocator)
+	return
+}
+
+@(private = "file")
+some_registers :: proc() -> []Digest {
+	values := make([]Digest, 3, context.temp_allocator)
+	for &value, i in values {
+		value[0] = u8(i + 1)
+	}
+	return values
+}
+
+@(test)
+an_attestation_verifies :: proc(t: ^testing.T) {
+	values := some_registers()
+	q := make_quote(NONCE, values, values)
+
+	result := verify_attestation(q.record, {nonce = NONCE, key = q.key}, context.temp_allocator)
+	testing.expect_value(t, result.problem, "")
+	testing.expect(t, result.valid)
+	testing.expect_value(t, result.ak, q.ak)
+	testing.expect_value(t, result.pcr_mask, 0b111)
+	testing.expect_value(t, result.reset_count, 7)
+	testing.expect_value(t, len(result.pcrs), 3)
+
+	enrolled := verify_attestation(q.record, {nonce = NONCE, key = q.key, ak = q.ak}, context.temp_allocator)
+	testing.expect(t, enrolled.valid)
+}
+
+@(test)
+an_attestation_for_another_nonce_or_key_is_caught :: proc(t: ^testing.T) {
+	values := some_registers()
+	q := make_quote(NONCE, values, values)
+
+	testing.expect_value(
+		t,
+		verify_attestation(q.record, {nonce = "ffff", key = q.key}, context.temp_allocator).problem,
+		"not an answer to this nonce and key",
+	)
+	other_key := strings.repeat("ab", KEY_SIZE, context.temp_allocator)
+	testing.expect_value(
+		t,
+		verify_attestation(q.record, {nonce = NONCE, key = other_key}, context.temp_allocator).problem,
+		"not an answer to this nonce and key",
+	)
+
+	// Claiming another key in the record does not help: the TPM signed the
+	// hash of the one it was given.
+	claimed, _ := strings.replace(q.record, q.key, other_key, 1, context.temp_allocator)
+	testing.expect_value(
+		t,
+		verify_attestation(claimed, {nonce = NONCE, key = other_key}, context.temp_allocator).problem,
+		"quote was not made for this nonce and key",
+	)
+}
+
+@(test)
+register_values_that_were_not_quoted_are_caught :: proc(t: ^testing.T) {
+	quoted := some_registers()
+	sent := some_registers()
+	sent[1][5] = 0xff
+	q := make_quote(NONCE, quoted, sent)
+
+	result := verify_attestation(q.record, {nonce = NONCE, key = q.key}, context.temp_allocator)
+	testing.expect_value(t, result.problem, "register values do not match the quote")
+}
+
+@(test)
+an_attestation_by_another_tpm_is_caught :: proc(t: ^testing.T) {
+	values := some_registers()
+	q := make_quote(NONCE, values, values)
+	other := make_quote(NONCE, values, values)
+
+	result := verify_attestation(q.record, {nonce = NONCE, key = q.key, ak = other.ak}, context.temp_allocator)
+	testing.expect_value(t, result.problem, "signed by a different TPM key")
+}
+
+@(test)
+a_changed_quote_is_caught :: proc(t: ^testing.T) {
+	values := some_registers()
+	q := make_quote(NONCE, values, values)
+	// The quote starts with the fixed marker ff544347.
+	changed, _ := strings.replace(q.record, `"quote":"ff544347`, `"quote":"ff544348`, 1, context.temp_allocator)
+
+	result := verify_attestation(changed, {nonce = NONCE, key = q.key}, context.temp_allocator)
+	testing.expect_value(t, result.problem, "bad signature")
+}

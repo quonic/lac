@@ -307,13 +307,177 @@ check "lacd does not list its own programs among them" \
 kill "$second"
 wait "$second" 2>/dev/null
 
-# Idle connections must not keep a game from registering.
+# --- Signed reports ---
+
+# A second game, which fetches what lacd has about it and has it checked the
+# way its server would.
+coproc REPORTER { "$build/reporter" "$socket" 2>"$work/reporter.err"; }
+rsession= rpid=
+if read -r -t 4 line <&"${REPORTER[0]}"; then
+	eval "$(tr ' ' '\n' <<<"$line" | sed -n 's/^session=\([0-9]*\)$/rsession=\1/p; s/^pid=\([0-9]*\)$/rpid=\1/p')"
+fi
+[ -n "$rpid" ] || not_ok "fixture: reporter"
+
+ask() { # ask <request...>: true if the reporter stored a reply
+	local answer
+	echo "$*" >&"${REPORTER[1]}"
+	read -r -t 15 answer <&"${REPORTER[0]}" || return 1
+	asked=$answer
+	[ "${answer%% *}" = ok ]
+}
+new_nonce() { head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
+verdict() { sed -n "1s/.*\"$1\":\"\{0,1\}\([^,\"}]*\).*/\1/p" "$work/verdict"; }
+
+# Fetches every record after number $after, in as many replies as it takes,
+# checking each reply and that it carries on where the one before stopped.
+after=0 key= chain= replies=0
+fetch_all() {
+	local nonce options
+	while :; do
+		replies=$((replies + 1))
+		nonce=$(new_nonce)
+		ask report "$after" "$nonce" "$work/reply" || return 1
+		options=(--nonce "$nonce" --after "$after")
+		[ -n "$key" ] && options+=(--key "$key" --chain "$chain")
+		"$build/lac-verify" report "${options[@]}" <"$work/reply" >"$work/verdict" || return 1
+		[ "$(verdict continuous)" = true ] && [ "$(verdict lost)" = 0 ] || return 1
+		tail -n +2 "$work/verdict" >>"$work/records"
+		after=$(verdict last) key=$(verdict key) chain=$(verdict chain)
+		[ "$after" = "$(verdict latest)" ] && return 0
+		[ "$replies" -lt 50 ] || return 1
+	done
+}
+in_report() { grep -q -- "$1" "$work/records"; }
+
+check "a game fetches its records and they verify" fetch_all
+check "the reports are signed with the key lacd announced" \
+	seen "\"type\":\"key\",\"alg\":\"ed25519\",\"key\":\"$key\""
+check "a report starts with what lacd knows about the machine" \
+	[ "$(head -n 1 "$work/records" | cut -c1-18)" = '{"type":"platform"' ]
+check "a report holds what happened before the game registered" \
+	in_report '"kind":"module_load","name":"nlmon"'
+check "a report holds the game's own session" \
+	in_report "\"type\":\"session\",\"session\":$rsession,\"tgid\":$rpid,"
+if in_report "\"session\":$session,"; then
+	not_ok "a report leaves out what is about another game"
+else
+	ok "a report leaves out what is about another game"
+fi
+
+"$build/poke" vmread "$rpid" || not_ok "fixture: poke vmread on the reporter"
+wait_for "\"session\":$rsession,\"target_tgid\":$rpid,.*\"actor_comm\":\"poke\"}"
+before=$after
+check "a later report continues the earlier one" fetch_all
+check "what was done to the game since is in it" \
+	in_report "\"access\":\"attach\",\"mode\":[0-9]*,\"session\":$rsession,\"target_tgid\":$rpid,"
+
+# One more reply, to see that a changed one does not pass.
+nonce=$(new_nonce)
+ask report "$before" "$nonce" "$work/reply" || not_ok "fixture: report"
+verify() { "$build/lac-verify" report "$@" >"$work/verdict"; }
+check "an unchanged reply verifies" verify --nonce "$nonce" --after "$before" <"$work/reply"
+rejected() { # rejected <problem> <lac-verify arguments...>: reads the reply on stdin
+	local problem=$1
+	shift
+	! verify "$@" && grep -q "\"valid\":false,\"problem\":\"$problem\"" "$work/verdict"
+}
+sed "s/\"actor_comm\":\"poke\"/\"actor_comm\":\"bash\"/" "$work/reply" >"$work/changed"
+check "a reply with a changed record is rejected" \
+	rejected "records do not match the signed chain" --nonce "$nonce" --after "$before" <"$work/changed"
+sed '1d' "$work/reply" >"$work/changed"
+check "a reply with a record removed is rejected" \
+	rejected "record numbers do not add up" --nonce "$nonce" --after "$before" <"$work/changed"
+check "a reply to an older question is rejected" \
+	rejected "not an answer to this nonce" --nonce "$(new_nonce)" --after "$before" <"$work/reply"
+check "a reply that does not continue the last one is rejected" \
+	rejected "chain does not continue the last report" \
+	--nonce "$nonce" --after "$before" --chain "$chain" <"$work/reply"
+
+coproc STRANGER { "$build/reporter" "$socket" unregistered 2>/dev/null; }
+read -r -t 4 line <&"${STRANGER[0]}"
+echo "report 0 $(new_nonce) $work/stranger" >&"${STRANGER[1]}"
+read -r -t 4 line <&"${STRANGER[0]}"
+check "a process that has not registered gets no report" [ "$line" = "failed EPERM" ]
+kill "$STRANGER_PID"
+
+# --- The TPM vouching for lacd's key ---
+
+if [ -e /dev/tpmrm0 ]; then
+	field() { sed -n "s/.*\"$1\":\"\([0-9a-f]*\)\".*/\1/p" "$2"; }
+	attested() { "$build/lac-verify" attest "$@" >"$work/verdict"; }
+
+	nonce=$(new_nonce)
+	ask attest "$nonce" "$work/attestation" || not_ok "fixture: attest ($asked)"
+	check "an attestation of lacd's key verifies" \
+		attested --nonce "$nonce" --key "$key" <"$work/attestation"
+	ak=$(verdict ak)
+
+	# The same, checked without any of lac's code: the TPM's signature
+	# with openssl, and the register values against the kernel's.
+	{
+		printf '3059301306072a8648ce3d020106082a8648ce3d030107034200'
+		field ak "$work/attestation"
+	} | xxd -r -p >"$work/ak.der"
+	field quote "$work/attestation" | xxd -r -p >"$work/quote"
+	der_integer() {
+		local value=$1
+		while [ "${value:0:2}" = 00 ]; do value=${value:2}; done
+		[ $((16#${value:0:1})) -ge 8 ] && value=00$value
+		printf '02%02x%s' $((${#value} / 2)) "$value"
+	}
+	signature=$(field signature "$work/attestation")
+	pair=$(der_integer "${signature:0:64}")$(der_integer "${signature:64:64}")
+	printf '30%02x%s' $((${#pair} / 2)) "$pair" | xxd -r -p >"$work/signature.der"
+	check "openssl accepts the TPM's signature on the quote" \
+		openssl dgst -sha256 -verify "$work/ak.der" -keyform DER \
+		-signature "$work/signature.der" "$work/quote" >/dev/null
+	same=1
+	for register in 0 7 10 23; do
+		kernel=$(tr 'A-F' 'a-f' </sys/class/tpm/tpm0/pcr-sha256/$register)
+		grep -q "\"$register\":\"$kernel\"" "$work/verdict" || same=0
+	done
+	check "the attested register values are the ones the kernel shows" [ "$same" -eq 1 ]
+
+	check "an attestation is not valid for another key" \
+		eval '! attested --nonce "$nonce" --key "$(new_nonce)$(new_nonce)" <"$work/attestation"'
+	check "an attestation is not valid for another nonce" \
+		eval '! attested --nonce "$(new_nonce)" --key "$key" <"$work/attestation"'
+	sed 's/"pcrs":\["\(.\)/"pcrs":["f/; s/"pcrs":\["ff/"pcrs":["0f/' "$work/attestation" >"$work/changed"
+	check "an attestation with a changed register value is rejected" \
+		eval '! attested --nonce "$nonce" --key "$key" <"$work/changed" && grep -q "register values do not match" "$work/verdict"'
+
+	ask attest "$(new_nonce)" "$work/too-soon"
+	check "lacd does not let the TPM be kept busy" [ "$asked" = "failed EBUSY" ]
+	sleep 1.1
+	nonce=$(new_nonce)
+	ask attest "$nonce" "$work/attestation" || not_ok "fixture: second attest ($asked)"
+	check "the TPM's key is the same the next time" \
+		attested --nonce "$nonce" --key "$key" --ak "$ak" <"$work/attestation"
+else
+	echo "skipped - TPM attestation (the guest has no TPM; install swtpm)"
+fi
+kill "$REPORTER_PID" 2>/dev/null
+
+# Any local process may register, so lacd bounds how many sessions it keeps.
+crowd=()
+for i in $(seq 40); do
+	sleep 1 | "$build/reporter" "$socket" >"$work/crowd.$i" 2>&1 &
+	crowd+=("$!")
+done
+wait "${crowd[@]}"
+admitted=$(cat "$work"/crowd.* | grep -c '^session=')
+refused=$(cat "$work"/crowd.* | grep -c 'Too many users')
+check "the number of sessions is bounded ($admitted admitted, $refused refused)" \
+	[ "$admitted" -gt 0 -a "$refused" -gt 0 -a $((admitted + refused)) -eq 40 ]
+
+# Idle connections must not keep a game from registering, and neither must
+# the sessions of the processes above, which have ended.
 "$build/poke" idle "$socket" >"$work/idle.out" 2>"$work/idle.err" &
 idle=$!
 if wait_for '^idle' "$work/idle.out"; then
 	"$build/game" "$socket" >"$work/game2.out" 2>"$work/game2.err" &
 	game2=$!
-	check "a game registers while 200 idle connections are open" wait_for '^session=3 ' "$work/game2.out"
+	check "a game registers while 200 idle connections are open" wait_for '^session=[0-9]* ' "$work/game2.out"
 	cat "$work/game2.err"
 	kill "$game2"
 else
@@ -396,4 +560,6 @@ grep -E '"kind":"(perf|module_load|kernel_access)"|"type":"(module|kernel_state)
 grep '"kind":"bpf_prog"' "$events" | head -n 3
 grep -E '"type":"heartbeat"' "$events" | tail -n 2
 grep '"type":"existing_bpf_prog"' "$work/second.out" | head -n 3
+tail -n 3 "$work/reply" | cut -c1-400
+[ -e "$work/attestation" ] && "$build/lac-verify" attest --nonce "$nonce" --key "$key" <"$work/attestation" | cut -c1-400
 echo "LAC_VM_RESULT=pass"

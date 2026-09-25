@@ -37,7 +37,10 @@ And it checks what it is told:
 - that its own hooks are still attached and still run;
 - and it prints a heartbeat, so that silence can be told from being stopped.
 
-Reports are printed locally; nothing is signed or sent anywhere yet.
+A game fetches the records about itself and about the machine from lacd,
+signed, and passes them to whoever judges it, typically its own server. That
+receiver checks them with `lac-verify`, and can ask the machine's TPM to vouch
+for the key they were signed with. lac itself sends nothing anywhere.
 
 ## Layout
 
@@ -46,8 +49,10 @@ Reports are printed locally; nothing is signed or sent anywhere yet.
 | `bpf/` | Kernel-side eBPF programs (C) | GPL-2.0-only |
 | `lacd/` | Daemon that loads them and prints records (Odin) | AGPL-3.0-or-later |
 | `lacd/crosscheck/` | The comparisons between lists, with unit tests | AGPL-3.0-or-later |
-| `client/` | Library a game builds in to register itself (C) | MPL-2.0 |
-| `tests/fixtures/` | A stand-in game and a stand-in cheat, for the tests | AGPL-3.0-or-later |
+| `evidence/` | The format of signed reports and attestations, and the checks on them, with unit tests | AGPL-3.0-or-later |
+| `verify/` | `lac-verify`, which runs those checks for a receiver | AGPL-3.0-or-later |
+| `client/` | Library a game builds in to register itself and fetch its reports (C) | MPL-2.0 |
+| `tests/fixtures/` | Stand-in games and a stand-in cheat, for the tests | AGPL-3.0-or-later |
 | `tests/vm/`, `tools/vmtest` | End-to-end tests that run in a VM | AGPL-3.0-or-later |
 | `tools/check-bpf-no-usermem` | Build check: the BPF object cannot touch user memory | AGPL-3.0-or-later |
 | `third_party/libbpf` | Pinned libbpf, linked statically | LGPL-2.1 OR BSD-2-Clause |
@@ -68,6 +73,9 @@ Why three licenses:
 - To build: `clang`, `llvm-objdump`, `bpftool`, `odin`, a C compiler, and the
   development files for libelf and zlib.
 - To test: `virtme-ng`, QEMU, and access to `/dev/kvm`. No root on the host.
+  With `swtpm` installed the guest gets a software TPM and the attestation
+  tests run; without it they are skipped. Those tests also use `openssl` and
+  `xxd`.
 
 ## Building
 
@@ -82,7 +90,8 @@ make
 make vm-test
 ```
 
-`make` also runs the unit tests of `lacd/crosscheck`, which need no VM.
+`make` also runs the unit tests of `lacd/crosscheck` and `evidence`, which
+need no VM.
 
 `make vm-test` boots the host's kernel in a throwaway guest, runs `tests/vm/guest.sh` as
 root inside it, and exits 0 only if every test passed. The guest sees the host
@@ -121,10 +130,105 @@ process can only register itself. Registration covers the process, its
 threads, and every process it starts afterwards, until they exit.
 
 lacd registers itself as session 1 when it starts, so that a process reaching
-into lacd is reported the same way. Games are numbered from 2.
+into lacd is reported the same way. Games are numbered from 2. At most 32
+sessions exist at a time; a game and everything it starts is one.
 
-On the wire, registration is one packet each way on a `SOCK_SEQPACKET` unix
-socket: `register`, answered by `ok <session id>` or `error <reason>`.
+### Reports
+
+lacd keeps a log for each session: the records about that session, and the
+records about the machine, including those from before the game registered.
+Records about other games are not in it. The game fetches the log in pieces
+and passes each piece on:
+
+```c
+char reply[LAC_REPLY_MAX];
+long n = lac_report(NULL, after, nonce, reply, sizeof(reply));
+```
+
+`after` is the number of the last record the receiver already has, 0 at the
+start. `nonce` comes from the receiver and is new each time. The reply is
+text: the records, one per line, then two lines from lacd:
+
+```json
+{"type":"statement","version":1,"session":3,"after":74,"first":75,"last":80,"latest":80,"prev_chain":"172f…","chain":"bdd6…","nonce":"55fe…","key":"e104…"}
+{"type":"signature","alg":"ed25519","sig":"48b9…"}
+```
+
+Every record's chain value is the SHA-256 of the previous chain value and the
+record, so the signature over `chain` covers each record up to `last`, in
+order. The receiver runs:
+
+```sh
+lac-verify report --nonce <nonce> --after <after> [--key <key>] [--chain <chain>] < reply
+```
+
+It prints a verdict, then the records if the reply is valid, and exits 0 only
+then:
+
+```json
+{"valid":true,"session":3,"first":75,"last":80,"latest":80,"lost":0,"continuous":true,"key":"e104…","chain":"bdd6…"}
+```
+
+The receiver keeps `last`, `key` and `chain` and passes them as `--after`,
+`--key` and `--chain` the next time. That is what makes a later reply have to
+continue the earlier one. It asks again while `last` is below `latest`.
+
+- `lost` counts records lacd no longer had. A session's log holds the newest
+  1 MiB; a game that fetches too rarely loses the oldest, and the receiver
+  sees how many.
+- `continuous` is false when the reply could not be tied to the previous one
+  or to the start of the log: records were lost, or no `--chain` was given.
+- The key is made when lacd starts and exists only in its memory. A new key
+  means lacd was restarted, and every game has to register again.
+
+A valid report says the records are what the holder of that key recorded,
+complete and in order. It does not say who holds the key.
+
+### Attestation
+
+For that, the receiver can have the machine's TPM vouch for the key:
+
+```c
+long n = lac_attest(NULL, nonce, reply, sizeof(reply));
+```
+
+```sh
+lac-verify attest --nonce <nonce> --key <key> [--ak <tpm key>] < reply
+```
+
+```json
+{"valid":true,"ak":"04c4…","reset_count":1,"restart_count":0,"firmware_version":"2024…","pcrs":{"0":"e21b…","1":"4ad4…"}}
+```
+
+The TPM signs a quote of its platform configuration registers, which the
+firmware, boot loader and kernel extend with what they load, together with a
+hash of lacd's key and the nonce. `ak` is the TPM's signing key; it is the
+same every time on the same TPM, so the receiver remembers it per machine and
+passes it as `--ak` from then on.
+
+A valid attestation says: a machine holding this TPM key booted into the state
+these register values describe, and after the nonce was issued something on
+it asked the TPM to vouch for this report key. It does not say that the
+something was lacd. That follows only if the boot state is one in which
+nothing else could have asked, and judging that from the register values is
+the receiver's job, as is deciding which states it accepts. lac-verify checks
+the signatures and that everything matches; it does not judge.
+
+lacd asks the TPM at most once a second.
+
+### On the wire
+
+Each request is one packet on a `SOCK_SEQPACKET` unix socket, and so is the
+reply:
+
+| Request | Reply |
+|---|---|
+| `register` | `ok <session id>` |
+| `report <after> <nonce>` | The records, statement and signature, one per line |
+| `attest <nonce>` | An attestation record on one line |
+
+Any of them can be answered with `error <reason>` instead. A nonce is 1 to 64
+lower-case hex digits.
 
 ## Output
 
@@ -133,6 +237,7 @@ lacd prints one JSON object per line.
 | `type` | When | Notable fields |
 |---|---|---|
 | `platform` | At startup | See below |
+| `key` | At startup | `key`: the key this run of lacd signs reports with |
 | `existing_bpf_prog` | At startup, once for each eBPF program already loaded | `id`, `prog_type`, `name`, `uid`, `loaded_boot_ns` |
 | `existing_bpf_progs` | At startup, after those | `listed`, `count` |
 | `ready` | Hooks attached and socket open | `programs`, `socket` |
@@ -294,7 +399,9 @@ A field is `null` when the machine does not expose it. Each key is
 allowed binary.
 
 Nothing in this record is proof. It is read on the machine being judged, so
-it is only as trustworthy as that machine until a TPM quote backs it. lacd
+it is only as trustworthy as that machine. An attestation is what a receiver
+can check it against: the TPM's registers reflect the Secure Boot state and
+the keys in `db` and `mok` whatever the machine claims here. lacd
 reports the facts and leaves the verdict to the receiver, which needs its own
 list of acceptable keys: a Microsoft root in `db` says little if `mok` also
 holds a key the owner enrolled.
@@ -316,9 +423,24 @@ holds a key the owner enrolled.
   compared between `/proc/modules` and `/sys/module` only.
 - The checks lacd runs on itself and on the lists run on the machine being
   judged. They catch lists that were made to disagree and hooks that stopped
-  working; whoever controls the kernel can make everything agree. Nothing
-  outside the machine checks that heartbeats keep coming yet.
+  working; whoever controls the kernel can make everything agree.
+  Heartbeats are in every report, so a receiver can see them stop, but only
+  if it looks.
 - A `mismatch` takes two heartbeats to be reported, so 20 seconds by default.
+- lacd's signing key is in its memory. Root on the machine can read it there;
+  doing so is an access to session 1 and is reported, by a lacd that is still
+  honest.
+- The TPM key is trusted from the first time a receiver sees it. Nothing yet
+  checks the manufacturer's certificate for the TPM, so a software TPM passes
+  as well as a real one.
+- lac-verify checks one reply at a time and keeps nothing; remembering keys
+  and chain values, issuing nonces and noticing that heartbeats stopped is up
+  to the receiver.
+- Records about the machine go to every registered game, so a game learns
+  which modules and eBPF programs were loaded and which programs touched
+  lacd-reported interfaces, though nothing about other games' sessions.
+- Asking the TPM blocks lacd for as long as the TPM takes, which on real
+  hardware can be a noticeable fraction of a second.
 - A performance event opened on a whole CPU instead of on a process observes
   the game too, and is not reported.
 - User-space probes created through tracefs are not reported. Probes attached

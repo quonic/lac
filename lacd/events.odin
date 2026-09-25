@@ -32,7 +32,7 @@ handle_event :: proc "c" (ctx: rawptr, data: rawptr, size: c.size_t) -> c.int {
 	case .Process:
 		if size >= size_of(Process_Event) {
 			ev := (^Process_Event)(data)
-			print_process_event(ev)
+			print_process_event(d, ev)
 			on_process_event(d, ev)
 		}
 	case .Module:
@@ -57,7 +57,8 @@ handle_event :: proc "c" (ctx: rawptr, data: rawptr, size: c.size_t) -> c.int {
 		}
 	case:
 		// Still printed, so that the sequence stays complete.
-		fmt.printfln(
+		emitf(
+			d, 0,
 			`{{"type":"event","seq":%d,"ts_boot_ns":%d,"kind":"unknown","kind_number":%d}}`,
 			header.seq, header.ts_boot_ns, u32(header.kind),
 		)
@@ -76,7 +77,7 @@ on_access_event :: proc(d: ^Daemon, ev: ^Access_Event) {
 		ev.seq, ev.ts_boot_ns, "attach" if attach else "read", ev.mode,
 		ev.target_session, ev.target_tgid, ev.actor_session,
 	)
-	finish_with_actor(&b, &ev.actor)
+	finish_with_actor(d, ev.target_session, &b, &ev.actor)
 
 	if attach {
 		report_actor(d, &ev.actor)
@@ -88,8 +89,8 @@ begin_event :: proc(b: ^strings.Builder, header: ^Event_Header, kind: string) {
 	fmt.sbprintf(b, `{{"type":"event","seq":%d,"ts_boot_ns":%d,"kind":"%s",`, header.seq, header.ts_boot_ns, kind)
 }
 
-// Ends an event record with who caused it, and prints it.
-finish_with_actor :: proc(b: ^strings.Builder, actor: ^Actor) {
+// Ends an event record with who caused it, and emits it for `session`.
+finish_with_actor :: proc(d: ^Daemon, session: u64, b: ^strings.Builder, actor: ^Actor) {
 	fmt.sbprintf(
 		b,
 		`"actor_tgid":%d,"actor_pid":%d,"actor_uid":%d,"actor_start_ns":%d,"actor_comm":`,
@@ -97,11 +98,12 @@ finish_with_actor :: proc(b: ^strings.Builder, actor: ^Actor) {
 	)
 	write_json_string(b, actor.comm[:])
 	strings.write_byte(b, '}')
-	fmt.println(strings.to_string(b^))
+	emit(d, session, strings.to_string(b^))
 }
 
 on_map_event :: proc(d: ^Daemon, ev: ^Map_Event) {
-	fmt.printfln(
+	emitf(
+		d, ev.session,
 		`{{"type":"event","seq":%d,"ts_boot_ns":%d,"kind":"exec_map","session":%d,"tgid":%d,"pid":%d,` +
 		`"via":"%s","anonymous":%v,"writable":%v,"suppressed":%d}}`,
 		ev.seq, ev.ts_boot_ns, ev.session, ev.tgid, ev.pid,
@@ -114,7 +116,7 @@ on_map_event :: proc(d: ^Daemon, ev: ^Map_Event) {
 	schedule_snapshot(d, track_process(d, ev.tgid, ev.session), rate_limited)
 }
 
-print_process_event :: proc(ev: ^Process_Event) {
+print_process_event :: proc(d: ^Daemon, ev: ^Process_Event) {
 	change := "unknown"
 	switch ev.change {
 	case .Fork:
@@ -124,7 +126,8 @@ print_process_event :: proc(ev: ^Process_Event) {
 	case .Exit:
 		change = "exit"
 	}
-	fmt.printfln(
+	emitf(
+		d, ev.session,
 		`{{"type":"event","seq":%d,"ts_boot_ns":%d,"kind":"process","session":%d,"change":"%s","tgid":%d,"parent_tgid":%d}}`,
 		ev.seq, ev.ts_boot_ns, ev.session, change, ev.tgid, ev.parent_tgid,
 	)

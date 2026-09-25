@@ -13,14 +13,13 @@ import "core:sys/linux"
 import "core:sys/posix"
 import "core:time"
 
+import "../evidence"
 import "crosscheck"
 
 BPF_OBJECT := #load("../build/lac.bpf.o")
 
 // Also LAC_DEFAULT_SOCKET in client/lac_client.h.
 DEFAULT_SOCKET :: "/run/lac/lacd.sock"
-
-EEXIST :: 17
 
 // From include/uapi/asm-generic/socket.h. SO_PEERPIDFD needs Linux 6.5.
 SOL_SOCKET :: 1
@@ -64,6 +63,10 @@ Daemon :: struct {
 	kernel_state:    string,
 	state_check_due: i64, // in now_ns() time
 
+	// The signed logs games fetch, and the TPM that vouches for the key.
+	reports: Reports,
+	tpm:     Tpm,
+
 	// For lacd's checks on itself; see selfcheck.odin.
 	attached:           [dynamic]Attached,
 	counters_fd:        c.int,
@@ -97,7 +100,7 @@ main :: proc() {
 	for i := 0; i < len(args); i += 1 {
 		switch args[i] {
 		case "--platform":
-			print_platform()
+			fmt.println(platform_record())
 			return
 		case "--socket":
 			i += 1
@@ -122,6 +125,7 @@ main :: proc() {
 	d: Daemon
 	d.started = time.tick_now()
 	d.next_session = LACD_SESSION + 1
+	reports_init(&d)
 	d.heartbeat_interval = heartbeat_seconds * 1000 * MILLISECOND
 	for &fd in d.clients {
 		fd = -1
@@ -193,7 +197,8 @@ main :: proc() {
 
 	// The platform record states the taint flags and lockdown mode as they
 	// are now; later changes are printed as kernel_state records.
-	print_platform()
+	emit(&d, 0, platform_record(), .Pinned)
+	emit(&d, 0, fmt.tprintf(`{{"type":"key","alg":"ed25519","key":"%s"}}`, evidence.to_hex(d.reports.public_key[:])), .Pinned)
 	d.kernel_state = strings.clone(kernel_state())
 	d.state_check_due = now_ns(&d) + KERNEL_STATE_INTERVAL
 	print_existing_bpf_progs(&d)
@@ -202,7 +207,7 @@ main :: proc() {
 		fmt.sbprintf(&b, `{{"type":"ready","programs":%d,"socket":`, programs)
 		write_json_string(&b, transmute([]u8)socket_path)
 		strings.write_byte(&b, '}')
-		fmt.println(strings.to_string(b))
+		emit(&d, 0, strings.to_string(b), .Passing)
 	}
 	register_self(&d)
 
@@ -285,7 +290,7 @@ register_self :: proc(d: ^Daemon) {
 	if rc := bpf_map_update_elem(d.tasks_fd, &key, &record, BPF_NOEXIST); rc < 0 {
 		die_code("register lacd itself", rc)
 	}
-	fmt.printfln(`{{"type":"session","session":%d,"tgid":%d,"uid":%d,"role":"lacd"}}`, LACD_SESSION, pid, linux.getuid())
+	emitf(d, 0, `{{"type":"session","session":%d,"tgid":%d,"uid":%d,"role":"lacd"}}`, LACD_SESSION, pid, linux.getuid())
 	schedule_snapshot(d, track_process(d, u32(pid), LACD_SESSION), false)
 }
 
@@ -376,57 +381,79 @@ serve_client :: proc(d: ^Daemon, slot: int) {
 		return
 	}
 
-	request: [64]u8
-	n, errno := linux.recv(fd, request[:], {.DONTWAIT})
+	request_buf: [MAX_REQUEST]u8
+	n, errno := linux.recv(fd, request_buf[:], {.DONTWAIT})
 	if errno == .EAGAIN {
 		// The slot was handed to a newer connection that has not sent yet.
 		return
 	}
 	if errno == .NONE && n > 0 {
-		reply_buf: [64]u8
-		reply := "error unknown request"
-		if string(request[:n]) == "register" {
-			reply = register_peer(d, fd, reply_buf[:])
-		}
+		reply := answer(d, fd, string(request_buf[:n]))
 		linux.send(fd, transmute([]u8)reply, {.DONTWAIT, .NOSIGNAL})
 	}
 	linux.close(fd)
 	d.clients[slot] = -1
 }
 
-// Marks the process at the other end of `sock` as protected and returns the
-// reply to send. The kernel supplies a pidfd for the peer, so the process is
-// identified without trusting anything it says and without a pid race.
-register_peer :: proc(d: ^Daemon, sock: linux.Fd, reply: []u8) -> string {
+// The longest request: "report", a record number and a nonce.
+MAX_REQUEST :: 128
+
+// The reply to one request. The kernel supplies a pidfd for the process at
+// the other end of `sock`, so the caller is identified without trusting
+// anything it says and without a pid race.
+answer :: proc(d: ^Daemon, sock: linux.Fd, request: string) -> string {
+	verb, _, arguments := strings.partition(request, " ")
+	if verb != "register" && verb != "report" && verb != "attest" {
+		return "error unknown request"
+	}
+
 	pidfd: c.int = -1
 	if peer_option(sock, SO_PEERPIDFD, &pidfd) != .NONE {
 		return "error cannot identify caller"
 	}
 	defer linux.close(linux.Fd(pidfd))
 
+	if verb == "register" {
+		return register_peer(d, sock, pidfd)
+	}
+	// The rest is for processes of a registered game, and answered from
+	// that game's own log.
+	record: Task_Record
+	if bpf_map_lookup_elem(d.tasks_fd, &pidfd, &record) < 0 || record.session == LACD_SESSION {
+		return "error not registered"
+	}
+	if verb == "report" {
+		return report_reply(d, record.session, arguments)
+	}
+	return attestation_reply(d, arguments)
+}
+
+// Marks the process behind `pidfd` as protected.
+register_peer :: proc(d: ^Daemon, sock: linux.Fd, pidfd: c.int) -> string {
+	pidfd := pidfd
 	cred: Peer_Cred
 	peer_option(sock, SO_PEERCRED, &cred)
 
-	record := Task_Record {
-		session = d.next_session,
+	// Already registered, or started by a registered process?
+	record: Task_Record
+	if bpf_map_lookup_elem(d.tasks_fd, &pidfd, &record) == 0 {
+		return fmt.tprintf("ok %d", record.session)
 	}
-	rc := bpf_map_update_elem(d.tasks_fd, &pidfd, &record, BPF_NOEXIST)
-	switch {
-	case rc == -EEXIST:
-		// Already registered, or started by a registered process.
-		if bpf_map_lookup_elem(d.tasks_fd, &pidfd, &record) < 0 {
-			return "error registration failed"
-		}
-	case rc < 0:
+	// The log comes first, so that nothing about the session is missed.
+	if !open_log(d, d.next_session) {
+		return "error too many sessions"
+	}
+	record.session = d.next_session
+	if bpf_map_update_elem(d.tasks_fd, &pidfd, &record, BPF_NOEXIST) < 0 {
+		close_log_if_over(d, record.session)
 		return "error registration failed"
-	case:
-		d.next_session += 1
-		fmt.printfln(`{{"type":"session","session":%d,"tgid":%d,"uid":%d,"role":"game"}}`, record.session, cred.pid, cred.uid)
-		// Report what the game had mapped before it registered, which is
-		// where a library preloaded into it shows up.
-		schedule_snapshot(d, track_process(d, u32(cred.pid), record.session), false)
 	}
-	return fmt.bprintf(reply, "ok %d", record.session)
+	d.next_session += 1
+	emitf(d, record.session, `{{"type":"session","session":%d,"tgid":%d,"uid":%d,"role":"game"}}`, record.session, cred.pid, cred.uid)
+	// Report what the game had mapped before it registered, which is where
+	// a library preloaded into it shows up.
+	schedule_snapshot(d, track_process(d, u32(cred.pid), record.session), false)
+	return fmt.tprintf("ok %d", record.session)
 }
 
 peer_option :: proc(sock: linux.Fd, option: int, value: ^$T) -> linux.Errno {
@@ -445,6 +472,11 @@ usage :: proc() -> ! {
 	fmt.eprintln("usage: lacd [--socket <path>] [--heartbeat <seconds>]")
 	fmt.eprintln("       lacd --platform")
 	os.exit(2)
+}
+
+die :: proc(what: string) -> ! {
+	fmt.eprintfln("lacd: %s", what)
+	os.exit(1)
 }
 
 die_errno :: proc(what: string) -> ! {
