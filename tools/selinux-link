@@ -1,0 +1,34 @@
+#!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# Links a policy module with this machine's SELinux policy, as "semodule -i"
+# would, but into a file: nothing is loaded and no privileges are needed.
+# Fails if the module asks for a type, class or permission that the policy
+# does not have.
+#
+# The result is the machine's policy with the module in it, named as the
+# machine's own policy file is. The service test loads it inside its VM.
+#
+# usage: tools/selinux-link <module.pp> <output-dir>
+set -euo pipefail
+
+module=${1:?usage: selinux-link <module.pp> <output-dir>}
+out=${2:?usage: selinux-link <module.pp> <output-dir>}
+
+type=$(sed -n 's/^SELINUXTYPE=//p' /etc/selinux/config 2>/dev/null || true)
+policy=$(ls "/etc/selinux/${type:-targeted}/policy"/policy.* 2>/dev/null | sort -V | tail -n 1)
+if [ -z "$policy" ]; then
+	echo "selinux-link: this machine has no SELinux policy to link with" >&2
+	exit 1
+fi
+
+mkdir -p "$out"
+# The policy as text, and from that a base module to link with: the modules
+# the policy was built from are for root only.
+checkpolicy -b -M -F -o "$out/base.conf" "$policy" >/dev/null
+checkmodule -M -o "$out/base.mod" "$out/base.conf" >/dev/null
+semodule_package -o "$out/base.pp" -m "$out/base.mod"
+semodule_link -o "$out/linked.pp" "$out/base.pp" "$module" >/dev/null
+semodule_expand "$out/linked.pp" "$out/$(basename "$policy")"
+rm -f "$out/base.conf" "$out/base.mod" "$out/base.pp" "$out/linked.pp"
+echo "selinux-link: $module links with $policy"

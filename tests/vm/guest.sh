@@ -4,10 +4,11 @@
 # End-to-end tests, run as root inside the test VM by tools/vmtest. Prints
 # one "ok"/"not ok" line per test and finishes with LAC_VM_RESULT=pass|fail.
 #
-# usage: guest.sh <build-dir>
+# usage: guest.sh <build-dir> [<steam-linux-runtime-dir>]
 set -u
 
-build=${1:?usage: guest.sh <build-dir>}
+build=${1:?usage: guest.sh <build-dir> [<steam-linux-runtime-dir>]}
+steam_runtime=${2:-}
 
 # This loads BPF programs and pokes at other processes; keep it off the host.
 if ! grep -qw virtme_hostname /proc/cmdline; then
@@ -17,7 +18,9 @@ fi
 
 work=$(mktemp -d)
 events=$work/events.jsonl
-socket=$work/lacd.sock
+# Under /run, as it is on a real machine, and so not among the files a
+# container is shown without being told to.
+socket=$(mktemp -d /run/lac-test.XXXXXX)/lacd.sock
 failed=0
 
 ok() { echo "ok - $1"; }
@@ -74,7 +77,14 @@ inject_hash=$(sha256 "$build/libinject.so")
 # A device node like /dev/zero, but somewhere that allows executable mappings.
 mknod "$work/device" c 1 5
 
-"$build/lacd" --socket "$socket" --heartbeat 1 >"$events" 2>"$work/lacd.err" &
+# lacd is started with the part of root's power that its service unit leaves
+# it, so that what passes here passes there.
+capabilities=$(sed -n 's/^CapabilityBoundingSet=//p' "$(dirname "$0")/../../packaging/lacd.service.in" |
+	tr 'A-Z ' 'a-z,' | sed 's/cap_/+/g')
+[ -n "$capabilities" ] || not_ok "test setup: the service unit names no capabilities"
+as_service=(setpriv --bounding-set "-all,$capabilities")
+
+"${as_service[@]}" "$build/lacd" --socket "$socket" --heartbeat 1 >"$events" 2>"$work/lacd.err" &
 lacd=$!
 check "lacd loads and attaches" wait_for '"type":"ready"'
 check "lacd says whether it could list the eBPF programs loaded before it" \
@@ -122,6 +132,14 @@ reported "a child that ran another program is covered" "$session" "$execed" vmre
 
 check "access from inside the session is marked as such" \
 	wait_for "\"session\":$session,\"target_tgid\":$pid,\"actor_session\":$session,.*\"actor_comm\":\"game\"}"
+
+# Looking at a process is what "ps" does, to every process, every time.
+bash -c 'for _ in 1 2 3; do [ -e "/proc/$1/exe" ]; done; sleep 0.2' looker "$pid" &
+looker=$!
+wait "$looker"
+looked="\"access\":\"read\",\"mode\":[0-9]*,\"session\":$session,\"target_tgid\":$pid,\"actor_session\":0,\"actor_tgid\":$looker,"
+check "a process looking at the game is reported" wait_for "$looked"
+check "a process looking again is not reported again" [ "$(count "$looked")" -eq 1 ]
 
 for action in vmread procmem ptrace; do
 	"$build/poke" "$action" "$bystander" || not_ok "fixture: poke $action on the bystander"
@@ -293,7 +311,7 @@ check "a process opening /dev/mem repeatedly is reported once" \
 check "opening /proc/kcore is reported" wait_for "$(kernel_access kcore "$!")"
 
 # A second lacd stands in for some other loader of eBPF programs.
-"$build/lacd" --socket "$work/second.sock" >"$work/second.out" 2>&1 &
+"${as_service[@]}" "$build/lacd" --socket "$work/second.sock" >"$work/second.out" 2>&1 &
 second=$!
 check "another eBPF program being loaded is reported" \
 	wait_for "\"kind\":\"bpf_prog\",\"prog_type\":\"lsm\",.*\"name\":\"lac_mmap_file\",\"actor_tgid\":$second,.*\"actor_comm\":\"lacd\"}"
@@ -458,6 +476,126 @@ else
 fi
 kill "$REPORTER_PID" 2>/dev/null
 
+# --- Games started through the launcher ---
+
+# Where the launcher and what it starts look for lacd.
+export LAC_SOCKET=$socket
+lac=$build/lac
+session_of() { # session_of <pid>: the session that process registered as
+	sed -n "s/.*\"type\":\"session\",\"session\":\([0-9]*\),\"tgid\":$1,.*/\1/p" "$events" | tail -n 1
+}
+connect_event() { # connect_event <session> <listener pid> <actor's session>
+	echo "\"kind\":\"connect\",\"session\":$1,\"listener_tgid\":$2,\"actor_session\":$3,.*\"actor_comm\":\"poke\"}"
+}
+
+# What a game under Wine looks like from outside: a launcher that turns into
+# what starts everything else, part of which is a server the rest talks to.
+"$lac" run -- bash -c '
+	"$1/server" "$2/served.sock" >"$2/server.out" &
+	until grep -q "^listening" "$2/server.out" 2>/dev/null; do sleep 0.05; done
+	"$1/poke" connect "$2/served.sock"
+	echo connected >"$2/inside.out"
+	wait' launcher "$build" "$work" 2>"$work/launcher.err" &
+launcher=$!
+wait_for '^connected' "$work/inside.out" || not_ok "fixture: server under the launcher"
+server=$(sed -n 's/^listening pid=//p' "$work/server.out")
+lsession=$(session_of "$launcher")
+check "the launcher registers and becomes the command" [ -n "$lsession" ]
+check "the program the launcher became is reported with its hash" \
+	wait_for "\"type\":\"mapping\",\"session\":$lsession,\"tgid\":$launcher,\"path\":\"[^\"]*/bash\",.*\"sha256\":\"$(sha256 "$(command -v bash)")\""
+reported "what the command starts is in the session" "$lsession" "$server" vmread
+sleep 0.3
+if seen "\"kind\":\"connect\",\"session\":$lsession,"; then
+	not_ok "a connection from inside the session is not reported"
+else
+	ok "a connection from inside the session is not reported"
+fi
+"$build/poke" connect "$work/served.sock" || not_ok "fixture: poke connect"
+check "a process from outside connecting to a game's socket is reported" \
+	wait_for "$(connect_event "$lsession" "$server" 0)"
+check "a process connecting again is not reported again" \
+	[ "$(count "$(connect_event "$lsession" "$server" 0)")" -eq 1 ]
+"$lac" run -- "$build/poke" connect "$work/served.sock" || not_ok "fixture: poke connect from a session"
+check "a connection from another session says which" \
+	wait_for "$(connect_event "$lsession" "$server" '[1-9][0-9]*')"
+
+LAC_SOCKET=$work/nowhere.sock "$build/lac" run -- sh -c 'exit 7' 2>"$work/unregistered.err"
+check "without lacd the launcher still starts the command" \
+	[ $? -eq 7 -a -s "$work/unregistered.err" ]
+LAC_SOCKET=$work/nowhere.sock "$build/lac" run --require -- sh -c 'exit 7' 2>/dev/null
+check "unless told that the command needs lacd" [ $? -eq 125 ]
+"$lac" report 0 "$(new_nonce)" >"$work/stranger" 2>"$work/stranger.err"
+check "the launcher gets a process outside a session no report" \
+	[ $? -eq 1 -a ! -s "$work/stranger" -a "$(cat "$work/stranger.err")" = "lac: not registered" ]
+
+# --- Games in containers ---
+
+# A container as the Steam Linux Runtime makes them, but with process ids
+# of its own as well: what is inside sees other numbers than lacd does.
+if command -v bwrap >/dev/null; then
+	box() {
+		bwrap --unshare-pid --unshare-ipc --dev-bind / / --proc /proc \
+			--tmpfs /run --ro-bind "${socket%/*}" "${socket%/*}" "$@"
+	}
+
+	nonce=$(new_nonce)
+	"$lac" run -- bwrap --unshare-pid --unshare-ipc --dev-bind / / --proc /proc \
+		--tmpfs /run --ro-bind "${socket%/*}" "${socket%/*}" \
+		bash -c '
+			"$1/lac" report 0 "$3" >"$2/boxed.report" 2>"$2/boxed.err"
+			echo "fetched pid=$$" >"$2/boxed.out"
+			exec sleep 301' boxed "$build" "$work" "$nonce" &
+	boxed=$!
+	wait_for '^fetched' "$work/boxed.out" || not_ok "fixture: container under the launcher ($(cat "$work/boxed.err" 2>/dev/null))"
+	bsession=$(session_of "$boxed")
+	"$build/lac-verify" report --nonce "$nonce" <"$work/boxed.report" >"$work/verdict"
+	check "a game in a container fetches a report of the launcher's session" \
+		[ $? -eq 0 -a -n "$bsession" -a "$(verdict session)" = "$bsession" ]
+	inner=$(pgrep -n -x -f 'sleep 301')
+	check "inside the container the process has another id" \
+		[ -n "$inner" -a "$(sed -n 's/^fetched pid=//p' "$work/boxed.out")" != "$inner" ]
+	reported "a process inside the container is covered" "$bsession" "$inner" vmread
+	kill "$boxed" "$inner" 2>/dev/null
+
+	# Without the launcher: the game registers from inside.
+	sleep 5 | box "$build/reporter" "$socket" >"$work/boxed-reporter.out" 2>&1 &
+	wait_for '^session=' "$work/boxed-reporter.out" || not_ok "fixture: reporter in a container"
+	inner=$(pgrep -n -x reporter)
+	check "a game registering inside a container is known by its real process id" \
+		[ -n "$inner" -a "$(session_of "$inner")" = "$(sed -n 's/^session=\([0-9]*\) .*/\1/p' "$work/boxed-reporter.out")" ]
+	check "which is not the one it has inside" \
+		[ "$(sed -n 's/.* pid=//p' "$work/boxed-reporter.out")" != "$inner" ]
+	kill "$inner" 2>/dev/null
+else
+	echo "skipped - games in containers (bwrap is not installed)"
+fi
+
+# The real thing: the container Steam runs games and Proton in. It shows a
+# game only part of the machine's files, and lacd's socket is not among them
+# unless the launcher asks for it.
+if [ -n "$steam_runtime" ]; then
+	export HOME=/root XDG_RUNTIME_DIR=/run/user/0 PRESSURE_VESSEL_VARIABLE_DIR=$work/pressure-vessel
+	mkdir -p "$XDG_RUNTIME_DIR" "$PRESSURE_VESSEL_VARIABLE_DIR"
+	cp "$build/lac" "$work/lac"
+
+	nonce=$(new_nonce)
+	"$lac" run -- "$steam_runtime/run" -- sh -c '
+		"$1/lac" report 0 "$2" >"$1/steam.report" 2>"$1/steam.err"
+		echo "$$" >"$1/steam.pid"' steam "$work" "$nonce" >"$work/steam.out" 2>&1 &
+	steam=$!
+	wait "$steam"
+	"$build/lac-verify" report --nonce "$nonce" <"$work/steam.report" >"$work/verdict"
+	check "a game in the Steam Linux Runtime fetches a report of the launcher's session" \
+		[ $? -eq 0 -a "$(verdict session)" = "$(session_of "$steam")" ]
+	[ -s "$work/steam.report" ] || { cat "$work/steam.err"; grep -v ' W: ' "$work/steam.out" | tail -n 20; }
+
+	"$steam_runtime/run" -- "$work/lac" report 0 "$nonce" >/dev/null 2>"$work/steam.err"
+	check "which it could not reach had the launcher not asked the runtime to show it" \
+		grep -qx "lac: lacd is not running" "$work/steam.err"
+else
+	echo "skipped - games in the Steam Linux Runtime (none found)"
+fi
+
 # Any local process may register, so lacd bounds how many sessions it keeps.
 crowd=()
 for i in $(seq 40); do
@@ -540,6 +678,99 @@ else
 fi
 
 kill "$lacd" "$bystander" 2>/dev/null
+wait "$lacd" 2>/dev/null
+
+# --- lacd in its SELinux domain ---
+
+# The machine's policy with lac's module in it (make selinux-check), loaded
+# here, where no policy was loaded before. SELinux refuses nothing in this
+# guest but logs what it would refuse, and that is what is looked at: lacd
+# is run in the module's domain, does its work, and may not have needed
+# anything the module does not allow.
+#
+# Not everything it logs counts. The guest's files have no labels
+# ("virtiofs_t", and "tmpfs_t" for what this script made), so the module's
+# rules about files are not put to the test, and neither is being started by
+# systemd: here it is this script ("kernel_t"), which also hands lacd the
+# guest's console without meaning to.
+policy=$(ls "$build"/selinux/policy.* 2>/dev/null | head -n 1)
+if [ -z "$policy" ] || ! command -v load_policy runcon restorecon >/dev/null; then
+	echo "skipped - lacd in its SELinux domain (needs make selinux-check and the SELinux tools)"
+else
+	selinux=/etc/selinux/$(sed -n 's/^SELINUXTYPE=//p' /etc/selinux/config)
+	mountpoint -q /sys/fs/selinux || mount -t selinuxfs selinuxfs /sys/fs/selinux
+	cp "$policy" "$selinux/policy/$(basename "$policy")"
+	load_policy
+	check "the machine's policy loads with the module in it" \
+		[ $? -eq 0 -a "$(cat /sys/fs/selinux/enforce)" = 0 ]
+	# Devices get their labels from udev, which is not running here.
+	restorecon /dev/null
+	[ -e /dev/tpmrm0 ] && restorecon /dev/tpmrm0
+	# Without a daemon to take them, the kernel prints only so many of
+	# SELinux's messages in a row unless told not to hold back.
+	echo 0 >/proc/sys/kernel/printk_ratelimit
+	echo "lac test: in the domain" >/dev/kmsg
+
+	# Its socket is where it is on a real machine, in a directory that
+	# has the label the module's file contexts give it there.
+	unset LAC_SOCKET
+	mkdir -p /run/lac
+	chcon system_u:object_r:lacd_var_run_t:s0 /run/lac
+
+	confined=$work/confined.jsonl
+	"${as_service[@]}" runcon system_u:system_r:lacd_t:s0 \
+		"$build/lacd" --heartbeat 1 >"$confined" 2>"$work/confined.err" &
+	lacd=$!
+	check "lacd starts in its domain" wait_for '"type":"ready"' "$confined"
+	check "and is in it" \
+		[ "$(tr -d '\0' <"/proc/$lacd/attr/current")" = system_u:system_r:lacd_t:s0 ]
+
+	nonce=$(new_nonce)
+	"$lac" run -- sh -c '"$1" report 0 "$2" >"$3.part" && mv "$3.part" "$3"; exec sleep 302' \
+		confined "$lac" "$nonce" "$work/confined.report" &
+	cgame=$!
+	for _ in $(seq 40); do
+		[ -e "$work/confined.report" ] && break
+		sleep 0.1
+	done
+	"$build/lac-verify" report --nonce "$nonce" <"$work/confined.report" >"$work/verdict"
+	check "in its domain: a game registers and its report verifies" [ $? -eq 0 ]
+	csession=$(verdict session) key=$(verdict key)
+	check "in its domain: lacd hashes what the game runs" \
+		wait_for "\"type\":\"mapping\",\"session\":$csession,\"tgid\":$cgame,\"path\":\"[^\"]*/sleep\",.*\"sha256\":\"$(sha256 "$(command -v sleep)")\"" "$confined"
+	"$build/poke" vmread "$cgame" linger &
+	check "in its domain: access to the game is reported" \
+		wait_for "\"access\":\"attach\",\"mode\":[0-9]*,\"session\":$csession,\"target_tgid\":$cgame,.*\"actor_comm\":\"poke\"}" "$confined"
+	check "in its domain: lacd hashes the program that did it" \
+		wait_for "\"type\":\"actor\",\"tgid\":$!,.*\"exe\":\"[^\"]*/poke\",\"sha256\":\"$(sha256 "$build/poke")\"" "$confined"
+	wait "$!"
+	if [ -e /dev/tpmrm0 ]; then
+		nonce=$(new_nonce)
+		"$lac" run -- "$lac" attest "$nonce" >"$work/confined.attestation" 2>"$work/confined.attest.err"
+		"$build/lac-verify" attest --nonce "$nonce" --key "$key" <"$work/confined.attestation" >"$work/verdict"
+		check "in its domain: the TPM vouches for lacd's key" [ $? -eq 0 ]
+	fi
+	check "in its domain: lacd's test of its own hooks passes" \
+		wait_for '"type":"heartbeat","count":3,.*"hooks_silent":\[\],.*"links_lost":\[\],"processes_checked":true,"modules_checked":true,"mismatches":0}' "$confined"
+	kill "$cgame" "$lacd" 2>/dev/null
+	wait "$lacd" 2>/dev/null
+
+	dmesg | sed -n '/lac test: in the domain/,$p' |
+		grep 'avc: .*scontext=system_u:system_r:lacd_t:' | grep -v 'path="/dev/vport' >"$work/avc"
+	sed 's/.*avc:  denied  \({[^}]*}\).*tcontext=[^:]*:[^:]*:\([^:]*\):.* tclass=\([a-z_0-9]*\).*/\3 \1 on \2/' "$work/avc" |
+		sort | uniq -c >"$work/avc.summary"
+	logged=$(dmesg | grep -c 'avc: ')
+	if [ "$logged" -eq 0 ]; then
+		not_ok "test setup: SELinux logs nothing in this guest"
+	fi
+	if grep -qv ' on \(virtiofs_t\|tmpfs_t\|kernel_t\)$' "$work/avc.summary"; then
+		not_ok "in its domain: lacd needs nothing the module does not allow"
+	else
+		ok "in its domain: lacd needs nothing the module does not allow"
+	fi
+	echo "--- what SELinux would have refused lacd ($(wc -l <"$work/avc") of the $logged lines it logged) ---"
+	cat "$work/avc.summary"
+fi
 
 if [ "$failed" -ne 0 ]; then
 	echo "--- lacd stderr ---"

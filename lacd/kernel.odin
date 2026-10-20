@@ -29,6 +29,7 @@ Event_Kind :: enum u32 {
 	Kernel_Access = 6,
 	Perf          = 7,
 	Module_Free   = 8,
+	Connect       = 9,
 }
 
 Event_Header :: struct {
@@ -154,6 +155,15 @@ Perf_Event :: struct {
 	_:              u32,
 }
 
+Connect_Event :: struct {
+	using header:   Event_Header,
+	actor:          Actor,
+	target_session: u64,
+	actor_session:  u64,
+	listener_tgid:  u32,
+	_:              u32,
+}
+
 Module_Free_Event :: struct {
 	using header: Event_Header,
 	actor:        Actor,
@@ -214,6 +224,7 @@ Vma_Record :: struct {
 #assert(size_of(Bpf_Prog_Event) == 104)
 #assert(size_of(Kernel_Access_Event) == 88)
 #assert(size_of(Perf_Event) == 120)
+#assert(size_of(Connect_Event) == 104)
 #assert(size_of(Module_Free_Event) == 136)
 #assert(size_of(Listed_Task) == 24)
 #assert(size_of(Listed_Prog) == 40)

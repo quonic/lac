@@ -18,7 +18,9 @@ game and everything it starts:
   loaded before it registered;
 - executable memory that no file backs, and memory made executable after it
   was written;
-- performance counters, hardware breakpoints and probes aimed at it.
+- performance counters, hardware breakpoints and probes aimed at it;
+- any process from outside connecting to a unix socket that one of its
+  processes listens on.
 
 Code running in the kernel can read any process, so lac also reports, for the
 whole machine and from the moment it starts:
@@ -42,6 +44,10 @@ signed, and passes them to whoever judges it, typically its own server. That
 receiver checks them with `lac-verify`, and can ask the machine's TPM to vouch
 for the key they were signed with. lac itself sends nothing anywhere.
 
+A game that cannot register itself, such as a Windows game under Proton, is
+started through a launcher that registers for it. lacd installs as a systemd
+service that keeps five of root's capabilities and has no network.
+
 ## Layout
 
 | Path | What it is | License |
@@ -52,9 +58,12 @@ for the key they were signed with. lac itself sends nothing anywhere.
 | `evidence/` | The format of signed reports and attestations, and the checks on them, with unit tests | AGPL-3.0-or-later |
 | `verify/` | `lac-verify`, which runs those checks for a receiver | AGPL-3.0-or-later |
 | `client/` | Library a game builds in to register itself and fetch its reports (C) | MPL-2.0 |
+| `client/lac/` | `lac`, the same as a program, for games that cannot build the library in (Odin) | MPL-2.0 |
+| `packaging/` | The systemd unit and an SELinux policy module | AGPL-3.0-or-later |
 | `tests/fixtures/` | Stand-in games and a stand-in cheat, for the tests | AGPL-3.0-or-later |
 | `tests/vm/`, `tools/vmtest` | End-to-end tests that run in a VM | AGPL-3.0-or-later |
 | `tools/check-bpf-no-usermem` | Build check: the BPF object cannot touch user memory | AGPL-3.0-or-later |
+| `tools/selinux-link` | Build check: the SELinux module fits this machine's policy | AGPL-3.0-or-later |
 | `third_party/libbpf` | Pinned libbpf, linked statically | LGPL-2.1 OR BSD-2-Clause |
 
 Why three licenses:
@@ -62,9 +71,9 @@ Why three licenses:
 - The kernel only loads LSM programs that declare a GPL-compatible license,
   and AGPL-3.0 is not compatible with the kernel's GPL-2.0, so `bpf/` is
   GPL-2.0-only.
-- The client is linked into games. Under MPL-2.0, changes to the client's own
-  files must be published, but the game it is linked into keeps its own
-  license.
+- The client is linked into games, or shipped with them. Under MPL-2.0,
+  changes to the client's own files must be published, but the game keeps its
+  own license.
 
 ## Requirements
 
@@ -75,7 +84,10 @@ Why three licenses:
 - To test: `virtme-ng`, QEMU, and access to `/dev/kvm`. No root on the host.
   With `swtpm` installed the guest gets a software TPM and the attestation
   tests run; without it they are skipped. Those tests also use `openssl` and
-  `xxd`.
+  `xxd`. Three more groups of tests run only if what they need is there:
+  games in containers (`bwrap`), games in the Steam Linux Runtime (Steam's
+  "sniper" runtime, installed for the current user), and lacd in its SELinux
+  domain (`checkpolicy`, `policycoreutils`, and a machine that uses SELinux).
 
 ## Building
 
@@ -102,17 +114,65 @@ in `build/vm-test.log`.
 - `LAC_KERNEL=v6.12 make vm-test` boots another kernel (a version to download,
   or a path to a kernel image).
 - `LAC_VM_TIMEOUT=600 make vm-test` changes the time limit in seconds.
+- `LAC_STEAM_RUNTIME=<directory> make vm-test` names the Steam Linux Runtime
+  to test in; empty for none.
+
+In these tests lacd runs with the capabilities its systemd unit leaves it,
+which the script reads from the unit.
+
+```sh
+make vm-test-service
+```
+
+boots the same guest with systemd in charge, installs lac into it with
+`make install`, and tests lacd as the service: started from its unit, with
+everything the unit takes away. This uses a mode that virtme-ng calls
+experimental, and the guest starts this machine's own services as well, since
+its files are this machine's; it has passed here and may not everywhere. Its
+log is `build/vm-test-service.log`.
 
 Do not load the BPF programs or run the fixtures on a machine you care about;
 `guest.sh` refuses to run outside the guest for that reason.
 
-## Using it
-
-The daemon needs root. It listens on `/run/lac/lacd.sock` unless told
-otherwise:
+## Installing
 
 ```sh
-build/lacd [--socket <path>] [--heartbeat <seconds>]
+sudo make install
+sudo systemctl daemon-reload
+sudo systemctl enable --now lacd
+```
+
+`make install` puts `lacd`, `lac` and `lac-verify` in `/usr/local/bin`, the
+client's header and a static library for it in `/usr/local/include` and
+`/usr/local/lib`, and `lacd.service` where systemd looks for units. `PREFIX`
+and `DESTDIR` work as usual; the directories can also be set one by one, see
+the top of the `Makefile`.
+
+The unit starts lacd as root with five capabilities and nothing else of
+root's power:
+
+| Capability | What lacd does with it |
+|---|---|
+| `CAP_BPF`, `CAP_PERFMON` | Loads and attaches its eBPF programs |
+| `CAP_CHECKPOINT_RESTORE` | Opens the files a game has mapped, through `/proc/<pid>/map_files` |
+| `CAP_SYS_PTRACE` | Sees which program another user's process is running |
+| `CAP_DAC_READ_SEARCH` | Reads a file to hash it, whoever owns it |
+
+It also gives lacd no network, a read-only view of the files, no device but
+the TPM, and the system calls a service ordinarily makes plus the two for
+eBPF and performance events. lacd's records go to the journal:
+
+```sh
+journalctl -u lacd -o cat
+```
+
+## Using it
+
+Without the service, the daemon is started by hand, as root. It listens on
+`/run/lac/lacd.sock` unless told otherwise:
+
+```sh
+lacd [--socket <path>] [--heartbeat <seconds>]
 ```
 
 `--heartbeat` sets how often lacd checks on itself and prints a heartbeat;
@@ -132,6 +192,47 @@ threads, and every process it starts afterwards, until they exit.
 lacd registers itself as session 1 when it starts, so that a process reaching
 into lacd is reported the same way. Games are numbered from 2. At most 32
 sessions exist at a time; a game and everything it starts is one.
+
+With `NULL` for the path, the client looks for lacd where the environment
+variable `LAC_SOCKET` says, or else at `/run/lac/lacd.sock`.
+
+### Games that cannot register themselves
+
+A game under Wine or Proton is a Windows program and cannot call the client
+library, and some games nobody is going to rebuild. `lac` registers for them:
+
+```sh
+lac run [--require] [--] <command> [<argument>...]
+```
+
+It registers itself and then becomes the command. Registration covers
+everything a process starts, so the session is the command and all that comes
+of it. As a game's launch options in Steam:
+
+```
+lac run %command%
+```
+
+For a game under Proton, what Steam starts there is the Steam Linux Runtime,
+then Wine, Wine's server, and the game, so all of them are in the session.
+
+- If lacd cannot be reached, `lac run` says so and starts the command all the
+  same; the game finds out when it asks for a report. With `--require` it
+  exits with status 125 instead.
+- `lac report <after> <nonce>` and `lac attest <nonce>` print exactly what
+  `lac_report()` and `lac_attest()` return, for a process of the session to
+  run and pass on. Wine starts Linux programs as well as Windows ones, so a
+  game under Wine can run `lac` itself.
+- `lac` is one file with no libraries to find, so that it runs inside a
+  container, where the libraries are other ones. The Steam Linux Runtime
+  does not show a game the machine's `/usr`, so a game ships its own copy.
+- The Steam Linux Runtime does not show a game `/run/lac` either. `lac run`
+  asks it to, by adding the socket's directory to
+  `PRESSURE_VESSEL_FILESYSTEMS_RO`. A game in that runtime which registers
+  itself and is not started through `lac run` needs that variable set some
+  other way.
+- Process ids in a container can differ from the machine's. lacd is told who
+  is calling by the kernel, and its records carry the machine's ids.
 
 ### Reports
 
@@ -265,13 +366,23 @@ dropped. Their `kind` is one of:
 | `module_free` | A kernel module was removed | `name`, `actor_*` |
 | `bpf_prog` | An eBPF program was loaded | `prog_type`, `attach_type`, `name`, `actor_*` |
 | `kernel_access` | A process opened a way into kernel or physical memory | `access`, `actor_*` |
+| `connect` | A process from outside a session connected to a unix socket that a process of the session listens on | `session`, `listener_tgid`, `actor_session`, `actor_*` |
 
 In an `access_check`, `actor_session` is 0 unless the actor is itself part of
 a registered game; when it equals `session`, the game is touching its own
-processes.
+processes. An `attach` is reported every time. A `read` is what every tool
+that lists processes does to every process, again and again, so it is
+reported once for each pair of processes.
+
+A `connect` is reported once for each connecting process and session. There
+is nothing wrong with a connection as such. It is reported because it is how
+one process gets another to act for it: any program that joins a game's Wine
+session can ask Wine's server to read and write the game's memory, and what
+lac then sees is the server, which belongs to the game, doing so.
 
 An `actor` record follows the first attach-level `access_check` by a process,
-and its first `perf`, `module_load`, `bpf_prog` or `kernel_access` event.
+and its first `perf`, `module_load`, `bpf_prog`, `kernel_access` or `connect`
+event.
 
 An `exec_map` event says that something changed, not what the process now
 holds. A JIT compiler changes its memory thousands of times a second, so
@@ -311,7 +422,7 @@ programs as a matter of routine.
 
 ```json
 {"type":"heartbeat","count":6,"uptime_ns":5072843346,"last_seq":42,"dropped":0,
- "hooks_checked":5,"hooks_silent":[],"links_checked":13,"links_lost":[],
+ "hooks_checked":5,"hooks_silent":[],"links_checked":15,"links_lost":[],
  "processes_checked":true,"modules_checked":true,"mismatches":0}
 ```
 
@@ -327,7 +438,7 @@ programs as a matter of routine.
 
 Before each heartbeat lacd does something harmless that must reach a hook,
 such as mapping a page nothing can use, and asks the kernel side whether its
-program ran. Five of the thirteen hooks can be set off this way:
+program ran. Five of the fifteen hooks can be set off this way:
 `ptrace_access_check`, `mmap_file`, `file_mprotect`, `perf_event_alloc` and
 `bpf_prog_load`. The rest would need a process to be started or a module to
 be loaded, and are only covered by `links_lost`.
@@ -406,7 +517,58 @@ reports the facts and leaves the verdict to the receiver, which needs its own
 list of acceptable keys: a Microsoft root in `db` says little if `mok` also
 holds a key the owner enrolled.
 
+## SELinux
+
+On a machine that uses SELinux, nothing has to be done: a service the policy
+knows nothing about runs unconfined on Fedora, and lacd works that way.
+
+`packaging/selinux/` holds a policy module that gives lacd a domain of its
+own instead, `lacd_t`, and its socket a label of its own, so that policy can
+say who may talk to it:
+
+```sh
+make selinux-check
+sudo semodule -i build/lac.pp
+sudo restorecon -v /usr/local/bin/lacd
+sudo systemctl restart lacd
+```
+
+`make selinux-check` builds the module and links it with the machine's own
+policy into a file, the way `semodule -i` would link it into the system, to
+show that it fits. That loads nothing and needs no privileges.
+
+The domain is permissive: what the module's rules do not allow is logged and
+allowed all the same. The tests run lacd in the domain, with the machine's
+policy and the module loaded in the guest, and lacd did its work without
+needing anything outside the rules; but the guest's files have no labels, so
+the rules about files have never been put to the test, and neither has being
+started by systemd on a machine where SELinux refuses things. Look at
+`ausearch -m avc -c lacd` on a real machine before taking `permissive` out
+of the module.
+
+SELinux is asked before lac's kernel side is. What SELinux refuses a process,
+lac never hears of. The same goes for lacd's test of its own hooks, which has
+to get past SELinux to reach them; the module's rules allow what the test
+does.
+
 ## Known limits
+
+- None of this has been tried with a real game under Proton or Wine. What the
+  tests run is the Steam Linux Runtime container, with a stand-in for the
+  game inside it, and a stand-in for Wine's server. Steam installed as a
+  Flatpak has not been tried at all; there, `lac` and lacd's socket both
+  have to be made visible to the sandbox first.
+- A `connect` is reported for sockets that started listening when their
+  process was already in a session, which under `lac run` is all of them. It
+  covers stream and sequenced-packet unix sockets, not datagram sockets, and
+  no other way processes have of asking things of each other.
+- A Wine server that was already running when the game was started through
+  `lac run` is not part of the session. What it does to the game is then
+  reported as access from outside, and connections to it are not reported.
+- The SELinux module has not been used where SELinux refuses things; see
+  above.
+- There is no distribution package. One would need the Odin compiler to be
+  packaged first.
 
 - A new child process can be looked up by id for an instant before it is
   marked as part of the session.

@@ -21,7 +21,9 @@ extern "C" {
  * Registration lasts until those processes exit. Registering again returns
  * the same session.
  *
- * socket_path may be NULL for LAC_DEFAULT_SOCKET. On success returns 0 and
+ * socket_path is where lacd listens; NULL stands for what the environment
+ * variable LAC_SOCKET says, or else LAC_DEFAULT_SOCKET, and is what a game
+ * should pass. On success returns 0 and
  * stores the session id in *session; on failure returns a negative errno
  * value, -EUSERS if lacd already has as many sessions as it allows. Never
  * blocks for more than about two seconds.

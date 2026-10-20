@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+[Unit]
+Description=lac anti-cheat daemon
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=@BINDIR@/lacd
+Restart=on-failure
+RestartSec=2
+
+# Where the socket is: /run/lac/lacd.sock.
+RuntimeDirectory=lac
+RuntimeDirectoryMode=0755
+
+# Every record is a line in the journal, and a game being started is many.
+LogRateLimitIntervalSec=0
+
+# lacd is root because of what it does to the kernel and what it reads about
+# other processes. This is the part of root's power it uses:
+#   CAP_BPF, CAP_PERFMON      load and attach its eBPF programs
+#   CAP_CHECKPOINT_RESTORE    open the files a game has mapped, by the
+#                             kernel's own handles in /proc/<pid>/map_files
+#   CAP_SYS_PTRACE            see which program another user's process runs
+#   CAP_DAC_READ_SEARCH       read a file to hash it, whoever owns it
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_CHECKPOINT_RESTORE CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+
+# It talks to the machine's own processes over its socket and to nothing
+# else; what it has to say reaches a server through the games.
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+
+# It writes nothing but its socket. Its view of the files is otherwise left
+# as it is: what it hashes it must see where the game sees it.
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+
+# The one device it uses is the TPM.
+DevicePolicy=closed
+DeviceAllow=/dev/tpmrm0 rw
+
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service bpf perf_event_open
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

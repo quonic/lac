@@ -15,6 +15,9 @@
 char LICENSE[] SEC("license") = "GPL";
 
 /* Not in vmlinux.h: these are macros in the kernel headers. */
+#define AF_UNIX    1
+/* From include/linux/ptrace.h. */
+#define PTRACE_MODE_ATTACH 0x02
 #define PROT_WRITE 0x2
 #define PROT_EXEC  0x4
 #define VM_WRITE   0x2
@@ -80,6 +83,47 @@ struct {
 	__type(key, __u64); /* pid_tgid */
 	__type(value, struct module_file);
 } module_files SEC(".maps");
+
+/* Which process has already been reported for looking at which. */
+struct read_key {
+	__u32 actor_tgid;
+	__u32 target_tgid;
+};
+
+struct read_seen {
+	/* Start times, which tell a process from a later one with its id. */
+	__u64 actor_start_ns;
+	__u64 target_start_ns;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 16384);
+	__type(key, struct read_key);
+	__type(value, struct read_seen);
+} reads_seen SEC(".maps");
+
+/* The session of the process that made a unix socket listen. */
+struct {
+	__uint(type, BPF_MAP_TYPE_SK_STORAGE);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, int);
+	__type(value, __u64);
+} listening_sockets SEC(".maps");
+
+/* Which process has already been reported for connecting to which session. */
+struct connect_key {
+	__u64 session;
+	__u32 tgid;
+	__u32 pad;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 4096);
+	__type(key, struct connect_key);
+	__type(value, __u64); /* the process's start time */
+} connect_seen SEC(".maps");
 
 /* Indexed by enum lac_counter. */
 struct {
@@ -250,6 +294,11 @@ int BPF_PROG(lac_exit, struct task_struct *task)
  * The kernel calls this for ptrace attach, process_vm_readv/writev,
  * /proc/<pid>/mem opens and the procfs files that expose another
  * process's layout. It is not called for a process inspecting itself.
+ *
+ * Asking for the power to change a process is reported every time. Looking
+ * at one is what the tools that list processes do, over and over, and so
+ * does whatever keeps the system's log, to each process that writes to it,
+ * lacd among them; that is reported once for each pair of processes.
  */
 SEC("lsm/ptrace_access_check")
 int BPF_PROG(lac_ptrace_access_check, struct task_struct *child,
@@ -266,6 +315,23 @@ int BPF_PROG(lac_ptrace_access_check, struct task_struct *child,
 	target_session = session_of(child);
 	if (!target_session)
 		return ret;
+
+	if (!(mode & PTRACE_MODE_ATTACH)) {
+		struct read_key key = {
+			.actor_tgid = bpf_get_current_pid_tgid() >> 32,
+			.target_tgid = child->tgid,
+		};
+		struct read_seen now = {
+			.actor_start_ns = bpf_get_current_task_btf()->group_leader->start_boottime,
+			.target_start_ns = child->group_leader->start_boottime,
+		};
+		struct read_seen *seen = bpf_map_lookup_elem(&reads_seen, &key);
+
+		if (seen && seen->actor_start_ns == now.actor_start_ns &&
+		    seen->target_start_ns == now.target_start_ns)
+			return ret;
+		bpf_map_update_elem(&reads_seen, &key, &now, BPF_ANY);
+	}
 
 	ev = reserve_event(LAC_EVENT_ACCESS, sizeof(*ev));
 	if (!ev)
@@ -366,6 +432,75 @@ int BPF_PROG(lac_file_mprotect, struct vm_area_struct *vma,
 	if (prot & PROT_WRITE)
 		map_flags |= LAC_MAP_WRITABLE;
 	exec_map_event(map_flags);
+	return ret;
+}
+
+/*
+ * A game process starting to listen on a unix socket. The socket is marked,
+ * so that lac_unix_stream_connect knows whose it is.
+ */
+SEC("lsm/socket_listen")
+int BPF_PROG(lac_socket_listen, struct socket *sock, int backlog, int ret)
+{
+	__u64 session = session_of(bpf_get_current_task_btf());
+	struct sock *sk = sock->sk;
+
+	if (!session || !sk || sk->__sk_common.skc_family != AF_UNIX)
+		return ret;
+	/* Whatever registers connects to lacd's own socket. */
+	if (is_lacd(bpf_get_current_pid_tgid() >> 32))
+		return ret;
+	bpf_sk_storage_get(&listening_sockets, sk, &session,
+			   BPF_SK_STORAGE_GET_F_CREATE);
+	return ret;
+}
+
+/*
+ * A process from outside a session connecting to a socket of that session.
+ * Nothing is wrong with that in itself, but it is how a process gets one
+ * that is inside to act for it: under Wine, any program that joins a game's
+ * Wine session can ask its server to read and write the game's memory, and
+ * the kernel then only sees the server, which belongs to the game, doing it.
+ * One event per connecting process and session.
+ */
+SEC("lsm/unix_stream_connect")
+int BPF_PROG(lac_unix_stream_connect, struct sock *sock, struct sock *other,
+	     struct sock *newsk, int ret)
+{
+	struct task_struct *task = bpf_get_current_task_btf();
+	struct lac_connect_event *ev;
+	struct connect_key key = {};
+	struct pid *listener;
+	__u64 actor_session;
+	__u64 start_ns;
+	__u64 *target;
+	__u64 *seen;
+
+	target = bpf_sk_storage_get(&listening_sockets, other, 0, 0);
+	if (!target)
+		return ret;
+	actor_session = session_of(task);
+	if (actor_session == *target)
+		return ret;
+
+	key.session = *target;
+	key.tgid = bpf_get_current_pid_tgid() >> 32;
+	start_ns = task->group_leader->start_boottime;
+	seen = bpf_map_lookup_elem(&connect_seen, &key);
+	if (seen && *seen == start_ns)
+		return ret;
+	bpf_map_update_elem(&connect_seen, &key, &start_ns, BPF_ANY);
+
+	ev = reserve_event(LAC_EVENT_CONNECT, sizeof(*ev));
+	if (!ev)
+		return ret;
+	fill_actor(&ev->actor);
+	ev->target_session = key.session;
+	ev->actor_session = actor_session;
+	listener = other->sk_peer_pid;
+	ev->listener_tgid = listener ? listener->numbers[0].nr : 0;
+	ev->pad = 0;
+	bpf_ringbuf_submit(ev, 0);
 	return ret;
 }
 

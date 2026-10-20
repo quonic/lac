@@ -39,6 +39,10 @@ handle_event :: proc "c" (ctx: rawptr, data: rawptr, size: c.size_t) -> c.int {
 		if size >= size_of(Module_Event) {
 			on_module_event(d, (^Module_Event)(data))
 		}
+	case .Connect:
+		if size >= size_of(Connect_Event) {
+			on_connect_event(d, (^Connect_Event)(data))
+		}
 	case .Module_Free:
 		if size >= size_of(Module_Free_Event) {
 			on_module_free_event(d, (^Module_Free_Event)(data))
@@ -82,6 +86,19 @@ on_access_event :: proc(d: ^Daemon, ev: ^Access_Event) {
 	if attach {
 		report_actor(d, &ev.actor)
 	}
+}
+
+on_connect_event :: proc(d: ^Daemon, ev: ^Connect_Event) {
+	b := strings.builder_make(context.temp_allocator)
+	begin_event(&b, &ev.header, "connect")
+	fmt.sbprintf(
+		&b,
+		`"session":%d,"listener_tgid":%d,"actor_session":%d,`,
+		ev.target_session, ev.listener_tgid, ev.actor_session,
+	)
+	finish_with_actor(d, ev.target_session, &b, &ev.actor)
+
+	report_actor(d, &ev.actor)
 }
 
 // Starts an event record; the fields of its kind follow.

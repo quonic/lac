@@ -24,6 +24,12 @@
  *
  *   poke initmod <module> [<decoy>]
  *
+ * Joining a game's own server from outside, as a program does that has the
+ * server reach into the game for it. It connects twice, to show that a
+ * process is reported once:
+ *
+ *   poke connect <socket>
+ *
  * It can also stand in for a process trying to keep games from registering:
  *
  *   poke idle <socket>   hold 200 connections to lacd open without sending
@@ -213,11 +219,30 @@ static int do_idle(const char *socket_path)
 	return 0;
 }
 
+static int do_connect(const char *socket_path)
+{
+	struct sockaddr_un addr = { .sun_family = AF_UNIX };
+	int i, fd;
+
+	strncpy(addr.sun_path, socket_path, sizeof(addr.sun_path) - 1);
+	for (i = 0; i < 2; i++) {
+		fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+		if (fd < 0 || connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+			perror("poke: connect");
+			return 1;
+		}
+		close(fd);
+	}
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	int linger, status;
 	pid_t pid;
 
+	if (argc == 3 && !strcmp(argv[1], "connect"))
+		return do_connect(argv[2]);
 	if (argc == 3 && !strcmp(argv[1], "idle"))
 		return do_idle(argv[2]);
 	if (argc == 3 && !strcmp(argv[1], "uprobe"))
@@ -229,6 +254,7 @@ int main(int argc, char **argv)
 		fprintf(stderr, "usage: poke vmread|procmem|ptrace|perf|watch <pid> [linger]\n"
 				"       poke uprobe <file>\n"
 				"       poke initmod <module> [<decoy>]\n"
+				"       poke connect <socket>\n"
 				"       poke idle <socket>\n");
 		return 2;
 	}

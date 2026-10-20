@@ -217,6 +217,7 @@ main :: proc() {
 		d.canary_page = page
 	}
 	heartbeat(&d)
+	notify_ready()
 
 	ready: [16]linux.EPoll_Event
 	for {

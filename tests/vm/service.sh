@@ -1,0 +1,167 @@
+#!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# Tests of lacd as it is packaged: installed where "make install" puts it and
+# run by systemd from its unit, with everything the unit takes away from it.
+# Run as root inside a test VM that systemd is in charge of, by
+# "tools/vmtest service". Prints one "ok"/"not ok" line per test and finishes
+# with LAC_VM_RESULT=pass|fail.
+#
+# If the SELinux module was linked with the machine's policy
+# (make selinux-check), lacd is run a second time in the module's domain, to
+# see that the policy loads with the module in it, that the module's file
+# contexts label what they should, and that the unit and the domain go
+# together. SELinux refuses nothing in this guest and logs nothing either;
+# what lacd would be refused is looked at in guest.sh.
+#
+# usage: service.sh <build-dir>
+set -u
+
+build=${1:?usage: service.sh <build-dir>}
+here=$(dirname "$0")
+
+# This loads BPF programs and installs into /usr; keep it off the host.
+if ! grep -qw virtme_hostname /proc/cmdline; then
+	echo "service.sh: not inside a virtme-ng guest; run tools/vmtest service instead" >&2
+	exit 2
+fi
+if [ "$(ps -o comm= -p 1)" != systemd ]; then
+	echo "service.sh: systemd is not in charge of this guest" >&2
+	exit 2
+fi
+
+work=$(mktemp -d)
+failed=0
+
+ok() { echo "ok - $1"; }
+not_ok() { echo "not ok - $1"; failed=1; }
+check() { # check <description> <command...>
+	local description=$1
+	shift
+	if "$@"; then ok "$description"; else not_ok "$description"; fi
+}
+sha256() { sha256sum "$1" | cut -d' ' -f1; }
+new_nonce() { head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
+verdict() { sed -n "1s/.*\"$1\":\"\{0,1\}\([^,\"}]*\).*/\1/p" "$work/verdict"; }
+# verified <report|attest> <file> <lac-verify options...>
+verified() {
+	local kind=$1 file=$2
+	shift 2
+	lac-verify "$kind" "$@" <"$file" >"$work/verdict"
+}
+
+# What lacd printed since it was last started.
+records() {
+	journalctl -o cat --no-pager "_SYSTEMD_INVOCATION_ID=$(systemctl show -p InvocationID --value lacd)"
+}
+# Waits up to four seconds for a record matching $1.
+wait_for_record() {
+	for _ in $(seq 40); do
+		records | grep -q -- "$1" && return 0
+		sleep 0.1
+	done
+	return 1
+}
+
+# The checks that lacd does its work as a service. With a second argument,
+# also that it runs in that SELinux domain.
+exercise() { # exercise <as what> [<domain>]
+	local as=$1 domain=${2:-} main game session nonce key
+
+	check "$as: systemd starts lacd and hears when it is ready" systemctl start lacd
+	main=$(systemctl show -p MainPID --value lacd)
+	check "$as: lacd listens where games look for it" [ -S /run/lac/lacd.sock ]
+	check "$as: lacd has the part of root's power its unit names and no more" \
+		[ "$(sed -n 's/^CapEff:\t//p' "/proc/$main/status")" = 000001c000080004 ]
+	if [ -n "$domain" ]; then
+		check "$as: lacd runs in the domain" \
+			[ "$(ps -o label= -p "$main")" = "system_u:system_r:$domain:s0" ]
+		check "$as: its socket has the module's label" \
+			[ "$(stat -c %C /run/lac/lacd.sock)" = system_u:object_r:lacd_var_run_t:s0 ]
+	fi
+	check "$as: its records are in the journal" wait_for_record '"type":"ready"'
+	check "$as: its test of its own hooks passes" \
+		wait_for_record '"type":"heartbeat","count":1,.*"hooks_checked":5,"hooks_silent":\[\],.*"links_lost":\[\],"processes_checked":true,"modules_checked":true,"mismatches":0}'
+
+	# A game started through the launcher, both as installed and with
+	# nothing said about where lacd is.
+	nonce=$(new_nonce)
+	rm -f "$work/report"
+	lac run -- sh -c 'lac report 0 "$1" >"$2/report.part" && mv "$2/report.part" "$2/report"; exec sleep 300' \
+		game "$nonce" "$work" 2>"$work/game.err" &
+	game=$!
+	for _ in $(seq 40); do
+		[ -e "$work/report" ] && break
+		sleep 0.1
+	done
+	check "$as: a game registers and its report verifies" \
+		verified report "$work/report" --nonce "$nonce"
+	session=$(verdict session) key=$(verdict key)
+	check "$as: lacd hashes what the game runs" \
+		wait_for_record "\"type\":\"mapping\",\"session\":$session,\"tgid\":$game,\"path\":\"[^\"]*/sleep\",.*\"sha256\":\"$(sha256 "$(command -v sleep)")\""
+	"$build/poke" vmread "$game" linger &
+	check "$as: access to the game is reported" \
+		wait_for_record "\"access\":\"attach\",\"mode\":[0-9]*,\"session\":$session,\"target_tgid\":$game,.*\"actor_comm\":\"poke\"}"
+	check "$as: lacd hashes the program that did it" \
+		wait_for_record "\"type\":\"actor\",\"tgid\":$!,.*\"exe\":\"[^\"]*/poke\",\"sha256\":\"$(sha256 "$build/poke")\""
+	wait "$!"
+
+	if [ -e /dev/tpmrm0 ]; then
+		nonce=$(new_nonce)
+		lac run -- lac attest "$nonce" >"$work/attestation" 2>"$work/attest.err"
+		check "$as: the TPM vouches for lacd's key ($(cat "$work/attest.err"))" \
+			verified attest "$work/attestation" --nonce "$nonce" --key "$key"
+	else
+		echo "skipped - $as: TPM attestation (the guest has no TPM; install swtpm)"
+	fi
+
+	kill "$game" 2>/dev/null
+	if [ "$failed" -ne 0 ]; then
+		systemctl status lacd --no-pager -l | head -n 30
+		cat "$work/game.err"
+	fi
+	check "$as: systemd stops lacd" systemctl stop lacd
+	check "$as: nothing of it is left in /run" [ ! -e /run/lac ]
+}
+
+# --- Installed, and run from the unit as shipped ---
+
+tar -C "$build/stage" -c . | tar -C / -x --no-same-owner --no-overwrite-dir ||
+	not_ok "test setup: install"
+systemctl daemon-reload
+exercise "as a service"
+systemd-analyze security lacd --no-pager 2>/dev/null | tail -n 1
+
+# --- The same in the SELinux module's domain ---
+
+policy=$(ls "$build"/selinux/policy.* 2>/dev/null | head -n 1)
+if [ -z "$policy" ] || [ "$(getenforce 2>/dev/null)" != Permissive ]; then
+	echo "skipped - lacd in its SELinux domain (needs make selinux-check, and SELinux only logging in the guest)"
+else
+	selinux=/etc/selinux/$(sed -n 's/^SELINUXTYPE=//p' /etc/selinux/config)
+	# The machine's policy with the module in it, in place of the policy.
+	cp "$policy" "$selinux/policy/$(basename "$policy")"
+	check "in its SELinux domain: the policy with the module in it loads" load_policy
+	cat "$here/../../packaging/selinux/lac.fc" >>"$selinux/contexts/files/file_contexts.local"
+	rm -f "$selinux/contexts/files/file_contexts.local.bin"
+	restorecon /usr/bin/lacd
+	check "in its SELinux domain: the module's file contexts label the program" \
+		[ "$(stat -c %C /usr/bin/lacd)" = system_u:object_r:lacd_exec_t:s0 ]
+
+	# systemd is not in the domain here that it has on a real machine,
+	# for want of a label on its own program, so it does not put lacd in
+	# lacd's domain on its own and has to be told to.
+	mkdir -p /etc/systemd/system/lacd.service.d
+	printf '[Service]\nSELinuxContext=system_u:system_r:lacd_t:s0\n' \
+		>/etc/systemd/system/lacd.service.d/selinux.conf
+	systemctl daemon-reload
+	exercise "in its SELinux domain" lacd_t
+fi
+
+if [ "$failed" -ne 0 ]; then
+	echo "--- journal ---"
+	journalctl -u lacd --no-pager | tail -n 60
+	echo "LAC_VM_RESULT=fail"
+	exit 1
+fi
+echo "LAC_VM_RESULT=pass"

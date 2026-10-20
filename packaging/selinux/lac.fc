@@ -1,0 +1,2 @@
+/usr/(local/)?bin/lacd	--	system_u:object_r:lacd_exec_t:s0
+/run/lac(/.*)?			system_u:object_r:lacd_var_run_t:s0

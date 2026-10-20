@@ -1,0 +1,346 @@
+// SPDX-License-Identifier: MPL-2.0
+package main
+
+// lac is the client side of lac as a program, for a game that cannot build
+// lac_client.c into itself: one that runs under Wine or Proton, or one that
+// nobody is going to rebuild.
+//
+//   lac run [--require] [--] <command> [<argument>...]
+//   lac report <after> <nonce>
+//   lac attest <nonce>
+//
+// "run" registers and then turns into the command. Registration carries
+// over to everything a process starts, so the command and all that comes of
+// it is one session: put in front of what starts a game under Proton, that is
+// the container, Wine, its server and the game. As a Steam launch option:
+//
+//   lac run %command%
+//
+// "report" and "attest" print what lac_report() and lac_attest() return, and
+// are for a process of the session to run; under Wine, the game itself can.
+//
+// lacd is looked for at $LAC_SOCKET, or at /run/lac/lacd.sock.
+//
+// This is built without a C library and linked statically, so that the one
+// file runs wherever it is copied: in a container, the libraries are not the
+// ones it was built against.
+
+import "base:runtime"
+import "core:sys/linux"
+
+DEFAULT_SOCKET :: "/run/lac/lacd.sock"
+
+// As LAC_REPLY_MAX in lac_client.h.
+REPLY_MAX :: 65536
+
+// Exit statuses of "run" when the command was not started, as env(1) and
+// others have them.
+EXIT_NOT_REGISTERED :: 125
+EXIT_CANNOT_RUN :: 126
+EXIT_NOT_FOUND :: 127
+
+// The Steam Linux Runtime shows a game only some of the machine's files,
+// and those named here. See add_to_container().
+CONTAINER_VARIABLE :: "PRESSURE_VESSEL_FILESYSTEMS_RO"
+
+MAX_ENVIRONMENT :: 8192
+
+reply_buffer: [REPLY_MAX]u8
+new_environment: [MAX_ENVIRONMENT + 2]cstring
+container_buffer: [8192]u8
+path_buffer: [4096]u8
+
+main :: proc() {
+	args := runtime.args__.([]cstring)
+	if len(args) < 2 {
+		usage()
+	}
+	switch string(args[1]) {
+	case "run":
+		run(args[2:])
+	case "report":
+		if len(args) != 4 {
+			usage()
+		}
+		fetch(2, "report ", string(args[2]), " ", string(args[3]))
+	case "attest":
+		if len(args) != 3 {
+			usage()
+		}
+		// A slow TPM takes its time.
+		fetch(10, "attest ", string(args[2]))
+	case:
+		usage()
+	}
+}
+
+usage :: proc() -> ! {
+	complain("usage: lac run [--require] [--] <command> [<argument>...]\n")
+	complain("       lac report <after> <nonce>\n")
+	complain("       lac attest <nonce>\n")
+	linux.exit(2)
+}
+
+// Writes to standard error, in one piece.
+complain :: proc(parts: ..string) {
+	buffer: [1024]u8
+	n := 0
+	for part in parts {
+		n += copy(buffer[n:], part)
+	}
+	linux.write(linux.STDERR_FILENO, buffer[:n])
+}
+
+// The environment follows the arguments and their terminator in memory.
+environment :: proc() -> [^]cstring {
+	args := runtime.args__.([]cstring)
+	return ([^]cstring)(raw_data(args))[len(args) + 1:]
+}
+
+getenv :: proc(name: string) -> (value: string, found: bool) {
+	env := environment()
+	for i := 0; env[i] != nil; i += 1 {
+		entry := string(env[i])
+		if len(entry) > len(name) && entry[:len(name)] == name && entry[len(name)] == '=' {
+			return entry[len(name) + 1:], true
+		}
+	}
+	return "", false
+}
+
+socket_path :: proc() -> string {
+	if path, found := getenv("LAC_SOCKET"); found && path != "" {
+		return path
+	}
+	return DEFAULT_SOCKET
+}
+
+// Sends one request, made of `parts`, and returns lacd's reply; see
+// lac_client.c for the protocol. `problem` says what went wrong, if anything.
+transact :: proc(timeout_seconds: int, parts: ..string) -> (reply: string, problem: string) {
+	request: [128]u8
+	length := 0
+	for part in parts {
+		if len(part) > len(request) - length {
+			return "", "the request is too long"
+		}
+		length += copy(request[length:], part)
+	}
+
+	path := socket_path()
+	addr: linux.Sock_Addr_Un
+	addr.sun_family = .UNIX
+	if len(path) >= len(addr.sun_path) {
+		return "", "the socket path is too long"
+	}
+	copy(addr.sun_path[:], path)
+
+	fd, errno := linux.socket(.UNIX, .SEQPACKET, {.CLOEXEC}, linux.Protocol(0))
+	if errno != .NONE {
+		return "", "cannot make a socket"
+	}
+	defer linux.close(fd)
+
+	timeout := linux.Time_Val {
+		seconds = timeout_seconds,
+	}
+	linux.setsockopt(fd, linux.SOL_SOCKET, linux.Socket_Option.SNDTIMEO, &timeout)
+	linux.setsockopt(fd, linux.SOL_SOCKET, linux.Socket_Option.RCVTIMEO, &timeout)
+
+	if errno = linux.connect(fd, &addr); errno != .NONE {
+		#partial switch errno {
+		case .ENOENT, .ECONNREFUSED:
+			return "", "lacd is not running"
+		case .EACCES:
+			return "", "not allowed to reach lacd"
+		}
+		return "", "cannot reach lacd"
+	}
+	if _, errno = linux.send(fd, request[:length], {.NOSIGNAL}); errno != .NONE {
+		return "", "cannot send to lacd"
+	}
+	// With TRUNC the result is the packet's full length, fitting or not.
+	n: int
+	if n, errno = linux.recv(fd, reply_buffer[:], {.TRUNC}); errno != .NONE {
+		return "", "lacd did not answer in time" if errno == .EAGAIN else "cannot hear from lacd"
+	}
+	// lacd closes without replying if it could not make sense of us.
+	if n == 0 || n > len(reply_buffer) {
+		return "", "lacd gave no usable answer"
+	}
+	reply = string(reply_buffer[:n])
+	if has_prefix(reply, "error ") {
+		return "", reply[len("error "):]
+	}
+	return reply, ""
+}
+
+has_prefix :: proc(text, prefix: string) -> bool {
+	return len(text) >= len(prefix) && text[:len(prefix)] == prefix
+}
+
+// Prints lacd's reply to a request, unchanged: it is for lac-verify, which
+// checks a signature over it.
+fetch :: proc(timeout_seconds: int, parts: ..string) -> ! {
+	reply, problem := transact(timeout_seconds, ..parts)
+	if problem != "" {
+		complain("lac: ", problem, "\n")
+		linux.exit(1)
+	}
+	for written := 0; written < len(reply); {
+		n, errno := linux.write(linux.STDOUT_FILENO, transmute([]u8)reply[written:])
+		if errno == .EINTR {
+			continue
+		}
+		if errno != .NONE {
+			complain("lac: cannot write the reply\n")
+			linux.exit(1)
+		}
+		written += n
+	}
+	linux.exit(0)
+}
+
+run :: proc(args: []cstring) -> ! {
+	args := args
+	require := false
+	if len(args) > 0 && string(args[0]) == "--require" {
+		require = true
+		args = args[1:]
+	}
+	if len(args) > 0 && string(args[0]) == "--" {
+		args = args[1:]
+	}
+	if len(args) == 0 {
+		usage()
+	}
+
+	env := environment()
+	reply, problem := transact(2, "register")
+	if problem == "" && !has_prefix(reply, "ok ") {
+		problem = "lacd gave no usable answer"
+	}
+	switch {
+	case problem == "":
+		env = add_to_container(env)
+	case require:
+		complain("lac: not registered: ", problem, "\n")
+		linux.exit(EXIT_NOT_REGISTERED)
+	case:
+		// Whether to go on without lacd is for the game to decide, when
+		// it asks for a report and gets none.
+		complain("lac: not registered: ", problem, "; starting ", string(args[0]), " all the same\n")
+	}
+
+	// The arguments end with a terminator in memory, like the environment.
+	errno := execute(args[0], raw_data(args), env)
+	complain("lac: cannot run ", string(args[0]), "\n")
+	linux.exit(EXIT_NOT_FOUND if errno == .ENOENT else EXIT_CANNOT_RUN)
+}
+
+// The environment with the directory of lacd's socket among the ones the
+// Steam Linux Runtime is to show the game, so that the game can ask for
+// reports from in there. If that cannot be done the environment is returned
+// as it was.
+add_to_container :: proc(env: [^]cstring) -> [^]cstring {
+	path := socket_path()
+	slash := -1
+	for i in 0 ..< len(path) {
+		if path[i] == '/' {
+			slash = i
+		}
+	}
+	// Only a whole directory, and only by its full path, can be named.
+	if slash <= 0 || path[0] != '/' {
+		return env
+	}
+	directory := path[:slash]
+
+	old, had := getenv(CONTAINER_VARIABLE)
+	separator := ":" if had && old != "" else ""
+	needed := len(CONTAINER_VARIABLE) + 1 + len(old) + len(separator) + len(directory) + 1
+	if needed > len(container_buffer) {
+		return env
+	}
+	n := 0
+	for part in ([]string{CONTAINER_VARIABLE, "=", old, separator, directory}) {
+		n += copy(container_buffer[n:], part)
+	}
+	container_buffer[n] = 0
+	entry := cstring(raw_data(container_buffer[:]))
+
+	count := 0
+	replaced := false
+	for i := 0; env[i] != nil; i += 1 {
+		if count >= MAX_ENVIRONMENT {
+			return env
+		}
+		if has_prefix(string(env[i]), CONTAINER_VARIABLE + "=") {
+			new_environment[count] = entry
+			replaced = true
+		} else {
+			new_environment[count] = env[i]
+		}
+		count += 1
+	}
+	if !replaced {
+		new_environment[count] = entry
+		count += 1
+	}
+	new_environment[count] = nil
+	return raw_data(new_environment[:])
+}
+
+// Runs a command, looked up in $PATH if its name has no slash in it. Only
+// returns if that failed.
+execute :: proc(command: cstring, argv: [^]cstring, env: [^]cstring) -> linux.Errno {
+	name := string(command)
+	for ch in transmute([]u8)name {
+		if ch == '/' {
+			return linux.execve(command, argv, env)
+		}
+	}
+
+	search, found := getenv("PATH")
+	if !found {
+		search = "/usr/local/bin:/usr/bin:/bin"
+	}
+	result := linux.Errno.ENOENT
+	for len(search) > 0 {
+		directory := search
+		if colon := index_byte(search, ':'); colon >= 0 {
+			directory = search[:colon]
+			search = search[colon + 1:]
+		} else {
+			search = ""
+		}
+		if directory == "" {
+			directory = "."
+		}
+		if len(directory) + 1 + len(name) + 1 > len(path_buffer) {
+			continue
+		}
+		n := copy(path_buffer[:], directory)
+		path_buffer[n] = '/'
+		n += 1
+		n += copy(path_buffer[n:], name)
+		path_buffer[n] = 0
+
+		errno := linux.execve(cstring(raw_data(path_buffer[:])), argv, env)
+		// Something that is there and cannot be run is the better thing
+		// to tell about than all the places where it is not.
+		if errno != .ENOENT && errno != .ENOTDIR {
+			result = errno
+		}
+	}
+	return result
+}
+
+index_byte :: proc(text: string, ch: u8) -> int {
+	for i in 0 ..< len(text) {
+		if text[i] == ch {
+			return i
+		}
+	}
+	return -1
+}

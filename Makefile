@@ -11,8 +11,18 @@ ODIN    ?= odin
 
 BPF_ARCH := $(shell uname -m | sed -e 's/x86_64/x86/' -e 's/aarch64/arm64/')
 
-.PHONY: all check vm-test clean
-all: $(BUILD)/lacd $(BUILD)/lac-verify $(BUILD)/poke $(BUILD)/game $(BUILD)/reporter $(BUILD)/libinject.so check
+# Where "make install" puts things, below DESTDIR.
+PREFIX     ?= /usr/local
+BINDIR     ?= $(PREFIX)/bin
+INCLUDEDIR ?= $(PREFIX)/include
+LIBDIR     ?= $(PREFIX)/lib
+UNITDIR    ?= $(PREFIX)/lib/systemd/system
+SELINUXDIR ?= $(PREFIX)/share/selinux/packages
+
+FIXTURES := $(BUILD)/poke $(BUILD)/game $(BUILD)/reporter $(BUILD)/server $(BUILD)/libinject.so
+
+.PHONY: all check vm-test vm-test-service install selinux selinux-check clean
+all: $(BUILD)/lacd $(BUILD)/lac $(BUILD)/lac-verify $(FIXTURES) check
 
 # Static libbpf and its headers, from the pinned submodule. Built
 # position-independent because Odin links executables as PIE.
@@ -42,6 +52,13 @@ $(BUILD)/lac.bpf.o: bpf/lac.bpf.c bpf/lac_event.h $(BUILD)/vmlinux.h $(LIBBPF_A)
 $(BUILD)/lacd: $(wildcard lacd/*.odin lacd/crosscheck/*.odin evidence/*.odin) $(BUILD)/lac.bpf.o $(LIBBPF_A)
 	$(ODIN) build lacd -out:$@ -o:speed -vet
 
+# The client as a program. Without a C library and linked statically, so
+# that it also runs inside a container that has other libraries.
+$(BUILD)/lac: $(wildcard client/lac/*.odin)
+	@mkdir -p $(BUILD)
+	$(ODIN) build client/lac -out:$@ -o:size -vet -no-crt -no-thread-local \
+		-default-to-nil-allocator -reloc-mode:static -extra-linker-flags:"-static"
+
 # Checks what lacd hands out; runs where the judging is done.
 $(BUILD)/lac-verify: $(wildcard verify/*.odin evidence/*.odin)
 	@mkdir -p $(BUILD)
@@ -59,6 +76,10 @@ $(BUILD)/reporter: tests/fixtures/reporter.c client/lac_client.c client/lac_clie
 	@mkdir -p $(BUILD)
 	$(CC) -O2 -Wall -Werror -Iclient -o $@ tests/fixtures/reporter.c client/lac_client.c
 
+$(BUILD)/server: tests/fixtures/server.c
+	@mkdir -p $(BUILD)
+	$(CC) -O2 -Wall -Werror -o $@ $<
+
 $(BUILD)/libinject.so: tests/fixtures/inject.c
 	@mkdir -p $(BUILD)
 	$(CC) -O2 -Wall -Werror -shared -fPIC -o $@ $<
@@ -71,7 +92,49 @@ check: $(BUILD)/lac.bpf.o
 
 # Boots a throwaway VM and runs the end-to-end tests inside it as root.
 vm-test: all
+	if command -v semodule_link >/dev/null && [ -e /etc/selinux/config ]; then \
+		$(MAKE) selinux-check || echo "the SELinux module does not fit this machine's policy; not testing it"; \
+	fi
 	tools/vmtest
+
+# The same VM with systemd in charge of it, lacd installed and run as the
+# service it is packaged as. See tools/vmtest for what that depends on.
+vm-test-service: all
+	if command -v semodule_link >/dev/null && [ -e /etc/selinux/config ]; then \
+		$(MAKE) selinux-check || echo "the SELinux module does not fit this machine's policy; not testing it"; \
+	fi
+	rm -rf $(BUILD)/stage
+	$(MAKE) install PREFIX=/usr DESTDIR=$(BUILD)/stage
+	tools/vmtest service
+
+# The client library for a game's build to link, where its source is not
+# compiled in.
+$(BUILD)/liblac_client.a: client/lac_client.c client/lac_client.h
+	@mkdir -p $(BUILD)
+	$(CC) -O2 -Wall -Werror -fPIC -c -o $(BUILD)/lac_client.o $<
+	$(AR) rcs $@ $(BUILD)/lac_client.o
+
+# The unit names lacd by where it is installed, so it is made anew each time.
+install: $(BUILD)/lacd $(BUILD)/lac $(BUILD)/lac-verify $(BUILD)/liblac_client.a
+	sed 's|@BINDIR@|$(BINDIR)|g' packaging/lacd.service.in > $(BUILD)/lacd.service
+	install -D -m 0755 -t $(DESTDIR)$(BINDIR) $(BUILD)/lacd $(BUILD)/lac $(BUILD)/lac-verify
+	install -D -m 0644 -t $(DESTDIR)$(INCLUDEDIR) client/lac_client.h
+	install -D -m 0644 -t $(DESTDIR)$(LIBDIR) $(BUILD)/liblac_client.a
+	install -D -m 0644 -t $(DESTDIR)$(UNITDIR) $(BUILD)/lacd.service
+	if [ -e $(BUILD)/lac.pp ]; then install -D -m 0644 -t $(DESTDIR)$(SELINUXDIR) $(BUILD)/lac.pp; fi
+
+# The SELinux policy module; loaded with "semodule -i". Optional: lacd runs
+# without it, in whatever domain the system gives a service.
+selinux: $(BUILD)/lac.pp
+$(BUILD)/lac.pp: packaging/selinux/lac.te packaging/selinux/lac.fc
+	@mkdir -p $(BUILD)
+	checkmodule -M -m -o $(BUILD)/lac.mod packaging/selinux/lac.te
+	semodule_package -o $@ -m $(BUILD)/lac.mod -f packaging/selinux/lac.fc
+
+# Checks that the module fits this machine's policy, without loading it.
+selinux-check: $(BUILD)/lac.pp
+	rm -rf $(BUILD)/selinux
+	tools/selinux-link $< $(BUILD)/selinux
 
 clean:
 	rm -rf $(BUILD)

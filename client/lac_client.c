@@ -59,6 +59,8 @@ static long transact(const char *socket_path, const char *request,
 	int fd;
 
 	if (!socket_path)
+		socket_path = getenv("LAC_SOCKET");
+	if (!socket_path || !*socket_path)
 		socket_path = LAC_DEFAULT_SOCKET;
 	if (strlen(socket_path) >= sizeof(addr.sun_path))
 		return -ENAMETOOLONG;

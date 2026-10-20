@@ -6,20 +6,33 @@
 # so nothing it does reaches the host. No host privileges are needed beyond
 # access to /dev/kvm.
 #
-# usage: tools/vmtest
+# usage: tools/vmtest [service]
+#
+# With "service", systemd is in charge of the guest, and the tests are those
+# of lacd installed and run as the service it is packaged as; "make
+# vm-test-service" prepares what that needs. The guest then starts the
+# services of this machine as well, because its files are this machine's, and
+# virtme-ng calls the mode experimental: expect this to depend on the
+# machine more than the plain tests do.
+#
 #   LAC_KERNEL      kernel to boot: empty for the host's kernel, a path to a
 #                   kernel image, or an upstream version such as v6.12
 #   LAC_VM_TIMEOUT  seconds before the guest is killed (default 300)
 #
+#   LAC_STEAM_RUNTIME  a Steam Linux Runtime to test in (default: "sniper"
+#                   where Steam installs it for this user; empty for none)
+#
 # If swtpm is installed, the guest gets a software TPM, and the tests of TPM
-# attestation run; otherwise they are skipped.
+# attestation run; otherwise they are skipped. So are the tests inside the
+# Steam Linux Runtime if there is none.
 #
 # Exit status 0 means every test passed. The full guest output is kept in
 # build/vm-test.log.
 set -uo pipefail
 
 cd "$(dirname "$0")/.."
-log=build/vm-test.log
+mode=${1:-}
+log=build/vm-test${mode:+-$mode}.log
 mkdir -p build
 
 run=(--run)
@@ -51,8 +64,29 @@ if command -v swtpm >/dev/null; then
 	fi
 fi
 
+if [ "$mode" = service ]; then
+	# SELinux refuses nothing, since no file in the guest has a label for
+	# it to go by. The boot goes to the usual target whatever this machine
+	# has planned for its own next boot.
+	run+=(--systemd --disable-microvm --memory 2G --append enforcing=0
+		--append systemd.unit=multi-user.target)
+	script="tests/vm/service.sh build"
+elif [ -z "$mode" ]; then
+	# The runtime is put together in the guest's memory for each use.
+	steam=${LAC_STEAM_RUNTIME-$HOME/.local/share/Steam/steamapps/common/SteamLinuxRuntime_sniper}
+	if [ -n "$steam" ] && [ -x "$steam/run" ]; then
+		run+=(--memory 4G)
+	else
+		steam=
+	fi
+	script="tests/vm/guest.sh build $(printf %q "$steam")"
+else
+	echo "usage: tools/vmtest [service]" >&2
+	exit 2
+fi
+
 timeout "${LAC_VM_TIMEOUT:-300}" \
-	vng "${run[@]}" --user root --exec "tests/vm/guest.sh build" 2>&1 | tee "$log"
+	vng "${run[@]}" --user root --exec "$script" 2>&1 | tee "$log"
 
 if grep -q '^LAC_VM_RESULT=pass' "$log"; then
 	exit 0

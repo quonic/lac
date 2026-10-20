@@ -1,0 +1,126 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# A domain of its own for lacd on systems that use SELinux with the
+# reference policy, as Fedora does. Without this module lacd runs in the
+# domain the system gives any service it knows nothing about, which on
+# Fedora is an unconfined one, and works.
+#
+# The domain is PERMISSIVE: what the rules below do not allow is logged and
+# allowed all the same. They have been checked against Fedora's policy, and
+# lacd has been run in this domain, but not where the files carry the labels
+# of a real installation. Look at what "ausearch -m avc -c lacd" shows
+# before removing that line.
+#
+# Written without the reference policy's macros, so that building it needs
+# only checkmodule and semodule_package:
+#
+#   make selinux && semodule -i build/lac.pp && restorecon -v /usr/bin/lacd
+#
+# SELinux is asked before lac's kernel side is. What SELinux refuses, lac
+# does not see, and lacd tests its hooks by doing things itself that have to
+# get that far; the rules marked "self-test" are there for that.
+
+module lac 1.0;
+
+require {
+	attribute daemon;
+	attribute direct_init_entry;
+	attribute domain;
+	attribute entry_type;
+	attribute exec_type;
+	attribute file_type;
+	attribute filesystem_type;
+	attribute non_auth_file_type;
+	attribute non_security_file_type;
+	attribute pidfile;
+	role system_r;
+	type efivarfs_t;
+	type init_t;
+	type proc_t;
+	type security_t;
+	type sysctl_kernel_t;
+	type sysctl_t;
+	type sysfs_t;
+	type tpm_device_t;
+	type var_run_t;
+	class bpf { map_create map_read map_write prog_load prog_run };
+	class capability { dac_read_search sys_ptrace };
+	class capability2 { bpf checkpoint_restore perfmon };
+	class chr_file { getattr ioctl open read write };
+	class dir { add_name getattr open read remove_name search write };
+	class file { entrypoint execute getattr map open read };
+	class lnk_file { getattr read };
+	class perf_event { cpu kernel open read write };
+	class process { getattr rlimitinh siginh noatsecure transition };
+	class process2 { nnp_transition nosuid_transition };
+	class sock_file { create getattr setattr unlink write };
+	class unix_stream_socket { accept bind create getattr getopt listen read setopt write };
+}
+
+type lacd_t;
+typeattribute lacd_t domain, daemon;
+role system_r types lacd_t;
+permissive lacd_t;
+
+type lacd_exec_t;
+typeattribute lacd_exec_t direct_init_entry, entry_type, exec_type, file_type, non_auth_file_type, non_security_file_type;
+
+# /run/lac and the socket in it.
+type lacd_var_run_t;
+typeattribute lacd_var_run_t file_type, non_auth_file_type, non_security_file_type, pidfile;
+
+# systemd starts lacd, in a unit with NoNewPrivileges.
+type_transition init_t lacd_exec_t:process lacd_t;
+allow init_t lacd_exec_t:file { execute getattr map open read };
+allow init_t lacd_t:process { transition siginh rlimitinh noatsecure };
+allow init_t lacd_t:process2 { nnp_transition nosuid_transition };
+allow lacd_t lacd_exec_t:file { entrypoint execute getattr map open read };
+
+# The kernel side: eBPF programs and their maps, and the performance event
+# the self-test opens on lacd itself.
+allow lacd_t self:capability2 { bpf perfmon checkpoint_restore };
+allow lacd_t self:bpf { map_create map_read map_write prog_load prog_run };
+allow lacd_t self:perf_event { open cpu kernel read write };
+
+# The socket games register on.
+type_transition lacd_t var_run_t:dir lacd_var_run_t;
+allow lacd_t var_run_t:dir { add_name remove_name search write };
+allow lacd_t lacd_var_run_t:dir { add_name getattr open read remove_name search write };
+allow lacd_t lacd_var_run_t:sock_file { create getattr setattr unlink write };
+allow lacd_t self:unix_stream_socket { accept bind create getattr getopt listen read setopt write };
+
+# Which program a process runs and which files it has mapped: lacd reads
+# that for every process that does something to a game, whatever its domain.
+# Reading it for the first process is also a self-test.
+allow lacd_t self:capability { dac_read_search sys_ptrace };
+allow lacd_t domain:dir { getattr open read search };
+allow lacd_t domain:file { getattr open read };
+allow lacd_t domain:lnk_file { getattr read };
+allow lacd_t domain:process getattr;
+
+# Hashing those files, which can be any file there is, wherever it is.
+allow lacd_t file_type:dir { getattr open read search };
+allow lacd_t file_type:file { getattr open read };
+allow lacd_t file_type:lnk_file { getattr read };
+allow lacd_t filesystem_type:dir { getattr open read search };
+allow lacd_t filesystem_type:file { getattr open read };
+allow lacd_t filesystem_type:lnk_file { getattr read };
+
+# What the kernel says about itself: loaded modules, taint, lockdown, Secure
+# Boot, the performance-monitoring units.
+allow lacd_t proc_t:file { getattr open read };
+allow lacd_t sysctl_t:dir search;
+allow lacd_t sysctl_kernel_t:dir search;
+allow lacd_t sysctl_kernel_t:file { getattr open read };
+allow lacd_t sysfs_t:dir { getattr open read search };
+# The kernel's description of its own types, which the eBPF programs are
+# fitted to when they are loaded, is mapped rather than read.
+allow lacd_t sysfs_t:file { getattr map open read };
+allow lacd_t sysfs_t:lnk_file { getattr read };
+allow lacd_t security_t:dir search;
+allow lacd_t security_t:file { getattr open read };
+allow lacd_t efivarfs_t:dir { getattr open read search };
+allow lacd_t efivarfs_t:file { getattr open read };
+
+# The TPM, for attestation.
+allow lacd_t tpm_device_t:chr_file { getattr ioctl open read write };
