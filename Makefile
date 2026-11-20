@@ -21,7 +21,7 @@ SELINUXDIR ?= $(PREFIX)/share/selinux/packages
 
 FIXTURES := $(BUILD)/poke $(BUILD)/game $(BUILD)/reporter $(BUILD)/server $(BUILD)/libinject.so
 
-.PHONY: all check vm-test vm-test-service install selinux selinux-check clean
+.PHONY: all check vm-test vm-test-service install uninstall selinux selinux-check clean
 all: $(BUILD)/lacd $(BUILD)/lac $(BUILD)/lac-verify $(FIXTURES) check
 
 # Static libbpf and its headers, from the pinned submodule. Built
@@ -122,6 +122,17 @@ install: $(BUILD)/lacd $(BUILD)/lac $(BUILD)/lac-verify $(BUILD)/liblac_client.a
 	install -D -m 0644 -t $(DESTDIR)$(LIBDIR) $(BUILD)/liblac_client.a
 	install -D -m 0644 -t $(DESTDIR)$(UNITDIR) $(BUILD)/lacd.service
 	if [ -e $(BUILD)/lac.pp ]; then install -D -m 0644 -t $(DESTDIR)$(SELINUXDIR) $(BUILD)/lac.pp; fi
+
+# Removes the files "make install" puts there, given the same PREFIX and
+# DESTDIR, and nothing else: not the directories, which others use too, and
+# not what is in the running system, a started lacd or a loaded SELinux
+# module. See the README for those.
+uninstall:
+	rm -f $(DESTDIR)$(BINDIR)/lacd $(DESTDIR)$(BINDIR)/lac $(DESTDIR)$(BINDIR)/lac-verify
+	rm -f $(DESTDIR)$(INCLUDEDIR)/lac_client.h
+	rm -f $(DESTDIR)$(LIBDIR)/liblac_client.a
+	rm -f $(DESTDIR)$(UNITDIR)/lacd.service
+	rm -f $(DESTDIR)$(SELINUXDIR)/lac.pp
 
 # The SELinux policy module; loaded with "semodule -i". Optional: lacd runs
 # without it, in whatever domain the system gives a service.

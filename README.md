@@ -148,6 +148,19 @@ client's header and a static library for it in `/usr/local/include` and
 and `DESTDIR` work as usual; the directories can also be set one by one, see
 the top of the `Makefile`.
 
+To take it out again, stop the service first, then remove the files with the
+same `PREFIX` and `DESTDIR` it was installed with:
+
+```sh
+sudo systemctl disable --now lacd
+sudo make uninstall
+sudo systemctl daemon-reload
+```
+
+`make uninstall` removes exactly the files `make install` puts there. It does
+not stop a running lacd, and it leaves the directories, which other software
+uses too.
+
 The unit starts lacd as root with five capabilities and nothing else of
 root's power:
 
@@ -532,6 +545,9 @@ sudo semodule -i build/lac.pp
 sudo restorecon -v /usr/local/bin/lacd
 sudo systemctl restart lacd
 ```
+
+`sudo semodule -r lac` takes the module out of the policy again; `make
+uninstall` only removes the file.
 
 `make selinux-check` builds the module and links it with the machine's own
 policy into a file, the way `semodule -i` would link it into the system, to
