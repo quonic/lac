@@ -173,10 +173,14 @@ checks one fetched that way, as lac-verify's option does. tpm2-tools fetches
 it, which tells the maker which TPM is asking:
 
 ```sh
-tpm2_createek -G rsa -u ek.pub -c ek.ctx
-tpm2_getekcertificate -u ek.pub -o ek.der
+sudo tpm2_createek -G rsa -u ek.pub -c ek.ctx
+sudo tpm2_getekcertificate -u ek.pub -o ek.der
 sudo build/lac-hwcheck --ek-cert ek.der
 ```
+
+`tpm2_getekcertificate` asks the TPM who made it, so it needs the same
+access as lac-hwcheck. On an AMD processor's TPM, the certificate this
+fetches chains to the AMD roots built in.
 
 ## Installing
 

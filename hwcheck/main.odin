@@ -212,7 +212,7 @@ check_endorsement :: proc(t: ^tpm.Tpm, result: evidence.Attestation) {
 		note("EK certificate given: %s", certificate_file)
 	} else if !check(with_certificate > 0, "the TPM holds a certificate for its EK") {
 		note("some makers, of firmware TPMs most of all, hand it out online instead; give it with --ek-cert")
-		note("tpm2-tools fetches it: tpm2_createek -G rsa -u ek.pub -c ek.ctx && tpm2_getekcertificate -u ek.pub -o ek.der")
+		note("tpm2-tools fetches it: sudo tpm2_createek -G rsa -u ek.pub -c ek.ctx && sudo tpm2_getekcertificate -u ek.pub -o ek.der")
 		return
 	}
 

@@ -1,3 +1,7 @@
 .vscode/c_cpp_properties.json
 build/
 hwcheck-results/
+# What fetching an EK certificate by hand leaves behind; it identifies the machine.
+/ek.der
+/ek.pub
+/ek.ctx
