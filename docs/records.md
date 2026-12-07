@@ -1,0 +1,208 @@
+# Records
+
+lacd prints one JSON object per line, to the journal when it runs as a
+service. A game's [reports](verifying.md#reports) carry the same records.
+
+| `type` | When | Notable fields |
+|---|---|---|
+| `platform` | At startup | See [the platform record](#the-platform-record) |
+| `key` | At startup | `key`: the key this run of lacd signs reports with |
+| `existing_bpf_prog` | At startup, once for each eBPF program already loaded | `id`, `prog_type`, `name`, `uid`, `loaded_boot_ns` |
+| `existing_bpf_progs` | At startup, after those | `listed`, `count` |
+| `ready` | Hooks attached and socket open | `programs`, `socket` |
+| `session` | lacd started, or a game registered | `session`, `tgid`, `uid`, `role` (`lacd` or `game`) |
+| `event` | The kernel side saw something | `seq`, `kind`, and the fields of that kind |
+| `actor` | A process first did something from the list below | `exe`, `sha256`, `ancestors` |
+| `mapping` | A file is newly mapped as executable in a game process | `path`, `sha256`, `deleted`, `memory_backed` |
+| `anon_exec` | A game process's executable memory without a file changed | `regions`, `bytes`, `writable_regions` |
+| `module` | After a `module_load` event | `name`, `path`, `sha256` |
+| `kernel_state` | The taint flags, the lockdown mode or the IOMMU groups changed | `tainted`, `lockdown`, `iommu` |
+| `heartbeat` | At startup and at every interval | See [heartbeats](#heartbeats) |
+| `mismatch` | Two lists of the same thing keep disagreeing | `check`, `problem`, and `tgid` or `name` |
+
+Events come straight from the kernel side and carry a sequence number that is
+assigned before the event is queued, so a gap in `seq` means events were
+dropped. Their `kind` is one of:
+
+| `kind` | Meaning | Notable fields |
+|---|---|---|
+| `access_check` | A process asked for access to a game process | `session`, `target_tgid`, `access` (`attach` or `read`), `actor_*` |
+| `exec_map` | A game process is gaining executable memory, or making executable memory writable | `via` (`mmap` or `mprotect`), `anonymous`, `writable`, `suppressed` |
+| `process` | A process joined the session, switched programs, or ended | `change` (`fork`, `exec` or `exit`), `tgid`, `parent_tgid` |
+| `perf` | A performance event was opened on a game process, or a user-space probe was placed anywhere | `session`, `target_tgid`, `pmu`, `config`, `bp_type`, `actor_*` |
+| `module_load` | A kernel module was loaded | `name`, `taints`, `from_file`, `path`, `actor_*` |
+| `module_free` | A kernel module was removed | `name`, `actor_*` |
+| `bpf_prog` | An eBPF program was loaded | `prog_type`, `attach_type`, `name`, `actor_*` |
+| `kernel_access` | A process opened a way into kernel or physical memory | `access`, `actor_*` |
+| `connect` | A process from outside a session connected to a unix socket that a process of the session listens on | `session`, `listener_tgid`, `actor_session`, `actor_*` |
+
+In an `access_check`, `actor_session` is 0 unless the actor is itself part of
+a registered game; when it equals `session`, the game is touching its own
+processes. An `attach` is reported every time. A `read` is what every tool
+that lists processes does to every process, again and again, so it is
+reported once for each pair of processes.
+
+A `connect` is reported once for each connecting process and session. There
+is nothing wrong with a connection as such. It is reported because it is how
+one process gets another to act for it: any program that joins a game's Wine
+session can ask Wine's server to read and write the game's memory, and what
+LAC then sees is the server, which belongs to the game, doing so.
+
+An `actor` record follows the first attach-level `access_check` by a process,
+and its first `perf`, `module_load`, `bpf_prog`, `kernel_access` or `connect`
+event.
+
+An `exec_map` event says that something changed, not what the process now
+holds. A JIT compiler changes its memory thousands of times a second, so
+these are limited to one per process per second, except when a file is
+mapped; `suppressed` counts the ones left out. After each one, lacd asks the
+kernel for the process's executable mappings and prints `mapping` and
+`anon_exec` records for what is new, and it looks once more after the limit
+has run out.
+
+## Events about the kernel
+
+These are not tied to a game: they are reported for every process on the
+machine, including the system's own services. systemd, for one, loads eBPF
+programs as a matter of routine.
+
+- **`perf`.** `pmu` is the kernel's name for the kind of event: `software`,
+  `breakpoint`, `uprobe`, or `cpu` for the processor's own counters. For a
+  `breakpoint`, `bp_type` is 1 for reads, 2 for writes, 4 for execution, or a
+  sum of those. A user-space probe is placed on a file and fires in every
+  process that runs it, so these are reported with `session` 0 whatever they
+  were aimed at.
+- **`module_load`.** `taints` holds the module's own taint flags, using the
+  same bits as `tainted` in the platform record: 4096 for a module built
+  outside the kernel tree, 8192 for an unsigned one. `from_file` is false
+  when the module was handed to the kernel from memory; `path` is then null.
+- **`bpf_prog`.** `prog_type` is the kernel's program type, such as
+  `kprobe`, `tracing` or `lsm`. The kernel keeps 15 bytes of `name`.
+- **`kernel_access`.** `access` is one of `dev_mem`, `kcore`, `msr`,
+  `ioport`, `pci_access`, `kexec`, `unsigned_module`, `kprobes`,
+  `bpf_read_kernel`, `bpf_write_user`, `debugger_read`, `debugger_write`,
+  `acpi_tables` or `mmiotrace`. These are the operations kernel lockdown
+  exists to forbid; one event is sent per process per kind.
+  `unsigned_module` means the kernel accepted a module without a valid
+  signature.
+
+## Heartbeats
+
+```json
+{"type":"heartbeat","count":6,"uptime_ns":5072843346,"last_seq":42,"dropped":0,
+ "hooks_checked":5,"hooks_silent":[],"links_checked":15,"links_lost":[],
+ "processes_checked":true,"modules_checked":true,"mismatches":0}
+```
+
+| Field | Meaning |
+|---|---|
+| `count` | Goes up by one each time; a missing number means a missing record |
+| `last_seq` | `seq` of the last event lacd printed, so events cut off the end show |
+| `dropped` | Events the kernel side could not queue, since lacd started |
+| `hooks_silent` | Hooks that did not notice lacd setting them off |
+| `links_lost` | Programs that are no longer attached the way lacd attached them |
+| `processes_checked`, `modules_checked` | False if lacd could not get the lists to compare |
+| `mismatches` | `mismatch` records printed so far |
+
+Before each heartbeat lacd does something harmless that must reach a hook,
+such as mapping a page nothing can use, and asks the kernel side whether its
+program ran. Five of the fifteen hooks can be set off this way:
+`ptrace_access_check`, `mmap_file`, `file_mprotect`, `perf_event_alloc` and
+`bpf_prog_load`. The rest would need a process to be started or a module to
+be loaded, and are only covered by `links_lost`.
+
+## Mismatches
+
+Which processes and modules exist is something any user can read, so lacd
+does not report it. It reports when what users can read does not match what
+the kernel side sees:
+
+| `check` | `problem` | Meaning |
+|---|---|---|
+| `process` | `not_in_proc` | The kernel side lists a process that `/proc` does not; `reachable` says whether `/proc/<tgid>` can still be opened by number |
+| `process` | `not_in_kernel_list` | `/proc` lists a process that the kernel side does not |
+| `module` | `not_in_proc_modules` | A module under `/sys/module` has no line in `/proc/modules` |
+| `module` | `not_in_sysfs` | The other way round |
+| `module` | `loaded_but_unlisted` | LAC saw the module loaded and never removed, and neither lists it |
+
+The lists cannot be read at one instant, so a disagreement is only reported
+once it has been found at two heartbeats in a row. Each one is reported once.
+
+## What lacd looks at
+
+Nothing below reads the memory of a process.
+
+- **Mappings of a game process.** The kernel's own list of which files are
+  mapped where, the one behind `/proc/<pid>/maps`.
+- **Files.** lacd hashes a file with SHA-256 when it is mapped as executable
+  in a game process, or is the program of a process that asked for
+  attach-level access to a game, or of one of the up to four processes that
+  started that one. It reaches the file through the process's `/proc` entry,
+  so it reads the file that is actually in use even if it was since renamed,
+  replaced or deleted.
+- **Module files.** There is no such `/proc` entry for a module. The kernel
+  side notes which file the kernel read and when that file last changed, and
+  lacd hashes the file at that path only if it is still the same one,
+  unchanged. Otherwise the `module` record has `"hash_error":"changed"`.
+- **Not hashed:** files that only ever existed in memory (`memfd`, shared
+  anonymous memory) and modules loaded from memory, since reading them would
+  be reading memory; anything that is not an ordinary file; files over 4 GiB;
+  files that change while they are being read. The record then has
+  `"sha256":null` and a `hash_error` saying which.
+
+An `actor` whose process had already exited has `"exe":null` and
+`"hash_error":"gone"`. The kernel side recorded its parent at the time, so
+`ancestors` is still filled in.
+
+## The platform record
+
+`lacd --platform` prints only this record and needs no privileges. It states
+what the machine says about its boot chain:
+
+| Field | Meaning |
+|---|---|
+| `secure_boot`, `setup_mode` | The firmware's Secure Boot state |
+| `lockdown` | Kernel lockdown mode: `none`, `integrity` or `confidentiality` |
+| `tainted` | The kernel's taint flags; 0 means untainted |
+| `tainted_modules` | Loaded modules that carry taint flags, with the kernel's letters for them: `O` built outside the kernel tree, `E` unsigned, `P` proprietary |
+| `tpm_version` | Major version of the TPM, if there is one |
+| `db` | Keys the firmware trusts to start a boot loader |
+| `mok` | Keys the shim boot loader trusts on top of those; the machine's owner can add to these |
+| `iommu` | Whether devices reach memory through an IOMMU; see below |
+
+`lockdown`, `tainted` and `iommu` are as they were when lacd started;
+`kernel_state` records carry later changes, which lacd looks for every two
+seconds and after each module load.
+
+A device that writes to memory directly (DMA), such as a PCIe card made to
+cheat, can read a game's memory without the kernel seeing it. An IOMMU that
+translates the device's addresses limits it to the memory its driver gave it.
+`iommu` is:
+
+```json
+{"units":["dmar0"],"groups":{"DMA-FQ":10,"identity":1},"passthrough":[{"device":"0000:00:09.0","id":"1234:11e8","class":"0x00ff00"}],"dma_protection":null}
+```
+
+| Field | Meaning |
+|---|---|
+| `units` | The IOMMUs the kernel uses: `dmar*` for Intel VT-d, `ivhd*` for AMD-Vi; empty if none |
+| `groups` | How many of the kernel's IOMMU groups have each domain type: `DMA` and `DMA-FQ` translate, `identity` is passthrough (the device reaches all of memory), `blocked` reaches nothing, `unknown` belongs to a virtual machine |
+| `passthrough` | The devices in `identity` groups, with their PCI vendor:device ID and class; `id` and `class` are `null` for a device that is not PCI |
+| `dma_protection` | Whether the kernel keeps Thunderbolt and USB4 devices from DMA until they are approved; `null` without such ports |
+
+Root can switch a group whose devices have no driver to passthrough while the
+machine runs, so a change shows up as a `kernel_state` record. So does a
+device plugged in later, since it gets a group of its own.
+
+A field is `null` when the machine does not expose it. Each key is
+`x509:<SHA-256 of the certificate>`, or `sha256:<hash>` for one specific
+allowed binary.
+
+Nothing in this record is proof. It is read on the machine being judged, so
+it is only as trustworthy as that machine. An attestation is what a receiver
+can check it against: the TPM's registers reflect the Secure Boot state and
+the keys in `db` and `mok` whatever the machine claims here. lacd
+reports the facts and leaves the verdict to the receiver, which needs its own
+list of acceptable keys: a Microsoft root in `db` says little if `mok` also
+holds a key the owner enrolled.
+
