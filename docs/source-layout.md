@@ -1,0 +1,30 @@
+# Source layout and licenses
+
+| Path | What it is | License |
+|---|---|---|
+| `bpf/` | Kernel-side eBPF programs (C) | GPL-2.0-only |
+| `lacd/` | Daemon that loads them and prints records (Odin) | AGPL-3.0-or-later |
+| `lacd/crosscheck/` | The comparisons between lists, with unit tests | AGPL-3.0-or-later |
+| `evidence/` | The format of signed reports and attestations, the checks on them, and the requirements a receiver can add, with unit tests | AGPL-3.0-or-later |
+| `verify/` | `lac-verify`, which runs those checks for a receiver | AGPL-3.0-or-later |
+| `tpm/` | Speaks to the TPM; used by lacd and lac-hwcheck | AGPL-3.0-or-later |
+| `hwcheck/` | `lac-hwcheck`, which tries the TPM checks on a real machine | AGPL-3.0-or-later |
+| `ekroots/`, `tools/update-ek-roots` | The TPM makers' certificate authorities that EK certificates are checked against, built into lac-verify and lac-hwcheck, and the script that fetches them | AGPL-3.0-or-later |
+| `client/` | Library a game builds in to register itself and fetch its reports (C) | MPL-2.0 |
+| `client/lac/` | `lac`, the same as a program, for games that cannot build the library in (Odin) | MPL-2.0 |
+| `packaging/` | The systemd unit and an SELinux policy module | AGPL-3.0-or-later |
+| `tests/fixtures/` | Stand-in games and a stand-in cheat, for the tests | AGPL-3.0-or-later |
+| `tests/vm/`, `tools/vmtest` | End-to-end tests that run in a VM | AGPL-3.0-or-later |
+| `tools/check-bpf-no-usermem` | Build check: the BPF object cannot touch user memory | AGPL-3.0-or-later |
+| `tools/selinux-link` | Build check: the SELinux module fits this machine's policy | AGPL-3.0-or-later |
+| `third_party/libbpf` | Pinned libbpf, linked statically | LGPL-2.1 OR BSD-2-Clause |
+
+Why three licenses:
+
+- The kernel only loads LSM programs that declare a GPL-compatible license,
+  and AGPL-3.0 is not compatible with the kernel's GPL-2.0, so `bpf/` is
+  GPL-2.0-only.
+- The client is linked into games, or shipped with them. Under MPL-2.0,
+  changes to the client's own files must be published, but the game keeps its
+  own license.
+- Everything else is AGPL-3.0-or-later, so that changes to LAC stay open.

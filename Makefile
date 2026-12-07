@@ -133,7 +133,7 @@ install: $(BUILD)/lacd $(BUILD)/lac $(BUILD)/lac-verify $(BUILD)/liblac_client.a
 # Removes the files "make install" puts there, given the same PREFIX and
 # DESTDIR, and nothing else: not the directories, which others use too, and
 # not what is in the running system, a started lacd or a loaded SELinux
-# module. See the README for those.
+# module. See docs/installing.md for those.
 uninstall:
 	rm -f $(DESTDIR)$(BINDIR)/lacd $(DESTDIR)$(BINDIR)/lac $(DESTDIR)$(BINDIR)/lac-verify
 	rm -f $(DESTDIR)$(INCLUDEDIR)/lac_client.h

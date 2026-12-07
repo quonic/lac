@@ -1,0 +1,102 @@
+# Building and testing
+
+## Requirements
+
+- Linux 6.9 or later, built with BTF and with the BPF LSM active (`bpf` in
+  `/sys/kernel/security/lsm`).
+- To build: `clang`, `llvm-objdump`, `bpftool`, `odin`, a C compiler, and the
+  development files for libelf and zlib.
+- To test: `virtme-ng`, QEMU, and access to `/dev/kvm`. No root on the host.
+  With `swtpm` installed the guest gets a software TPM and the attestation
+  tests run; without it they are skipped. Those tests also use `openssl` and
+  `xxd`. Three more groups of tests run only if what they need is there:
+  games in containers (`bwrap`), games in the Steam Linux Runtime (Steam's
+  "sniper" runtime, installed for the current user), and lacd in its SELinux
+  domain (`checkpolicy`, `policycoreutils`, and a machine that uses SELinux).
+
+## Building
+
+```sh
+git submodule update --init
+make
+```
+
+`make` also runs the unit tests of `lacd/crosscheck` and `evidence`, which
+need no VM.
+
+## Testing in a VM
+
+```sh
+make vm-test
+```
+
+`make vm-test` boots the host's kernel in a throwaway guest, runs
+`tests/vm/guest.sh` as root inside it, and exits 0 only if every test passed.
+The guest sees the host filesystem read-only under a discarded overlay.
+Output is one `ok` / `not ok` line per test, ending in `LAC_VM_RESULT=pass`
+or `fail`; the full log is kept in `build/vm-test.log`.
+
+- `LAC_KERNEL=v6.12 make vm-test` boots another kernel (a version to download,
+  or a path to a kernel image).
+- `LAC_VM_TIMEOUT=600 make vm-test` changes the time limit in seconds.
+- `LAC_STEAM_RUNTIME=<directory> make vm-test` names the Steam Linux Runtime
+  to test in; empty for none.
+
+In these tests lacd runs with the capabilities its systemd unit leaves it,
+which the script reads from the unit.
+
+```sh
+make vm-test-service
+```
+
+boots the same guest with systemd in charge, installs LAC into it with
+`make install`, and tests lacd as the service: started from its unit, with
+everything the unit takes away. This uses a mode that virtme-ng calls
+experimental, and the guest starts this machine's own services as well, since
+its files are this machine's; it has passed here and may not everywhere. Its
+log is `build/vm-test-service.log`.
+
+Do not load the BPF programs or run the fixtures on a machine you care about;
+`guest.sh` refuses to run outside the guest for that reason.
+
+## Testing on real hardware
+
+The VM tests only ever see a software TPM and the firmware QEMU boots with.
+`lac-hwcheck` tries the same TPM checks on a real machine's TPM and
+firmware. It loads no eBPF and needs no lacd: it reads the TPM's registers
+and event log, and has the TPM make keys it does not keep, sign with them
+and answer challenges made for them.
+Copy the project to the machine, then:
+
+```sh
+make
+sudo build/lac-hwcheck --save hwcheck-results
+```
+
+Instead of root, membership of the group that owns `/dev/tpmrm0` (`tss` on
+most distributions) is enough. It prints one `ok` / `not ok` line per check,
+then lines starting with `#` about what it found, and exits 0 only if every
+check passed. `--save` writes what it fetched and what the checks made of it
+to a new directory; those files identify the machine, so share them only with
+people you would tell that to.
+
+If the only check that fails is that the EK certificate chains to a TPM
+maker's root LAC knows, the `# issued by:` line names the authority that is
+missing from `ekroots/`. `--ek-roots <directory>` checks against the
+certificates in a directory instead, as
+[lac-verify's option](verifying.md#the-tpms-maker) does.
+
+Firmware TPMs (AMD's and Intel's, built into the processor) often hold no
+certificate for their EK; their makers hand it out online. `--ek-cert <file>`
+checks one fetched that way, as lac-verify's option does. tpm2-tools fetches
+it, which tells the maker which TPM is asking:
+
+```sh
+sudo tpm2_createek -G rsa -u ek.pub -c ek.ctx
+sudo tpm2_getekcertificate -u ek.pub -o ek.der
+sudo build/lac-hwcheck --ek-cert ek.der
+```
+
+`tpm2_getekcertificate` asks the TPM who made it, so it needs the same
+access as lac-hwcheck. On an AMD processor's TPM, the certificate this
+fetches chains to the AMD roots built in.
