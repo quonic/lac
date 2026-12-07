@@ -227,12 +227,15 @@ read_pmu_type :: proc(name: string) -> (type: u32, ok: bool) {
 }
 
 // The parts of the platform record that can change while the machine runs.
+// The taint flags come first; the tests look for them there.
 kernel_state :: proc() -> string {
 	b := strings.builder_make(context.temp_allocator)
 	strings.write_string(&b, `"tainted":`)
 	write_number(&b, "/proc/sys/kernel/tainted")
 	strings.write_string(&b, `,"lockdown":`)
 	write_lockdown(&b)
+	strings.write_string(&b, `,"iommu":`)
+	write_iommu(&b)
 	return strings.to_string(b)
 }
 

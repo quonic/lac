@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package evidence
+
+// What a receiver can require of the machine a report comes from, beyond the
+// report being genuine. lacd only states facts; these are one reading of
+// them, for receivers that want it, and a receiver with other needs reads
+// the records itself.
+
+import "core:encoding/json"
+import "core:strings"
+
+Requirement :: enum {
+	// Every device's memory access goes through an IOMMU that translates
+	// its addresses: there is an IOMMU, and no group of devices is in
+	// passthrough. Some machines put a device in passthrough on their own,
+	// often an integrated graphics chip; they do not meet this.
+	Iommu,
+}
+Requirements :: bit_set[Requirement]
+
+REQUIREMENT_NAMES := [Requirement]string {
+	.Iommu = "iommu",
+}
+
+// The domain types of an IOMMU group that keep its devices to the memory
+// they were given; see lacd/iommu.odin.
+@(private)
+CONFINING_DOMAINS := []string{"DMA", "DMA-FQ", "blocked", "unknown"}
+
+// Reads a comma-separated list of requirement names.
+parse_requirements :: proc(text: string) -> (required: Requirements, ok: bool) {
+	for name in strings.split(text, ",", context.temp_allocator) {
+		found := false
+		for requirement in Requirement {
+			if name == REQUIREMENT_NAMES[requirement] {
+				required += {requirement}
+				found = true
+			}
+		}
+		if !found {
+			return {}, false
+		}
+	}
+	return required, true
+}
+
+// The requirements a valid report shows unmet. A requirement is unmet if
+// any record in the report says otherwise, or if the report starts at the
+// beginning of the log and nothing in it says either way.
+//
+// lacd puts the platform record first in every log, and later changes in
+// kernel_state records. A receiver that has checked the reports before this
+// one has seen the state those left; this one shows what changed since.
+unmet_requirements :: proc(report: Report, required: Requirements) -> (unmet: Requirements) {
+	if .Iommu not_in required {
+		return
+	}
+	// Whether this report answers a request from the start: the records it
+	// lost and the ones it has are all there were.
+	from_start := report.first - report.lost == 1
+
+	stated := false
+	for record in report.records {
+		value, err := json.parse_string(record, .JSON, true, context.temp_allocator)
+		object, is_object := value.(json.Object)
+		if err != nil || !is_object {
+			continue
+		}
+		type, _ := object["type"].(json.String)
+		iommu, has_iommu := object["iommu"]
+		if (type != "platform" && type != "kernel_state") || !has_iommu {
+			continue
+		}
+		stated = true
+		if !iommu_confines_devices(iommu) {
+			unmet += {.Iommu}
+		}
+	}
+	if from_start && !stated {
+		unmet += {.Iommu}
+	}
+	return
+}
+
+// Reads the "iommu" object lacd writes. Null, meaning lacd could not tell,
+// does not meet the requirement.
+@(private)
+iommu_confines_devices :: proc(value: json.Value) -> bool {
+	iommu, is_object := value.(json.Object)
+	if !is_object {
+		return false
+	}
+	units, has_units := iommu["units"].(json.Array)
+	groups, has_groups := iommu["groups"].(json.Object)
+	passthrough, has_passthrough := iommu["passthrough"].(json.Array)
+	if !has_units || !has_groups || !has_passthrough || len(units) == 0 || len(passthrough) != 0 {
+		return false
+	}
+	translating := false
+	for type, count in groups {
+		n, is_integer := count.(json.Integer)
+		if !is_integer {
+			return false
+		}
+		confining := false
+		for allowed in CONFINING_DOMAINS {
+			confining ||= type == allowed
+		}
+		if n > 0 && !confining {
+			return false
+		}
+		translating ||= n > 0 && (type == "DMA" || type == "DMA-FQ")
+	}
+	return translating
+}

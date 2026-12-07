@@ -91,6 +91,17 @@ check "lacd says whether it could list the eBPF programs loaded before it" \
 	seen '"type":"existing_bpf_progs","listed":true,"count":[0-9]'
 check "lacd prints a platform record" seen '"type":"platform","secure_boot":'
 check "the platform record lists modules that carry taint flags" seen '"tainted_modules":\['
+# tools/vmtest gives the guest an Intel IOMMU and a PCI device that no driver
+# takes, QEMU's "edu" device (1234:11e8), to switch to passthrough.
+iommu=
+[ -e /sys/class/iommu/dmar0 ] && iommu=1
+if [ -n "$iommu" ]; then
+	check "the platform record states the IOMMU and how its groups are set" \
+		seen '"iommu":{"units":\["dmar0"\],"groups":{"DMA-FQ":[0-9]*},"passthrough":\[\],"dma_protection":null}'
+else
+	check "the platform record states that there is no IOMMU" \
+		seen '"iommu":{"units":\[\],"groups":{},"passthrough":\[\],'
+fi
 
 LD_PRELOAD=$work/libpreload.so "$build/game" "$socket" \
 	"$work/libplugin.so" "$work/libvanishing.so" "$work/device" \
@@ -417,6 +428,45 @@ echo "report 0 $(new_nonce) $work/stranger" >&"${STRANGER[1]}"
 read -r -t 4 line <&"${STRANGER[0]}"
 check "a process that has not registered gets no report" [ "$line" = "failed EPERM" ]
 kill "$STRANGER_PID"
+
+# --- What a receiver can require ---
+
+# require <expected exit status> <after> [<lac-verify options...>]: fetches a
+# report of the records after <after> and checks it with --require iommu.
+require() {
+	local status=$1 after=$2 nonce
+	shift 2
+	nonce=$(new_nonce)
+	ask report "$after" "$nonce" "$work/reply" || return 1
+	"$build/lac-verify" report --nonce "$nonce" --after "$after" --require iommu "$@" \
+		<"$work/reply" >"$work/verdict"
+	[ $? = "$status" ] && [ "$(verdict valid)" = true ]
+}
+unmet() { grep -q "^{.*\"unmet\":\[$1\]}$" "$work/verdict"; }
+if [ -n "$iommu" ]; then
+	check "a report from a machine whose IOMMU confines every device meets --require iommu" \
+		require 0 0
+	check "and the verdict says nothing is unmet" unmet ''
+
+	edu=$(grep -l 0x11e8 /sys/bus/pci/devices/*/device | head -n 1)
+	edu=$(basename "$(dirname "$edu")")
+	group=$(basename "$(readlink "/sys/bus/pci/devices/$edu/iommu_group")")
+	if echo identity >"/sys/kernel/iommu_groups/$group/type"; then
+		check "a device switched to passthrough while lacd runs is reported" \
+			wait_for "\"type\":\"kernel_state\",.*\"identity\":1},\"passthrough\":\[{\"device\":\"$edu\",\"id\":\"1234:11e8\",\"class\":\"0x00ff00\"}\]"
+		check "a later report that holds the switch does not meet --require iommu" \
+			require 3 "$after" --key "$key" --chain "$chain"
+		check "and the verdict names it" unmet '"iommu"'
+		echo DMA-FQ >"/sys/kernel/iommu_groups/$group/type" || not_ok "fixture: switch $edu back"
+	else
+		not_ok "fixture: switch $edu to passthrough"
+	fi
+else
+	check "a report from a machine without an IOMMU does not meet --require iommu" require 3 0
+	check "and the verdict names it" unmet '"iommu"'
+fi
+unknown_requirement() { ! "$build/lac-verify" report --nonce "$(new_nonce)" --require hsi </dev/null 2>/dev/null; }
+check "lac-verify refuses a requirement it does not know" unknown_requirement
 
 # --- The TPM vouching for lacd's key ---
 
