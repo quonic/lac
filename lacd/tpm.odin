@@ -46,3 +46,47 @@ attestation_reply :: proc(d: ^Daemon, nonce: string) -> string {
 	)
 	return strings.to_string(b)
 }
+
+// The longest challenge lacd takes, in bytes: enough for an RSA EK of 4096
+// bits.
+MAX_CHALLENGE :: 768
+
+// The reply to "activate <challenge>": the secret of a challenge a receiver
+// made for the TPM's EK and AK, which the TPM gives back only if it holds
+// both. It shares the limit on how often the TPM is asked with "attest".
+activation_reply :: proc(d: ^Daemon, argument: string) -> string {
+	if len(argument) == 0 || len(argument) % 2 != 0 || len(argument) > 2 * MAX_CHALLENGE {
+		return "error bad request"
+	}
+	data := make([]u8, len(argument) / 2, context.temp_allocator)
+	if !evidence.from_hex(argument, data) {
+		return "error bad request"
+	}
+	challenge, parsed := evidence.parse_challenge(data)
+	if !parsed {
+		return "error bad request"
+	}
+	t := &d.tpm
+	if now_ns(d) < t.next_allowed {
+		return "error busy"
+	}
+	t.next_allowed = now_ns(d) + ATTESTATION_INTERVAL
+	if !tpm.open(&t.device) {
+		return "error no tpm"
+	}
+
+	secret, problem := tpm.activate_credential(&t.device, challenge, context.temp_allocator)
+	switch problem {
+	case .None:
+	case .Unknown_Ek:
+		return "error unknown ek"
+	case .Refused:
+		return "error refused"
+	case .Failed:
+		tpm.close(&t.device)
+		return "error tpm failed"
+	}
+	b := strings.builder_make(context.temp_allocator)
+	evidence.write_activation(&b, secret)
+	return strings.to_string(b)
+}

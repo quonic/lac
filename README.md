@@ -44,8 +44,9 @@ And it checks what it is told:
 A game fetches the records about itself and about the machine from lacd,
 signed, and passes them to whoever judges it, typically its own server. That
 receiver checks them with `lac-verify`, can ask the machine's TPM to vouch
-for the key they were signed with, and can replay the TPM's event log to
-learn what the machine booted. lac itself sends nothing anywhere.
+for the key they were signed with, can check that the TPM is one its maker
+certified, and can replay the TPM's event log to learn what the machine
+booted. lac itself sends nothing anywhere.
 
 A game that cannot register itself, such as a Windows game under Proton, is
 started through a launcher that registers for it. lacd installs as a systemd
@@ -145,7 +146,8 @@ Do not load the BPF programs or run the fixtures on a machine you care about;
 The VM tests only ever see a software TPM and the firmware QEMU boots with.
 `lac-hwcheck` tries the same TPM checks on a real machine's TPM and
 firmware. It loads no eBPF and needs no lacd: it reads the TPM's registers
-and event log, and has the TPM make keys it does not keep and sign with them.
+and event log, and has the TPM make keys it does not keep, sign with them
+and answer challenges made for them.
 Copy the project to the machine, then:
 
 ```sh
@@ -263,9 +265,10 @@ then Wine, Wine's server, and the game, so all of them are in the session.
 - If lacd cannot be reached, `lac run` says so and starts the command all the
   same; the game finds out when it asks for a report. With `--require` it
   exits with status 125 instead.
-- `lac report <after> <nonce>`, `lac attest <nonce>` and `lac eventlog`
-  print exactly what `lac_report()`, `lac_attest()` and `lac_event_log()`
-  return (`lac eventlog` every piece, one per line), for a process of the
+- `lac report <after> <nonce>`, `lac attest <nonce>`, `lac eventlog` and
+  `lac activate <challenge>` print exactly what `lac_report()`,
+  `lac_attest()`, `lac_event_log()` and `lac_activate()` return
+  (`lac eventlog` every piece, one per line), for a process of the
   session to run and pass on. Wine starts Linux programs as well as Windows
   ones, so a game under Wine can run `lac` itself.
 - `lac` is one file with no libraries to find, so that it runs inside a
@@ -441,8 +444,52 @@ certificates in a directory instead. Some firmware TPMs keep no certificate;
 their makers hand it out online, and `--ek-cert` passes one in. lac-verify
 fetches nothing itself.
 
-A verified EK says that a TPM maker made a TPM with this key. It does not yet
-say that the TPM that signed the quote is that TPM.
+A verified EK says that a TPM maker made a TPM with this key. That the TPM
+that signed the quote is that TPM takes one more round trip.
+
+### Activation
+
+The EK cannot sign; it can only decrypt, and only what is made for it. The
+receiver makes a challenge from the verdict's `ak` and `ek.public`:
+
+```sh
+lac-verify challenge --ak <ak> --ek <ek public>
+```
+
+```json
+{"challenge":"01c00002…","answer":"5e0b…"}
+```
+
+It keeps `answer` and sends `challenge` to the game, which has lacd answer
+it:
+
+```c
+long n = lac_activate(NULL, challenge, reply, sizeof(reply));
+```
+
+and passes the reply back, for:
+
+```sh
+lac-verify activation --answer <answer> < reply
+```
+
+which prints `{"valid":true}` and exits 0 if the reply holds the answer.
+
+The challenge is the answer encrypted to the EK and bound to the signing
+key's name, as the TPM's `TPM2_MakeCredential` makes it. A TPM gives the
+answer back only if it holds the EK and also has a key loaded by that name.
+The name is a digest of the key's whole description, which lac-verify
+rebuilds from `ak` and the template lacd makes the key from, so an answer
+also says that the key is one the TPM made and cannot let out, and that
+signs only what the TPM produced. With a verified EK, a valid attestation
+and a valid activation together say that a TPM its maker certified signed
+the quote.
+
+The signing key is the same every time on the same TPM, so a receiver that
+remembers which `ak` it has activated need not do it again. lacd answers a
+challenge at most once a second, together with `attest`. `-ENOKEY` means the
+challenge is for a kind of EK lacd does not make, and `-EKEYREJECTED` that
+the TPM refused it: it was made for another TPM or another key.
 
 ### The event log
 
@@ -515,6 +562,7 @@ reply:
 | `report <after> <nonce>` | The records, statement and signature, one per line |
 | `attest <nonce>` | An attestation record on one line |
 | `eventlog <offset>` | A piece of the TPM event log on one line |
+| `activate <challenge>` | The TPM's answer to the challenge, on one line |
 
 Any of them can be answered with `error <reason>` instead. A nonce is 1 to 64
 lower-case hex digits.
@@ -804,9 +852,14 @@ does.
 - lacd's signing key is in its memory. Root on the machine can read it there;
   doing so is an access to session 1 and is reported, by a lacd that is still
   honest.
-- Nothing yet ties the TPM's signing key (`ak`) to its EK. An attestation
-  could carry a real TPM's EK and certificate and be signed by a software
-  TPM's key, so a verified EK does not yet rule out a software TPM.
+- Activation with an EK of the low range (`L-1`, `L-2`) uses the
+  endorsement hierarchy's password, which is empty unless the machine's
+  owner set one. If they did, lacd answers `error tpm failed`; a high-range
+  EK (`H-3`), where the TPM has one, does not need it.
+- A verified EK and a valid activation show that a real TPM signed the
+  quote, not that the machine was not tampered with: what the registers say
+  about the boot is still for the receiver to judge, and some TPMs have had
+  flaws that let their keys be taken out of them.
 - The EK certificate identifies the machine's TPM, and so the machine, to
   every receiver of an attestation, the same way every time.
 - Whether an EK certificate was revoked is not checked.

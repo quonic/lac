@@ -10,6 +10,7 @@
  *   report <after> <nonce> <file>   store lac_report()'s reply in <file>
  *   attest <nonce> <file>           store lac_attest()'s reply in <file>
  *   eventlog <offset> <file>        store lac_event_log()'s reply in <file>
+ *   activate <challenge> <file>     store lac_activate()'s reply in <file>
  *
  * answering each with "ok <bytes>" or "failed <errno name>".
  *
@@ -46,7 +47,8 @@ static void answer(long n, const char *file)
 
 int main(int argc, char **argv)
 {
-	char line[512], nonce[128], file[256];
+	char line[LAC_CHALLENGE_MAX + 512], nonce[128], file[256];
+	static char challenge[LAC_CHALLENGE_MAX + 2];
 	uint64_t session = 0, after, offset;
 	int err;
 
@@ -69,6 +71,8 @@ int main(int argc, char **argv)
 			answer(lac_attest(argv[1], nonce, reply, sizeof(reply)), file);
 		else if (sscanf(line, "eventlog %" SCNu64 " %255s", &offset, file) == 2)
 			answer(lac_event_log(argv[1], offset, reply, sizeof(reply)), file);
+		else if (sscanf(line, "activate %1537s %255s", challenge, file) == 2)
+			answer(lac_activate(argv[1], challenge, reply, sizeof(reply)), file);
 		else
 			printf("failed to understand\n");
 	}

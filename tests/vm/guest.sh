@@ -555,6 +555,46 @@ if [ -e /dev/tpmrm0 ]; then
 		echo "skipped - the EK certificate (the TPM has none; install swtpm_setup)"
 	fi
 
+	# --- The TPM's signing key, shown to be in the TPM the EK is ---
+	ek_public() {
+		sed -n "s/.*\"template\":\"$1\",\"nv_index\":\"[0-9a-f]*\",\"public\":\"\([0-9a-f]*\)\".*/\1/p" "$work/attestation"
+	}
+	# activate <ak> <ek public>: makes a challenge, has lacd answer it into
+	# $work/activation, and leaves the answer to expect in $answer.
+	activate() {
+		"$build/lac-verify" challenge --ak "$1" --ek "$2" >"$work/challenge" || return 1
+		answer=$(field answer "$work/challenge")
+		sleep 1.1 # lacd asks the TPM at most once a second
+		ask activate "$(field challenge "$work/challenge")" "$work/activation"
+	}
+	for template in L-1 L-2 H-3; do
+		public=$(ek_public $template)
+		if [ -z "$public" ]; then
+			echo "skipped - activation with the $template EK (the TPM has no certificate for one)"
+			continue
+		fi
+		activate "$ak" "$public" || not_ok "fixture: activate ($asked)"
+		check "the TPM answers a challenge made for its $template EK and its signing key" \
+			"$build/lac-verify" activation --answer "$answer" <"$work/activation"
+	done
+	sleep 1.1
+	LAC_SOCKET=$socket "$build/lac" run -- "$build/lac" activate "$(field challenge "$work/challenge")" \
+		>"$work/lac.activation" 2>"$work/lac.activation.err"
+	check "lac activate prints lacd's reply ($(cat "$work/lac.activation.err"))" \
+		"$build/lac-verify" activation --answer "$answer" <"$work/lac.activation"
+	check "an answer is not taken for another" \
+		eval '! "$build/lac-verify" activation --answer "$(new_nonce)$(new_nonce)" <"$work/activation" >/dev/null'
+	# A challenge for another signing key: a software TPM's, say, whose
+	# quotes a cheat wants taken for this TPM's.
+	activate "04$(new_nonce)$(new_nonce)$(new_nonce)$(new_nonce)" "$(ek_public L-1)"
+	check "the TPM refuses a challenge made for a signing key it does not have" [ "$asked" = "failed EKEYREJECTED" ]
+	# A challenge for another TPM's EK, which this one cannot decrypt.
+	other=$(ek_public L-1)
+	digit=0
+	[ "${other:300:1}" = 0 ] && digit=1
+	activate "$ak" "${other:0:300}$digit${other:301}"
+	check "the TPM refuses a challenge made for another TPM's EK" [ "$asked" = "failed EKEYREJECTED" ]
+
 	# --- The event log, replayed against the quote ---
 	firmware_log=/sys/kernel/security/tpm0/binary_bios_measurements
 	if [ -e "$firmware_log" ]; then

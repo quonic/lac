@@ -45,6 +45,8 @@ static const struct {
 	{ "no tpm", ENODEV },
 	{ "tpm failed", EIO },
 	{ "no event log", ENOENT },
+	{ "unknown ek", ENOKEY },
+	{ "refused", EKEYREJECTED },
 };
 
 /*
@@ -153,4 +155,15 @@ long lac_event_log(const char *socket_path, uint64_t offset, char *reply,
 	    (int)sizeof(request))
 		return -EINVAL;
 	return transact(socket_path, request, reply, size, 2);
+}
+
+long lac_activate(const char *socket_path, const char *challenge, char *reply,
+		  size_t size)
+{
+	char request[LAC_CHALLENGE_MAX + 16];
+
+	if (snprintf(request, sizeof(request), "activate %s", challenge) >=
+	    (int)sizeof(request))
+		return -EINVAL;
+	return transact(socket_path, request, reply, size, 10);
 }

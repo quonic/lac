@@ -42,7 +42,12 @@ MAX_NV_SIZE :: 8192
 // Of an EK: cannot leave this TPM, was made by it, is used through a
 // policy, decrypts only what the TPM itself made. The high range adds use
 // with the (empty) password.
+TPMA_OBJECT_FIXED_TPM :: 1 << 1
+TPMA_OBJECT_FIXED_PARENT :: 1 << 4
+TPMA_OBJECT_SENSITIVE_DATA_ORIGIN :: 1 << 5
+TPMA_OBJECT_USER_WITH_AUTH :: 1 << 6
 TPMA_OBJECT_ADMIN_WITH_POLICY :: 1 << 7
+TPMA_OBJECT_RESTRICTED :: 1 << 16
 TPMA_OBJECT_DECRYPT :: 1 << 17
 EK_ATTRIBUTES_LOW ::
 	TPMA_OBJECT_FIXED_TPM | TPMA_OBJECT_FIXED_PARENT | TPMA_OBJECT_SENSITIVE_DATA_ORIGIN |

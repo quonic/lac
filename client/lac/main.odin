@@ -9,6 +9,7 @@ package main
 //   lac report <after> <nonce>
 //   lac attest <nonce>
 //   lac eventlog
+//   lac activate <challenge>
 //
 // "run" registers and then turns into the command. Registration carries
 // over to everything a process starts, so the command and all that comes of
@@ -19,7 +20,8 @@ package main
 //
 // "report" and "attest" print what lac_report() and lac_attest() return, and
 // are for a process of the session to run; under Wine, the game itself can.
-// "eventlog" prints every piece lac_event_log() returns, one per line.
+// "eventlog" prints every piece lac_event_log() returns, one per line, and
+// "activate" what lac_activate() returns.
 //
 // lacd is looked for at $LAC_SOCKET, or at /run/lac/lacd.sock.
 //
@@ -34,6 +36,9 @@ DEFAULT_SOCKET :: "/run/lac/lacd.sock"
 
 // As LAC_REPLY_MAX in lac_client.h.
 REPLY_MAX :: 65536
+// "activate" and the longest challenge, as LAC_CHALLENGE_MAX in
+// lac_client.h.
+MAX_REQUEST :: 16 + 1536
 
 // Exit statuses of "run" when the command was not started, as env(1) and
 // others have them.
@@ -76,6 +81,11 @@ main :: proc() {
 			usage()
 		}
 		fetch_event_log()
+	case "activate":
+		if len(args) != 3 {
+			usage()
+		}
+		fetch(10, "activate ", string(args[2]))
 	case:
 		usage()
 	}
@@ -86,6 +96,7 @@ usage :: proc() -> ! {
 	complain("       lac report <after> <nonce>\n")
 	complain("       lac attest <nonce>\n")
 	complain("       lac eventlog\n")
+	complain("       lac activate <challenge>\n")
 	linux.exit(2)
 }
 
@@ -126,7 +137,7 @@ socket_path :: proc() -> string {
 // Sends one request, made of `parts`, and returns lacd's reply; see
 // lac_client.c for the protocol. `problem` says what went wrong, if anything.
 transact :: proc(timeout_seconds: int, parts: ..string) -> (reply: string, problem: string) {
-	request: [128]u8
+	request: [MAX_REQUEST]u8
 	length := 0
 	for part in parts {
 		if len(part) > len(request) - length {

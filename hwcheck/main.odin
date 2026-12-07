@@ -10,8 +10,8 @@ package main
 //
 // It loads no eBPF and needs no lacd, so it does nothing a machine you care
 // about would mind: it reads the TPM's registers, event log and EK
-// certificates, and has the TPM make keys it does not keep and sign quotes
-// with them. It needs to be
+// certificates, and has the TPM make keys it does not keep, sign quotes
+// with them and decrypt challenges made for them. It needs to be
 // root, or in the group that may use /dev/tpmrm0 and read the event log
 // ("tss" on most distributions).
 //
@@ -130,6 +130,43 @@ check_tpm :: proc() {
 	check_against_kernel(result)
 	check_event_log(result)
 	check_endorsement(&t, result)
+	check_activation(&t, result)
+}
+
+// Has the TPM answer a challenge made for each of its EKs, as a receiver
+// makes them (lac-verify challenge), and one made for another key.
+check_activation :: proc(t: ^tpm.Tpm, result: evidence.Attestation) {
+	name := evidence.ak_name(t.ak[:])
+	for key in result.ek {
+		secret: [evidence.CREDENTIAL_SECRET_SIZE]u8
+		crypto.rand_bytes(secret[:])
+		challenge, problem := evidence.make_credential(key.public, name, secret[:])
+		if problem != "" {
+			not_ok(fmt.aprintf("a challenge can be made for the %s EK", key.template))
+			note("problem: %s", problem)
+			continue
+		}
+		parsed, _ := evidence.parse_challenge(challenge)
+		given, refused := tpm.activate_credential(t, parsed)
+		check(
+			refused == .None && string(given) == string(secret[:]),
+			fmt.aprintf("the TPM answers a challenge made for its %s EK and its signing key", key.template),
+		)
+		if refused != .None {
+			note("problem: %v", refused)
+		}
+	}
+	if len(result.ek) == 0 {
+		return
+	}
+	// The same, for a key the TPM does not have.
+	other := slice.clone(name)
+	other[len(other) - 1] ~= 1
+	secret: [evidence.CREDENTIAL_SECRET_SIZE]u8
+	challenge, _ := evidence.make_credential(result.ek[0].public, other, secret[:])
+	parsed, _ := evidence.parse_challenge(challenge)
+	_, refused := tpm.activate_credential(t, parsed)
+	check(refused == .Refused, "the TPM refuses a challenge made for a key it does not have")
 }
 
 check_endorsement :: proc(t: ^tpm.Tpm, result: evidence.Attestation) {

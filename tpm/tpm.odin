@@ -29,16 +29,6 @@ TPM_ALG_ECDSA :: 0x0018
 TPM_ALG_ECC :: 0x0023
 TPM_ECC_NIST_P256 :: 0x0003
 
-// Of a key: cannot leave this TPM, was made by it, is used with an empty
-// password, and signs only what the TPM itself produced. The last is what
-// makes its signature on a quote mean something.
-TPMA_OBJECT_FIXED_TPM :: 1 << 1
-TPMA_OBJECT_FIXED_PARENT :: 1 << 4
-TPMA_OBJECT_SENSITIVE_DATA_ORIGIN :: 1 << 5
-TPMA_OBJECT_USER_WITH_AUTH :: 1 << 6
-TPMA_OBJECT_RESTRICTED :: 1 << 16
-TPMA_OBJECT_SIGN :: 1 << 18
-
 TPM_HEADER_SIZE :: 10
 COORDINATE_SIZE :: 32
 
@@ -149,25 +139,11 @@ create_key :: proc(t: ^Tpm, hierarchy: u32) -> bool {
 	put(&c, 0, 2)
 	put(&c, 0, 2)
 
-	public := make(Command, context.temp_allocator)
-	put(&public, TPM_ALG_ECC, 2)
-	put(&public, evidence.TPM_ALG_SHA256, 2)
-	put(
-		&public,
-		TPMA_OBJECT_FIXED_TPM | TPMA_OBJECT_FIXED_PARENT | TPMA_OBJECT_SENSITIVE_DATA_ORIGIN |
-		TPMA_OBJECT_USER_WITH_AUTH | TPMA_OBJECT_RESTRICTED | TPMA_OBJECT_SIGN,
-		4,
-	)
-	put(&public, 0, 2) // no policy
-	put(&public, TPM_ALG_NULL, 2) // not an encryption key
-	put(&public, TPM_ALG_ECDSA, 2)
-	put(&public, evidence.TPM_ALG_SHA256, 2)
-	put(&public, TPM_ECC_NIST_P256, 2)
-	put(&public, TPM_ALG_NULL, 2) // no key derivation
-	put(&public, 0, 2) // the point is for the TPM to fill in
-	put(&public, 0, 2)
+	// Described in evidence, where the receiver rebuilds it to know the
+	// key's name.
+	public := evidence.ak_public(nil, context.temp_allocator)
 	put(&c, u64(len(public)), 2)
-	append(&c, ..public[:])
+	append(&c, ..public)
 
 	put(&c, 0, 2) // no outside information
 	put(&c, 0, 4) // not tied to any registers

@@ -404,15 +404,15 @@ serve_client :: proc(d: ^Daemon, slot: int) {
 	d.clients[slot] = -1
 }
 
-// The longest request: "report", a record number and a nonce.
-MAX_REQUEST :: 128
+// The longest request: "activate" and a challenge.
+MAX_REQUEST :: 16 + 2 * MAX_CHALLENGE
 
 // The reply to one request. The kernel supplies a pidfd for the process at
 // the other end of `sock`, so the caller is identified without trusting
 // anything it says and without a pid race.
 answer :: proc(d: ^Daemon, sock: linux.Fd, request: string) -> string {
 	verb, _, arguments := strings.partition(request, " ")
-	if verb != "register" && verb != "report" && verb != "attest" && verb != "eventlog" {
+	if verb != "register" && verb != "report" && verb != "attest" && verb != "eventlog" && verb != "activate" {
 		return "error unknown request"
 	}
 
@@ -436,6 +436,8 @@ answer :: proc(d: ^Daemon, sock: linux.Fd, request: string) -> string {
 		return report_reply(d, record.session, arguments)
 	case "eventlog":
 		return event_log_reply(d, arguments)
+	case "activate":
+		return activation_reply(d, arguments)
 	}
 	return attestation_reply(d, arguments)
 }

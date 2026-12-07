@@ -11,6 +11,8 @@ package main
 //                     [--require R,...] < report
 //   lac-verify attest --nonce N --key K [--ak A] [--event-log F]
 //                     [--ek-roots D] [--ek-cert C] < attestation
+//   lac-verify challenge --ak A --ek E
+//   lac-verify activation --answer S < reply
 //
 // It prints one line of JSON saying whether the input is valid, followed for
 // a valid report by the records it carried. Exit status 0 means valid.
@@ -34,7 +36,17 @@ package main
 // those that issued themselves as roots. --ek-cert names a file with the EK
 // certificate, for a TPM that does not hold its own. Either way, the
 // attestation stays valid if the check fails.
+//
+// A verified EK says that a TPM maker made a TPM with that key, not that it
+// is the TPM whose key (the AK) signed the attestation. "challenge" makes a
+// challenge that only a TPM holding both can answer, from the "ak" and the
+// "ek" "public" of an attestation's verdict, and prints
+// {"challenge":"<hex>","answer":"<hex>"}. The challenge goes to the game,
+// which has lacd answer it ("lac activate" or lac_activate()); the answer
+// is kept, and "activation" checks lacd's reply against it. See
+// evidence/credential.odin.
 
+import "core:crypto"
 import "core:encoding/pem"
 import "core:fmt"
 import "core:os"
@@ -48,7 +60,12 @@ MAX_INPUT :: 1 << 20
 
 main :: proc() {
 	args := os.args[1:]
-	if len(args) < 1 || (args[0] != "report" && args[0] != "attest") {
+	if len(args) < 1 {
+		usage()
+	}
+	switch args[0] {
+	case "report", "attest", "challenge", "activation":
+	case:
 		usage()
 	}
 	options := make(map[string]string)
@@ -57,6 +74,12 @@ main :: proc() {
 			usage()
 		}
 		options[args[i][2:]] = args[i + 1]
+	}
+	switch args[0] {
+	case "challenge":
+		make_challenge(&options)
+	case "activation":
+		check_activation(&options)
 	}
 	nonce, has_nonce := take_option(&options, "nonce")
 	if !has_nonce {
@@ -250,10 +273,65 @@ parse_decimal :: proc(text: string) -> (value: u64, ok: bool) {
 	return value, true
 }
 
+// Prints a challenge for the TPM with the EK and AK the options give, and
+// the answer to expect.
+make_challenge :: proc(options: ^map[string]string) -> ! {
+	ak_text, has_ak := take_option(options, "ak")
+	ek_text, has_ek := take_option(options, "ek")
+	if !has_ak || !has_ek || len(options^) != 0 {
+		usage()
+	}
+	ak: [evidence.AK_SIZE]u8
+	ek := make([]u8, len(ek_text) / 2)
+	if !evidence.from_hex(ak_text, ak[:]) || ak[0] != 0x04 {
+		fmt.println(`{"valid":false,"problem":"malformed ak"}`)
+		os.exit(1)
+	}
+	if !evidence.from_hex(ek_text, ek) {
+		fmt.println(`{"valid":false,"problem":"malformed endorsement key"}`)
+		os.exit(1)
+	}
+	secret: [evidence.CREDENTIAL_SECRET_SIZE]u8
+	crypto.rand_bytes(secret[:])
+	challenge, problem := evidence.make_credential(ek, evidence.ak_name(ak[:]), secret[:])
+	if problem != "" {
+		fmt.printfln(`{{"valid":false,"problem":"%s"}}`, problem)
+		os.exit(1)
+	}
+	fmt.printfln(`{{"challenge":"%s","answer":"%s"}}`, evidence.to_hex(challenge), evidence.to_hex(secret[:]))
+	os.exit(0)
+}
+
+// Checks lacd's reply to a challenge, on standard input, against the answer.
+check_activation :: proc(options: ^map[string]string) -> ! {
+	answer_text, has_answer := take_option(options, "answer")
+	if !has_answer || len(options^) != 0 {
+		usage()
+	}
+	answer := make([]u8, len(answer_text) / 2)
+	if len(answer) == 0 || !evidence.from_hex(answer_text, answer) {
+		usage()
+	}
+	input, err := os.read_entire_file(os.stdin, context.allocator)
+	if err != nil || len(input) > MAX_INPUT {
+		fmt.eprintln("lac-verify: cannot read the input")
+		os.exit(2)
+	}
+	valid, problem := evidence.check_activation(string(input), answer)
+	if !valid {
+		fmt.printfln(`{{"valid":false,"problem":"%s"}}`, problem)
+		os.exit(1)
+	}
+	fmt.println(`{"valid":true}`)
+	os.exit(0)
+}
+
 usage :: proc() -> ! {
 	fmt.eprintln("usage: lac-verify report --nonce <nonce> [--after <number>] [--key <key>] [--chain <chain>]")
 	fmt.eprintln("                         [--require iommu] < report")
 	fmt.eprintln("       lac-verify attest --nonce <nonce> --key <key> [--ak <tpm key>] [--event-log <file>]")
 	fmt.eprintln("                         [--ek-roots <directory>] [--ek-cert <file>] < attestation")
+	fmt.eprintln("       lac-verify challenge --ak <tpm key> --ek <endorsement key>")
+	fmt.eprintln("       lac-verify activation --answer <answer> < reply")
 	os.exit(2)
 }
