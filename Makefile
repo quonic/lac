@@ -22,7 +22,7 @@ SELINUXDIR ?= $(PREFIX)/share/selinux/packages
 FIXTURES := $(BUILD)/poke $(BUILD)/game $(BUILD)/reporter $(BUILD)/server $(BUILD)/libinject.so
 
 .PHONY: all check vm-test vm-test-service install uninstall selinux selinux-check clean
-all: $(BUILD)/lacd $(BUILD)/lac $(BUILD)/lac-verify $(FIXTURES) check
+all: $(BUILD)/lacd $(BUILD)/lac $(BUILD)/lac-verify $(BUILD)/lac-hwcheck $(FIXTURES) check
 
 # Static libbpf and its headers, from the pinned submodule. Built
 # position-independent because Odin links executables as PIE.
@@ -49,7 +49,7 @@ $(BUILD)/lac.bpf.o: bpf/lac.bpf.c bpf/lac_event.h $(BUILD)/vmlinux.h $(LIBBPF_A)
 		-I$(BUILD) -I$(LIBBPF_OUT) -Ibpf -c $< -o $(BUILD)/lac.bpf.unlinked.o
 	$(BPFTOOL) gen object $@ $(BUILD)/lac.bpf.unlinked.o
 
-$(BUILD)/lacd: $(wildcard lacd/*.odin lacd/crosscheck/*.odin evidence/*.odin) $(BUILD)/lac.bpf.o $(LIBBPF_A)
+$(BUILD)/lacd: $(wildcard lacd/*.odin lacd/crosscheck/*.odin evidence/*.odin tpm/*.odin) $(BUILD)/lac.bpf.o $(LIBBPF_A)
 	$(ODIN) build lacd -out:$@ -o:speed -vet
 
 # The client as a program. Without a C library and linked statically, so
@@ -60,9 +60,15 @@ $(BUILD)/lac: $(wildcard client/lac/*.odin)
 		-default-to-nil-allocator -reloc-mode:static -extra-linker-flags:"-static"
 
 # Checks what lacd hands out; runs where the judging is done.
-$(BUILD)/lac-verify: $(wildcard verify/*.odin evidence/*.odin)
+$(BUILD)/lac-verify: $(wildcard verify/*.odin evidence/*.odin ekroots/*)
 	@mkdir -p $(BUILD)
 	$(ODIN) build verify -out:$@ -o:speed -vet
+
+# Tries the TPM checks on a real machine; see hwcheck/main.odin. Not
+# installed: it is copied to the machine to be tried along with the rest.
+$(BUILD)/lac-hwcheck: $(wildcard hwcheck/*.odin evidence/*.odin tpm/*.odin ekroots/*)
+	@mkdir -p $(BUILD)
+	$(ODIN) build hwcheck -out:$@ -o:speed -vet
 
 $(BUILD)/poke: tests/fixtures/poke.c
 	@mkdir -p $(BUILD)
@@ -89,6 +95,7 @@ check: $(BUILD)/lac.bpf.o
 	tools/check-bpf-no-usermem $<
 	$(ODIN) test lacd/crosscheck -out:$(BUILD)/crosscheck-test -vet
 	$(ODIN) test evidence -out:$(BUILD)/evidence-test -vet
+	$(ODIN) test ekroots -out:$(BUILD)/ekroots-test -vet
 
 # Boots a throwaway VM and runs the end-to-end tests inside it as root.
 vm-test: all

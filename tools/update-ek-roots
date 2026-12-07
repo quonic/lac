@@ -1,0 +1,89 @@
+#!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# Fetches the certificates of the TPM makers' certificate authorities that
+# lac-verify checks EK certificates against, and writes them to
+# ekroots/:
+#
+#   roots.der           the trust anchors, DER certificates one after another
+#   intermediates.der   the authorities between them and the EK certificates
+#   MANIFEST            one line per certificate: its SHA-256, which file it
+#                       is in, its maker, where it came from, and its subject
+#
+# The source is the collection Microsoft publishes for Windows
+# (TrustedTpm.cab), which has each maker's roots and intermediates in a
+# directory of their own, plus the roots its AMD intermediates name but it
+# leaves out, from AMD's own site. Its Microsoft directory is left out: those
+# are certificates Microsoft issues for Windows to keep, which no TPM holds,
+# and lacd only hands on what the TPM holds.
+#
+# Needs curl, cabextract and openssl. Run it, look at what changed in
+# MANIFEST, and commit the result.
+set -euo pipefail
+
+CAB_URL='https://go.microsoft.com/fwlink/?linkid=2097925'
+# Roots that intermediates in the collection are issued by, not in it.
+EXTRA_ROOTS=(
+	'AMD http://ftpm.amd.com/pki/aia/264D39A23CEB5D5B49D610044EEBD121'
+	'AMD http://ftpm.amd.com/pki/aia/23452201D41C5AB064032BD23F158FEF'
+)
+MAKERS=(AMD Atmel Infineon Intel NationZ Nuvoton QC STMicro)
+
+cd "$(dirname "$0")/.."
+out=ekroots
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+curl -fsSL -o "$work/TrustedTpm.cab" "$CAB_URL"
+mkdir "$work/cab"
+cabextract -q -d "$work/cab" "$work/TrustedTpm.cab" 2>/dev/null
+# version.txt says when the collection was last updated, on its second line.
+cab_version=$(tr -d '\r' <"$work/cab/version.txt" | sed -n '2{s/^ *//;p}')
+cab_sha256=$(sha256sum "$work/TrustedTpm.cab" | cut -d' ' -f1)
+
+: >"$work/roots.der"
+: >"$work/intermediates.der"
+: >"$work/manifest"
+declare -A seen
+
+# add <roots|intermediates> <maker> <source> <file>
+add() {
+	local kind=$1 maker=$2 source=$3 file=$4 der digest subject
+	der=$work/one.der
+	if ! openssl x509 -in "$file" -inform DER -outform DER -out "$der" 2>/dev/null &&
+		! openssl x509 -in "$file" -inform PEM -outform DER -out "$der" 2>/dev/null; then
+		echo "update-ek-roots: not a certificate openssl can read, left out: $source" >&2
+		return
+	fi
+	digest=$(sha256sum "$der" | cut -d' ' -f1)
+	[ -n "${seen[$digest]:-}" ] && return
+	seen[$digest]=1
+	subject=$(openssl x509 -in "$der" -inform DER -noout -subject -nameopt RFC2253 | sed 's/^subject=//')
+	cat "$der" >>"$work/$kind.der"
+	printf '%s %s %s %s %s\n' "$digest" "$kind" "$maker" "$source" "$subject" >>"$work/manifest"
+}
+
+for maker in "${MAKERS[@]}"; do
+	for kind in RootCA IntermediateCA; do
+		target=roots
+		[ "$kind" = IntermediateCA ] && target=intermediates
+		while IFS= read -r -d '' file; do
+			add "$target" "$maker" "TrustedTpm.cab:${file#"$work/cab/"}" "$file"
+		done < <(find "$work/cab/$maker/$kind" -type f \( -iname '*.cer' -o -iname '*.crt' -o -iname '*.der' -o -iname '*.pem' \) -print0 | sort -z)
+	done
+done
+for entry in "${EXTRA_ROOTS[@]}"; do
+	maker=${entry%% *} url=${entry#* }
+	curl -fsSL -o "$work/extra" "$url"
+	add roots "$maker" "$url" "$work/extra"
+done
+
+mkdir -p "$out"
+cp "$work/roots.der" "$work/intermediates.der" "$out/"
+{
+	echo "# The certificates in roots.der and intermediates.der; see tools/update-ek-roots."
+	echo "# TrustedTpm.cab of $cab_version, SHA-256 $cab_sha256"
+	echo "# <SHA-256 of the certificate> <file> <maker> <source> <subject>"
+	sort -k2,2 -k3,3 -k4,4 "$work/manifest"
+} >"$out/MANIFEST"
+echo "update-ek-roots: $(grep -c ' roots ' "$out/MANIFEST") roots, $(grep -c ' intermediates ' "$out/MANIFEST") intermediates"

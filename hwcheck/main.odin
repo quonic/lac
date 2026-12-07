@@ -1,0 +1,376 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package main
+
+// lac-hwcheck tries lac's TPM checks on this machine's own TPM and firmware.
+// The tests in tools/vmtest only ever see a software TPM and the firmware
+// QEMU boots with; this is for a real machine, where TPMs and firmware differ
+// in what they do.
+//
+//   lac-hwcheck [--save <directory>] [--ek-roots <directory>] [--ek-cert <file>]
+//
+// It loads no eBPF and needs no lacd, so it does nothing a machine you care
+// about would mind: it reads the TPM's registers, event log and EK
+// certificates, and has the TPM make keys it does not keep, sign quotes
+// with them and decrypt challenges made for them. It needs to be
+// root, or in the group that may use /dev/tpmrm0 and read the event log
+// ("tss" on most distributions).
+//
+// It prints one "ok" or "not ok" line per check, then lines starting with
+// "#" that describe what it found, and finally LAC_HWCHECK_RESULT=pass or
+// fail. Exit status 0 means every check passed.
+//
+// --ek-roots checks the EK certificate against the certificates in a
+// directory instead of the makers' ones built in, as lac-verify's option of
+// the same name does.
+//
+// --ek-cert names a file with the EK certificate, DER or PEM, for a TPM that
+// does not hold its own: firmware TPMs, whose makers hand the certificate out
+// online instead. tpm2_getekcertificate from tpm2-tools fetches it.
+//
+// --save writes what it fetched and what the checks made of it to a new
+// directory, to bring back to wherever lac is being worked on. Those files
+// identify the machine.
+
+import "core:crypto"
+import "core:crypto/hash"
+import "core:encoding/pem"
+import "core:fmt"
+import "core:os"
+import "core:slice"
+import "core:strings"
+
+import "../ekroots"
+import "../evidence"
+import "../tpm"
+
+PCR_SYSFS :: "/sys/class/tpm/tpm0/pcr-sha256/"
+
+failed := false
+saved: map[string]string
+roots_directory := ""
+certificate_file := ""
+
+ok :: proc(description: string) {
+	fmt.printfln("ok - %s", description)
+}
+
+not_ok :: proc(description: string) {
+	fmt.printfln("not ok - %s", description)
+	failed = true
+}
+
+check :: proc(passed: bool, description: string) -> bool {
+	if passed {
+		ok(description)
+	} else {
+		not_ok(description)
+	}
+	return passed
+}
+
+note :: proc(format: string, args: ..any) {
+	fmt.printf("# ")
+	fmt.printfln(format, ..args)
+}
+
+main :: proc() {
+	save_to := ""
+	args := os.args[1:]
+	for len(args) > 0 {
+		switch {
+		case len(args) >= 2 && args[0] == "--save":
+			save_to = args[1]
+		case len(args) >= 2 && args[0] == "--ek-roots":
+			roots_directory = args[1]
+		case len(args) >= 2 && args[0] == "--ek-cert":
+			certificate_file = args[1]
+		case:
+			fmt.eprintln("usage: lac-hwcheck [--save <directory>] [--ek-roots <directory>] [--ek-cert <file>]")
+			os.exit(2)
+		}
+		args = args[2:]
+	}
+
+	check_tpm()
+
+	if save_to != "" {
+		save(save_to)
+	}
+	fmt.println("LAC_HWCHECK_RESULT=fail" if failed else "LAC_HWCHECK_RESULT=pass")
+	os.exit(1 if failed else 0)
+}
+
+check_tpm :: proc() {
+	t: tpm.Tpm
+	if !check(tpm.open(&t), "the TPM can be opened, and makes a signing key (" + tpm.TPM_DEVICE + ")") {
+		note("is there a TPM 2.0, and is this run as root or in the group that owns %s?", tpm.TPM_DEVICE)
+		return
+	}
+	defer tpm.close(&t)
+	note("the TPM's signing key (ak): %s", evidence.to_hex(t.ak[:]))
+
+	// A nonce, as a receiver would send, and a stand-in for lacd's key.
+	nonce_bytes: [16]u8
+	key: [evidence.KEY_SIZE]u8
+	crypto.rand_bytes(nonce_bytes[:])
+	crypto.rand_bytes(key[:])
+	nonce := strings.clone(evidence.to_hex(nonce_bytes[:]))
+	key_hex := strings.clone(evidence.to_hex(key[:]))
+
+	quote, signature, values, quoted := tpm.attest(&t, evidence.qualifying_data(key[:], nonce))
+	if !check(quoted, "the TPM quotes its registers") {
+		return
+	}
+	b := strings.builder_make()
+	evidence.write_attestation(
+		&b, nonce, key[:], t.ak[:], quote, signature[:], values,
+		t.endorsement.keys[:], t.endorsement.chain[:],
+	)
+	attestation := strings.to_string(b)
+	saved["attestation.json"] = attestation
+
+	result := evidence.verify_attestation(attestation, {nonce = nonce, key = key_hex})
+	if !check(result.valid, "the quote verifies") {
+		note("problem: %s", result.problem)
+		return
+	}
+	note("registers quoted: %d", len(result.pcrs))
+	check_against_kernel(result)
+	check_event_log(result)
+	check_endorsement(&t, result)
+	check_activation(&t, result)
+}
+
+// Has the TPM answer a challenge made for each of its EKs, as a receiver
+// makes them (lac-verify challenge), and one made for another key.
+check_activation :: proc(t: ^tpm.Tpm, result: evidence.Attestation) {
+	name := evidence.ak_name(t.ak[:])
+	for key in result.ek {
+		secret: [evidence.CREDENTIAL_SECRET_SIZE]u8
+		crypto.rand_bytes(secret[:])
+		challenge, problem := evidence.make_credential(key.public, name, secret[:])
+		if problem != "" {
+			not_ok(fmt.aprintf("a challenge can be made for the %s EK", key.template))
+			note("problem: %s", problem)
+			continue
+		}
+		parsed, _ := evidence.parse_challenge(challenge)
+		given, refused := tpm.activate_credential(t, parsed)
+		check(
+			refused == .None && string(given) == string(secret[:]),
+			fmt.aprintf("the TPM answers a challenge made for its %s EK and its signing key", key.template),
+		)
+		if refused != .None {
+			note("problem: %v", refused)
+		}
+	}
+	if len(result.ek) == 0 {
+		return
+	}
+	// The same, for a key the TPM does not have.
+	other := slice.clone(name)
+	other[len(other) - 1] ~= 1
+	secret: [evidence.CREDENTIAL_SECRET_SIZE]u8
+	challenge, _ := evidence.make_credential(result.ek[0].public, other, secret[:])
+	parsed, _ := evidence.parse_challenge(challenge)
+	_, refused := tpm.activate_credential(t, parsed)
+	check(refused == .Refused, "the TPM refuses a challenge made for a key it does not have")
+}
+
+check_endorsement :: proc(t: ^tpm.Tpm, result: evidence.Attestation) {
+	e := &t.endorsement
+	indices := make([dynamic]string)
+	for index in e.nv_present {
+		append(&indices, fmt.aprintf("%08x", index))
+	}
+	note("NV indices where EK certificates and templates are kept: %v", indices[:])
+	note("certificates of the EK's chain held by the TPM: %d", len(e.chain))
+	if !check(len(result.ek) > 0, "the TPM makes an endorsement key from a standard template") {
+		return
+	}
+	with_certificate := 0
+	for key in result.ek {
+		note("EK %s (NV %08x): certificate %s", key.template, key.nv_index, "held" if key.certificate != nil else "not held")
+		if key.certificate != nil {
+			with_certificate += 1
+			saved[fmt.aprintf("ek-%s.der", key.template)] = string(key.certificate)
+		}
+	}
+	for certificate, i in e.chain {
+		saved[fmt.aprintf("ek-chain-%d.der", i)] = string(certificate)
+	}
+	extra: []u8
+	if certificate_file != "" {
+		data, err := os.read_entire_file(certificate_file, context.allocator)
+		if !check(err == nil, fmt.aprintf("the EK certificate given can be read from %s", certificate_file)) {
+			return
+		}
+		extra = data
+		if block, _, pem_err := pem.decode(data); pem_err == nil && block != nil {
+			extra = block.data[:]
+		}
+		note("EK certificate given: %s", certificate_file)
+	} else if !check(with_certificate > 0, "the TPM holds a certificate for its EK") {
+		note("some makers, of firmware TPMs most of all, hand it out online instead; give it with --ek-cert")
+		note("tpm2-tools fetches it: sudo tpm2_createek -G rsa -u ek.pub -c ek.ctx && sudo tpm2_getekcertificate -u ek.pub -o ek.der")
+		return
+	}
+
+	store := ekroots.bundled()
+	if roots_directory != "" {
+		problem: string
+		if store, problem = ekroots.from_directory(roots_directory); problem != "" {
+			not_ok(problem)
+			return
+		}
+	}
+	ek := evidence.check_ek(result.ek, result.ek_chain, extra, &store)
+	b := strings.builder_make()
+	strings.write_byte(&b, '{')
+	evidence.write_ek_check(&b, ek)
+	strings.write_byte(&b, '}')
+	saved["ek.json"] = strings.to_string(b)
+
+	check(ek.problem != "certificate not readable", "the EK certificate can be read")
+	check(ek.problem != "key does not match", "the EK certificate is for the key the TPM makes")
+	if !check(ek.verified, "the EK certificate chains to a TPM maker's root lac knows") {
+		note("problem: %s", ek.problem)
+		note("issued by: %s", ek.issuer)
+	} else {
+		note("root: %s", ek.root)
+	}
+	note("TPM maker %s, model %s, version %s", ek.manufacturer, ek.model, ek.version)
+}
+
+// The kernel reads the same registers; register 10 is left out, as the
+// kernel's measurement of files may have changed it since.
+check_against_kernel :: proc(result: evidence.Attestation) {
+	compared, differ := 0, 0
+	next := 0
+	for index in 0 ..< u32(evidence.PCR_COUNT) {
+		if result.pcr_mask >> index & 1 == 0 {
+			continue
+		}
+		value := result.pcrs[next]
+		next += 1
+		text, err := os.read_entire_file(fmt.tprintf("%s%d", PCR_SYSFS, index), context.temp_allocator)
+		if err != nil || index == 10 {
+			continue
+		}
+		compared += 1
+		if strings.to_lower(strings.trim_space(string(text)), context.temp_allocator) != value {
+			differ += 1
+			note("register %d: quoted %s, the kernel shows %s", index, value, strings.trim_space(string(text)))
+		}
+	}
+	if compared == 0 {
+		note("the kernel does not show the registers (%s); not compared", PCR_SYSFS)
+		return
+	}
+	check(differ == 0, "the quoted registers are the ones the kernel shows")
+}
+
+check_event_log :: proc(result: evidence.Attestation) {
+	log := tpm.read_event_log()
+	if !check(log != nil, "the TPM event log can be read (" + tpm.EVENT_LOG_PATH + ")") {
+		return
+	}
+	note("event log: %d bytes", len(log))
+
+	// As lacd sends it and lac-verify puts it back together.
+	digest: evidence.Digest
+	hash.hash_bytes_to_buffer(.SHA256, log, digest[:])
+	b := strings.builder_make()
+	for offset := 0; offset < len(log); offset += evidence.EVENT_LOG_PIECE {
+		evidence.write_event_log_piece(&b, log, digest, offset)
+	}
+	pieces := strings.to_string(b)
+	saved["eventlog.jsonl"] = pieces
+	assembled, problem := evidence.assemble_event_log(pieces)
+	check(problem == "" && slice.equal(assembled, log), "the event log survives being sent in pieces")
+
+	events, parse_problem := evidence.parse_event_log(log)
+	if !check(parse_problem == "", "the event log can be read as a TCG crypto-agile log") {
+		note("problem: %s", parse_problem)
+		return
+	}
+	boot := evidence.read_boot(log, result.pcr_mask, result.pcr_values)
+	check(boot.problem == "", "the event log can be replayed")
+	check(boot.unexplained & 0xff == 0, "the firmware's registers (0 to 7) replay to the quoted values")
+	check(boot.mismatched == 0, "every event read from the log agrees with its digest")
+	if os.exists("/sys/firmware/efi") {
+		check(boot.secure_boot != nil, "the log says, in a register that replays, whether Secure Boot is on")
+	} else {
+		note("not booted through UEFI, so there is no Secure Boot state to look for")
+	}
+
+	b = strings.builder_make()
+	strings.write_byte(&b, '{')
+	evidence.write_boot(&b, boot)
+	strings.write_byte(&b, '}')
+	saved["boot.json"] = strings.to_string(b)
+	note("registers replayed: %v", registers(boot.replayed))
+	note("registers not explained by the log: %v", registers(boot.unexplained))
+	if secure_boot, known := boot.secure_boot.?; known {
+		note("secure boot: %v", secure_boot)
+	}
+	for authority in boot.authorities {
+		note("authority: %s %s", authority.variable, authority.key)
+	}
+	for application in boot.boot_applications {
+		note("boot application: %s %s", application.digest, application.claimed_path)
+	}
+	if cmdline, known := boot.kernel_cmdline.?; known {
+		note("kernel command line: %s", cmdline)
+	}
+
+	// Which kinds of event there are, for working out what else is worth
+	// reading on machines like this one.
+	counts: map[[2]u32]int
+	for event in events {
+		counts[{event.pcr, event.type}] += 1
+	}
+	kinds := make([dynamic][2]u32)
+	for kind in counts {
+		append(&kinds, kind)
+	}
+	slice.sort_by(kinds[:], proc(a, b: [2]u32) -> bool {
+		return a[0] < b[0] || (a[0] == b[0] && a[1] < b[1])
+	})
+	for kind in kinds {
+		note("events: register %d, type 0x%08x: %d", kind[0], kind[1], counts[kind])
+	}
+}
+
+registers :: proc(mask: u32) -> []int {
+	list := make([dynamic]int)
+	for index in 0 ..< 32 {
+		if mask >> uint(index) & 1 != 0 {
+			append(&list, index)
+		}
+	}
+	return list[:]
+}
+
+save :: proc(directory: string) {
+	if err := os.make_directory(directory, {.Read_User, .Write_User, .Execute_User}); err != nil {
+		fmt.eprintfln("lac-hwcheck: cannot make %s (it must not exist yet): %v", directory, err)
+		failed = true
+		return
+	}
+	names := make([dynamic]string)
+	for name in saved {
+		append(&names, name)
+	}
+	slice.sort(names[:])
+	for name in names {
+		path := strings.concatenate({directory, "/", name})
+		if err := os.write_entire_file(path, saved[name], {.Read_User, .Write_User}); err != nil {
+			fmt.eprintfln("lac-hwcheck: cannot write %s: %v", path, err)
+			failed = true
+		}
+	}
+	fmt.eprintfln("lac-hwcheck: saved %d files in %s.", len(names), directory)
+	fmt.eprintln("lac-hwcheck: they identify this machine (its TPM's key, its firmware and what it booted);")
+	fmt.eprintln("lac-hwcheck: share them only with people you would tell that to.")
+}

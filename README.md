@@ -43,8 +43,10 @@ And it checks what it is told:
 
 A game fetches the records about itself and about the machine from lacd,
 signed, and passes them to whoever judges it, typically its own server. That
-receiver checks them with `lac-verify`, and can ask the machine's TPM to vouch
-for the key they were signed with. lac itself sends nothing anywhere.
+receiver checks them with `lac-verify`, can ask the machine's TPM to vouch
+for the key they were signed with, can check that the TPM is one its maker
+certified, and can replay the TPM's event log to learn what the machine
+booted. lac itself sends nothing anywhere.
 
 A game that cannot register itself, such as a Windows game under Proton, is
 started through a launcher that registers for it. lacd installs as a systemd
@@ -59,6 +61,9 @@ service that keeps five of root's capabilities and has no network.
 | `lacd/crosscheck/` | The comparisons between lists, with unit tests | AGPL-3.0-or-later |
 | `evidence/` | The format of signed reports and attestations, the checks on them, and the requirements a receiver can add, with unit tests | AGPL-3.0-or-later |
 | `verify/` | `lac-verify`, which runs those checks for a receiver | AGPL-3.0-or-later |
+| `tpm/` | Speaks to the TPM; used by lacd and lac-hwcheck | AGPL-3.0-or-later |
+| `hwcheck/` | `lac-hwcheck`, which tries the TPM checks on a real machine | AGPL-3.0-or-later |
+| `ekroots/`, `tools/update-ek-roots` | The TPM makers' certificate authorities that EK certificates are checked against, built into lac-verify and lac-hwcheck, and the script that fetches them | AGPL-3.0-or-later |
 | `client/` | Library a game builds in to register itself and fetch its reports (C) | MPL-2.0 |
 | `client/lac/` | `lac`, the same as a program, for games that cannot build the library in (Odin) | MPL-2.0 |
 | `packaging/` | The systemd unit and an SELinux policy module | AGPL-3.0-or-later |
@@ -135,6 +140,47 @@ log is `build/vm-test-service.log`.
 
 Do not load the BPF programs or run the fixtures on a machine you care about;
 `guest.sh` refuses to run outside the guest for that reason.
+
+### Testing on real hardware
+
+The VM tests only ever see a software TPM and the firmware QEMU boots with.
+`lac-hwcheck` tries the same TPM checks on a real machine's TPM and
+firmware. It loads no eBPF and needs no lacd: it reads the TPM's registers
+and event log, and has the TPM make keys it does not keep, sign with them
+and answer challenges made for them.
+Copy the project to the machine, then:
+
+```sh
+make
+sudo build/lac-hwcheck --save hwcheck-results
+```
+
+Instead of root, membership of the group that owns `/dev/tpmrm0` (`tss` on
+most distributions) is enough. It prints one `ok` / `not ok` line per check,
+then lines starting with `#` about what it found, and exits 0 only if every
+check passed. `--save` writes what it fetched and what the checks made of it
+to a new directory; those files identify the machine, so share them only with
+people you would tell that to.
+
+If the only check that fails is that the EK certificate chains to a TPM
+maker's root lac knows, the `# issued by:` line names the authority that is
+missing from `ekroots/`. `--ek-roots <directory>` checks against the
+certificates in a directory instead, as lac-verify's option does.
+
+Firmware TPMs (AMD's and Intel's, built into the processor) often hold no
+certificate for their EK; their makers hand it out online. `--ek-cert <file>`
+checks one fetched that way, as lac-verify's option does. tpm2-tools fetches
+it, which tells the maker which TPM is asking:
+
+```sh
+sudo tpm2_createek -G rsa -u ek.pub -c ek.ctx
+sudo tpm2_getekcertificate -u ek.pub -o ek.der
+sudo build/lac-hwcheck --ek-cert ek.der
+```
+
+`tpm2_getekcertificate` asks the TPM who made it, so it needs the same
+access as lac-hwcheck. On an AMD processor's TPM, the certificate this
+fetches chains to the AMD roots built in.
 
 ## Installing
 
@@ -234,10 +280,12 @@ then Wine, Wine's server, and the game, so all of them are in the session.
 - If lacd cannot be reached, `lac run` says so and starts the command all the
   same; the game finds out when it asks for a report. With `--require` it
   exits with status 125 instead.
-- `lac report <after> <nonce>` and `lac attest <nonce>` print exactly what
-  `lac_report()` and `lac_attest()` return, for a process of the session to
-  run and pass on. Wine starts Linux programs as well as Windows ones, so a
-  game under Wine can run `lac` itself.
+- `lac report <after> <nonce>`, `lac attest <nonce>`, `lac eventlog` and
+  `lac activate <challenge>` print exactly what `lac_report()`,
+  `lac_attest()`, `lac_event_log()` and `lac_activate()` return
+  (`lac eventlog` every piece, one per line), for a process of the
+  session to run and pass on. Wine starts Linux programs as well as Windows
+  ones, so a game under Wine can run `lac` itself.
 - `lac` is one file with no libraries to find, so that it runs inside a
   container, where the libraries are other ones. The Steam Linux Runtime
   does not show a game the machine's `/usr`, so a game ships its own copy.
@@ -345,7 +393,8 @@ lac-verify attest --nonce <nonce> --key <key> [--ak <tpm key>] < reply
 ```
 
 ```json
-{"valid":true,"ak":"04c4…","reset_count":1,"restart_count":0,"firmware_version":"2024…","pcrs":{"0":"e21b…","1":"4ad4…"}}
+{"valid":true,"ak":"04c4…","reset_count":1,"restart_count":0,"firmware_version":"2024…","pcrs":{"0":"e21b…","1":"4ad4…"},
+ "ek":{"verified":true,"template":"L-1",…}}
 ```
 
 The TPM signs a quote of its platform configuration registers, which the
@@ -364,6 +413,159 @@ the signatures and that everything matches; it does not judge.
 
 lacd asks the TPM at most once a second.
 
+### The TPM's maker
+
+A software TPM quotes as well as a chip does. What tells them apart is the
+endorsement key (EK): a key the TPM makes from a seed burned in at the
+factory, and for which the maker issued a certificate, usually kept in the
+TPM. lacd has the TPM make its EKs from the TCG's standard templates when it
+starts, reads the certificates the TPM holds, and puts both in every
+attestation. lac-verify checks that a certificate is for one of those keys
+and chains to a TPM maker's root:
+
+```sh
+lac-verify attest … [--ek-roots <directory>] [--ek-cert <file>] < attestation
+```
+
+```json
+"ek":{"verified":true,"template":"L-1","certificate":"x509:9f2c…","manufacturer":"id:49465800","model":"…","version":"…",
+      "issuer":"CN=Infineon OPTIGA(TM) RSA Manufacturing CA …","root":"CN=Infineon OPTIGA(TM) RSA Root CA,…",
+      "not_before":"…","not_after":"…","public":"0001000b…"}
+```
+
+| Field | Meaning |
+|---|---|
+| `verified` | The certificate is for the TPM's EK and chains to a known root |
+| `problem` | Why not: `no endorsement key`, `no certificate`, `certificate not readable`, `malformed endorsement key`, `key does not match`, `unknown issuer`, `unsupported signature algorithm`, `bad signature`, `unhandled critical extension` |
+| `template` | Which TCG template the key was made from: `L-1` (RSA 2048), `L-2` (ECC P-256), `H-3` (ECC P-384) |
+| `certificate` | `x509:` and the SHA-256 of the certificate |
+| `manufacturer`, `model`, `version` | What the certificate says the TPM is, as the TCG's attributes write it |
+| `issuer`, `root` | The authority that issued the certificate, and the root it chains to |
+| `not_before`, `not_after` | The certificate's validity |
+| `public` | The EK's public area, as the TPM gives it |
+
+What could be read is said even when the check fails, so that `issuer` names
+an authority missing from the roots. The chain is checked as of the
+certificate's `not_before`: EK certificates outlive the authorities that
+issued them, and a TPM is not less genuine when they expire. A failed check
+leaves the attestation valid; whether to accept a TPM without a verified EK
+is for the receiver to decide.
+
+The roots are those of the TPM makers in the collection Microsoft publishes
+for Windows (`TrustedTpm.cab`), plus AMD's, built into lac-verify from
+`ekroots/`. `tools/update-ek-roots` fetches them again; `ekroots/MANIFEST`
+lists each certificate and where it came from. `--ek-roots` checks against the
+certificates in a directory instead. Some firmware TPMs keep no certificate;
+their makers hand it out online, and `--ek-cert` passes one in. lac-verify
+fetches nothing itself.
+
+A verified EK says that a TPM maker made a TPM with this key. That the TPM
+that signed the quote is that TPM takes one more round trip.
+
+### Activation
+
+The EK cannot sign; it can only decrypt, and only what is made for it. The
+receiver makes a challenge from the verdict's `ak` and `ek.public`:
+
+```sh
+lac-verify challenge --ak <ak> --ek <ek public>
+```
+
+```json
+{"challenge":"01c00002…","answer":"5e0b…"}
+```
+
+It keeps `answer` and sends `challenge` to the game, which has lacd answer
+it:
+
+```c
+long n = lac_activate(NULL, challenge, reply, sizeof(reply));
+```
+
+and passes the reply back, for:
+
+```sh
+lac-verify activation --answer <answer> < reply
+```
+
+which prints `{"valid":true}` and exits 0 if the reply holds the answer.
+
+The challenge is the answer encrypted to the EK and bound to the signing
+key's name, as the TPM's `TPM2_MakeCredential` makes it. A TPM gives the
+answer back only if it holds the EK and also has a key loaded by that name.
+The name is a digest of the key's whole description, which lac-verify
+rebuilds from `ak` and the template lacd makes the key from, so an answer
+also says that the key is one the TPM made and cannot let out, and that
+signs only what the TPM produced. With a verified EK, a valid attestation
+and a valid activation together say that a TPM its maker certified signed
+the quote.
+
+The signing key is the same every time on the same TPM, so a receiver that
+remembers which `ak` it has activated need not do it again. lacd answers a
+challenge at most once a second, together with `attest`. `-ENOKEY` means the
+challenge is for a kind of EK lacd does not make, and `-EKEYREJECTED` that
+the TPM refused it: it was made for another TPM or another key.
+
+### The event log
+
+The register values say what the machine booted only to someone who knows
+what values to expect. The TPM event log says how they came about: each
+thing the firmware and the boot loader measured, with its digest, in order.
+A game fetches it from lacd in pieces and passes them on:
+
+```c
+long n = lac_event_log(NULL, offset, reply, sizeof(reply));
+```
+
+`offset` is 0 at first; each reply carries a piece of the log and says where
+it starts and how long the whole log is, and the next call starts where the
+piece ends. `lac eventlog` prints every piece. The receiver hands all of them
+to lac-verify together with the attestation:
+
+```sh
+lac-verify attest --nonce <nonce> --key <key> [--ak <tpm key>] --event-log <pieces> < attestation
+```
+
+```json
+{"valid":true,"ak":"04c4…",…,"boot":{"events":52,"mismatched":0,"replayed":[0,1,2,3,4,5,6,7,8,9,14],"unexplained":[10,11],
+ "secure_boot":true,"pk":["x509:…"],"kek":[…],"db":[…],"dbx":[…],
+ "authorities":[{"variable":"db","key":"x509:…"},{"variable":"Shim","key":"x509:…"},{"variable":"MokList","key":"x509:…"}],
+ "boot_applications":[{"digest":"…","claimed_path":"\\EFI\\fedora\\shimx64.efi"},…],
+ "kernel_cmdline":"BOOT_IMAGE=(hd0,gpt2)/vmlinuz-… root=… ro","shim_variables":{"MokList":"…","MokListX":"…"}}}
+```
+
+The log is not signed. lac-verify extends each register with the log's
+digests in turn; a register whose result is the quoted value is in
+`replayed`, and every digest the log has for it is one that was measured. A
+register that comes out differently is in `unexplained`, and nothing is read
+from it. A register the log does not touch and that still has its starting
+value is in neither.
+
+From registers that replayed, lac-verify reads:
+
+| Field | From | Meaning |
+|---|---|---|
+| `secure_boot` | register 7 | Whether Secure Boot was on, as the firmware measured it; `null` if the log does not say |
+| `pk`, `kek`, `db`, `dbx` | register 7 | The Secure Boot keys and hashes as measured, written as in the platform record; `null` if not measured |
+| `authorities` | register 7 | Each key that vouched for something loaded at boot, and where it was found: `db`, `Shim` for the key built into shim, `MokList` for one the machine's owner enrolled. Data that is not a certificate is `data:<SHA-256>` |
+| `boot_applications` | register 4 | Each program the firmware started, by the Authenticode digest it was measured by |
+| `kernel_cmdline` | register 8 | The kernel command line, as GRUB measures it |
+| `shim_variables` | register 14 | The digests of the variables shim measures there, by name |
+
+`authorities` is what answers whether the kernel was signed by a key the
+owner enrolled: a Microsoft key in `db` says little when a `MokList` key is
+what vouched for the kernel.
+
+What an event says besides its digest is believed only where the digest is a
+digest of it, as for the Secure Boot variables and the command line. An event
+whose data does not match its digest is left out and counted in
+`mismatched`. A program's `claimed_path` is not part of what was measured;
+the log can say anything there, and only the digest is evidence.
+
+A log that cannot be put together or read leaves the attestation valid, with
+`"boot":{"problem":"…"}`. Which values are acceptable is, as for the
+registers, for the receiver to decide.
+
 ### On the wire
 
 Each request is one packet on a `SOCK_SEQPACKET` unix socket, and so is the
@@ -374,6 +576,8 @@ reply:
 | `register` | `ok <session id>` |
 | `report <after> <nonce>` | The records, statement and signature, one per line |
 | `attest <nonce>` | An attestation record on one line |
+| `eventlog <offset>` | A piece of the TPM event log on one line |
+| `activate <challenge>` | The TPM's answer to the challenge, on one line |
 
 Any of them can be answered with `error <reason>` instead. A nonce is 1 to 64
 lower-case hex digits.
@@ -663,9 +867,25 @@ does.
 - lacd's signing key is in its memory. Root on the machine can read it there;
   doing so is an access to session 1 and is reported, by a lacd that is still
   honest.
-- The TPM key is trusted from the first time a receiver sees it. Nothing yet
-  checks the manufacturer's certificate for the TPM, so a software TPM passes
-  as well as a real one.
+- Activation with an EK of the low range (`L-1`, `L-2`) uses the
+  endorsement hierarchy's password, which is empty unless the machine's
+  owner set one. If they did, lacd answers `error tpm failed`; a high-range
+  EK (`H-3`), where the TPM has one, does not need it.
+- A verified EK and a valid activation show that a real TPM signed the
+  quote, not that the machine was not tampered with: what the registers say
+  about the boot is still for the receiver to judge, and some TPMs have had
+  flaws that let their keys be taken out of them.
+- The EK certificate identifies the machine's TPM, and so the machine, to
+  every receiver of an attestation, the same way every time.
+- Whether an EK certificate was revoked is not checked.
+- Some makers' chains cannot be checked, and such a TPM fails with
+  `unsupported signature algorithm`: certificates signed with SHA-1 (older
+  Infineon and Nuvoton ones) or with P-521 keys (some Infineon, NationZ and
+  Nuvoton ones). Seven of the collection's certificates are not strict DER,
+  and are left out of the roots. Of its 334 intermediate authorities, 260
+  chain to a root lac knows.
+- The roots are as of the last `tools/update-ek-roots`; a maker's new
+  authority is unknown until then.
 - lac-verify checks one reply at a time and keeps nothing; remembering keys
   and chain values, issuing nonces and noticing that heartbeats stopped is up
   to the receiver.
@@ -690,3 +910,9 @@ does.
   the IOMMU; neither shows here.
 - Only the first `MokListRT` variable is read; shim splits very long lists
   across several.
+- The event log is the firmware's. What systemd measures after boot, into
+  registers 11 to 15 on machines that use it, is not in it, so those
+  registers show as `unexplained`; so does register 10 where the kernel
+  measures files.
+- The kernel command line is read only as GRUB measures it. systemd-boot and
+  unified kernel images measure it elsewhere, and it is then `null`.

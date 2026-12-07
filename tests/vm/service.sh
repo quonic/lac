@@ -111,6 +111,25 @@ exercise() { # exercise <as what> [<domain>]
 		lac run -- lac attest "$nonce" >"$work/attestation" 2>"$work/attest.err"
 		check "$as: the TPM vouches for lacd's key ($(cat "$work/attest.err"))" \
 			verified attest "$work/attestation" --nonce "$nonce" --key "$key"
+		# The TPM's EKs are of no use to lacd unless it can decrypt with
+		# them under its unit's sandbox and SELinux domain.
+		public=$(sed -n 's/.*"template":"L-1","nv_index":"[0-9a-f]*","public":"\([0-9a-f]*\)".*/\1/p' "$work/attestation")
+		ak=$(sed -n 's/.*"ak":"\([0-9a-f]*\)".*/\1/p' "$work/attestation")
+		"$build/lac-verify" challenge --ak "$ak" --ek "$public" >"$work/challenge"
+		sleep 1.1
+		lac run -- lac activate "$(sed -n 's/.*"challenge":"\([0-9a-f]*\)".*/\1/p' "$work/challenge")" \
+			>"$work/activation" 2>"$work/activate.err"
+		check "$as: the TPM answers a challenge through lacd ($(cat "$work/activate.err"))" \
+			"$build/lac-verify" activation --answer "$(sed -n 's/.*"answer":"\([0-9a-f]*\)".*/\1/p' "$work/challenge")" \
+			<"$work/activation"
+		check "$as: lacd reads the TPM's EK certificate" \
+			grep -q '"template":"L-1","nv_index":"01c00002","public":"[0-9a-f]*","certificate":"30' "$work/attestation"
+		if [ -e /sys/kernel/security/tpm0/binary_bios_measurements ]; then
+			lac run -- lac eventlog >"$work/eventlog" 2>"$work/eventlog.err"
+			check "$as: lacd reads the TPM event log ($(cat "$work/eventlog.err"))" \
+				eval 'verified attest "$work/attestation" --nonce "$nonce" --key "$key" --event-log "$work/eventlog" &&
+					grep -q "\"replayed\":\[0," "$work/verdict"'
+		fi
 	else
 		echo "skipped - $as: TPM attestation (the guest has no TPM; install swtpm)"
 	fi

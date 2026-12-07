@@ -14,6 +14,7 @@ import "core:sys/posix"
 import "core:time"
 
 import "../evidence"
+import "../tpm"
 import "crosscheck"
 
 BPF_OBJECT := #load("../build/lac.bpf.o")
@@ -64,8 +65,9 @@ Daemon :: struct {
 	state_check_due: i64, // in now_ns() time
 
 	// The signed logs games fetch, and the TPM that vouches for the key.
-	reports: Reports,
-	tpm:     Tpm,
+	reports:   Reports,
+	tpm:       Tpm,
+	event_log: Event_Log,
 
 	// For lacd's checks on itself; see selfcheck.odin.
 	attached:           [dynamic]Attached,
@@ -194,6 +196,12 @@ main :: proc() {
 	}
 	watch(&d, linux.Fd(ring_buffer__epoll_fd(d.ring)), TAG_RING)
 	watch(&d, d.listener, TAG_LISTENER)
+
+	d.event_log = read_event_log()
+	// Making the TPM's keys can take seconds on a real TPM, an RSA EK most
+	// of all. Better now, while no game is waiting, than at the first
+	// request for an attestation.
+	tpm.open(&d.tpm.device)
 
 	// The platform record states the taint flags and lockdown mode as they
 	// are now; later changes are printed as kernel_state records.
@@ -396,15 +404,15 @@ serve_client :: proc(d: ^Daemon, slot: int) {
 	d.clients[slot] = -1
 }
 
-// The longest request: "report", a record number and a nonce.
-MAX_REQUEST :: 128
+// The longest request: "activate" and a challenge.
+MAX_REQUEST :: 16 + 2 * MAX_CHALLENGE
 
 // The reply to one request. The kernel supplies a pidfd for the process at
 // the other end of `sock`, so the caller is identified without trusting
 // anything it says and without a pid race.
 answer :: proc(d: ^Daemon, sock: linux.Fd, request: string) -> string {
 	verb, _, arguments := strings.partition(request, " ")
-	if verb != "register" && verb != "report" && verb != "attest" {
+	if verb != "register" && verb != "report" && verb != "attest" && verb != "eventlog" && verb != "activate" {
 		return "error unknown request"
 	}
 
@@ -423,8 +431,13 @@ answer :: proc(d: ^Daemon, sock: linux.Fd, request: string) -> string {
 	if bpf_map_lookup_elem(d.tasks_fd, &pidfd, &record) < 0 || record.session == LACD_SESSION {
 		return "error not registered"
 	}
-	if verb == "report" {
+	switch verb {
+	case "report":
 		return report_reply(d, record.session, arguments)
+	case "eventlog":
+		return event_log_reply(d, arguments)
+	case "activate":
+		return activation_reply(d, arguments)
 	}
 	return attestation_reply(d, arguments)
 }

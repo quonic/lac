@@ -4,11 +4,15 @@
 # End-to-end tests, run as root inside the test VM by tools/vmtest. Prints
 # one "ok"/"not ok" line per test and finishes with LAC_VM_RESULT=pass|fail.
 #
-# usage: guest.sh <build-dir> [<steam-linux-runtime-dir>]
+# usage: guest.sh <build-dir> [<steam-linux-runtime-dir> [<ek-roots-dir>]]
+#
+# <ek-roots-dir> holds the certificates of the authority that issued the
+# software TPM's EK certificates, if it has any.
 set -u
 
-build=${1:?usage: guest.sh <build-dir> [<steam-linux-runtime-dir>]}
+build=${1:?usage: guest.sh <build-dir> [<steam-linux-runtime-dir> [<ek-roots-dir>]]}
 steam_runtime=${2:-}
+ek_roots=${3:-}
 
 # This loads BPF programs and pokes at other processes; keep it off the host.
 if ! grep -qw virtme_hostname /proc/cmdline; then
@@ -521,6 +525,134 @@ if [ -e /dev/tpmrm0 ]; then
 	ask attest "$nonce" "$work/attestation" || not_ok "fixture: second attest ($asked)"
 	check "the TPM's key is the same the next time" \
 		attested --nonce "$nonce" --key "$key" --ak "$ak" <"$work/attestation"
+
+	# --- The TPM's endorsement key and its maker's certificate for it ---
+	if [ -n "$ek_roots" ]; then
+		check "the EK certificate chains to the TPM maker's root" \
+			eval 'attested --nonce "$nonce" --key "$key" --ek-roots "$ek_roots" <"$work/attestation" &&
+				grep -q "\"ek\":{\"verified\":true," "$work/verdict"'
+		grep -o '"ek":{[^}]*}' "$work/verdict" | cut -c1-300
+		check "with only the bundled roots, its issuer is unknown, and the attestation stays valid" \
+			eval 'attested --nonce "$nonce" --key "$key" <"$work/attestation" &&
+				grep -q "\"ek\":{\"verified\":false,\"problem\":\"unknown issuer\"" "$work/verdict"'
+		check "a certificate given for another key does not match" \
+			eval 'attested --nonce "$nonce" --key "$key" --ek-roots "$ek_roots" \
+				--ek-cert "$ek_roots/issuercert.pem" <"$work/attestation" &&
+				grep -q "\"problem\":\"key does not match\"" "$work/verdict"'
+		# The EKs lacd made are the ones tpm2-tools makes from the same
+		# templates (the TCG's), so they are the keys a maker certifies.
+		if command -v tpm2_createek >/dev/null; then
+			for kind in rsa:L-1 ecc:L-2; do
+				tpm2_createek -c "$work/ek.ctx" -G "${kind%:*}" -u "$work/ek.pub" >/dev/null 2>&1 ||
+					not_ok "fixture: tpm2_createek -G ${kind%:*}"
+				tpm2_flushcontext -t >/dev/null 2>&1
+				theirs=$(tail -c +3 "$work/ek.pub" | xxd -p | tr -d '\n')
+				ours=$(sed -n "s/.*\"template\":\"${kind#*:}\",\"nv_index\":\"[0-9a-f]*\",\"public\":\"\([0-9a-f]*\)\".*/\1/p" "$work/attestation")
+				check "lacd's ${kind#*:} EK is the one tpm2-tools makes" [ -n "$ours" ] && [ "$ours" = "$theirs" ]
+			done
+		fi
+	else
+		echo "skipped - the EK certificate (the TPM has none; install swtpm_setup)"
+	fi
+
+	# --- The TPM's signing key, shown to be in the TPM the EK is ---
+	ek_public() {
+		sed -n "s/.*\"template\":\"$1\",\"nv_index\":\"[0-9a-f]*\",\"public\":\"\([0-9a-f]*\)\".*/\1/p" "$work/attestation"
+	}
+	# activate <ak> <ek public>: makes a challenge, has lacd answer it into
+	# $work/activation, and leaves the answer to expect in $answer.
+	activate() {
+		"$build/lac-verify" challenge --ak "$1" --ek "$2" >"$work/challenge" || return 1
+		answer=$(field answer "$work/challenge")
+		sleep 1.1 # lacd asks the TPM at most once a second
+		ask activate "$(field challenge "$work/challenge")" "$work/activation"
+	}
+	for template in L-1 L-2 H-3; do
+		public=$(ek_public $template)
+		if [ -z "$public" ]; then
+			echo "skipped - activation with the $template EK (the TPM has no certificate for one)"
+			continue
+		fi
+		activate "$ak" "$public" || not_ok "fixture: activate ($asked)"
+		check "the TPM answers a challenge made for its $template EK and its signing key" \
+			"$build/lac-verify" activation --answer "$answer" <"$work/activation"
+	done
+	sleep 1.1
+	LAC_SOCKET=$socket "$build/lac" run -- "$build/lac" activate "$(field challenge "$work/challenge")" \
+		>"$work/lac.activation" 2>"$work/lac.activation.err"
+	check "lac activate prints lacd's reply ($(cat "$work/lac.activation.err"))" \
+		"$build/lac-verify" activation --answer "$answer" <"$work/lac.activation"
+	check "an answer is not taken for another" \
+		eval '! "$build/lac-verify" activation --answer "$(new_nonce)$(new_nonce)" <"$work/activation" >/dev/null'
+	# A challenge for another signing key: a software TPM's, say, whose
+	# quotes a cheat wants taken for this TPM's.
+	activate "04$(new_nonce)$(new_nonce)$(new_nonce)$(new_nonce)" "$(ek_public L-1)"
+	check "the TPM refuses a challenge made for a signing key it does not have" [ "$asked" = "failed EKEYREJECTED" ]
+	# A challenge for another TPM's EK, which this one cannot decrypt.
+	other=$(ek_public L-1)
+	digit=0
+	[ "${other:300:1}" = 0 ] && digit=1
+	activate "$ak" "${other:0:300}$digit${other:301}"
+	check "the TPM refuses a challenge made for another TPM's EK" [ "$asked" = "failed EKEYREJECTED" ]
+
+	# --- The event log, replayed against the quote ---
+	firmware_log=/sys/kernel/security/tpm0/binary_bios_measurements
+	if [ -e "$firmware_log" ]; then
+		check "a game fetches the TPM event log" ask eventlog 0 "$work/eventlog.0"
+		check "and it is the firmware's, whole" \
+			[ "$(field sha256 "$work/eventlog.0")" = "$(sha256 "$firmware_log")" ]
+		size=$(sed -n 's/.*"size":\([0-9]*\).*/\1/p' "$work/eventlog.0")
+		ask eventlog $((size + 1)) "$work/eventlog.bad"
+		check "lacd refuses a piece past the end" [ "$asked" = "failed EINVAL" ]
+		LAC_SOCKET=$socket "$build/lac" run -- "$build/lac" eventlog >"$work/eventlog" 2>"$work/eventlog.err"
+		check "lac eventlog prints every piece ($(cat "$work/eventlog.err"))" \
+			[ "$(grep -c '"type":"event_log"' "$work/eventlog")" -ge 1 ]
+		check "the event log replays against the quote" \
+			attested --nonce "$nonce" --key "$key" --event-log "$work/eventlog" <"$work/attestation"
+		check "and explains the firmware's registers" \
+			grep -q '"boot":{"events":[0-9]*,"mismatched":0,"replayed":\[0,1,2,3,4,5,6,7[],]' "$work/verdict"
+		unexplained=$(sed -n 's/.*"unexplained":\[\([0-9,]*\)\].*/\1/p' "$work/verdict")
+		check "and none of them is unexplained (unexplained: $unexplained)" \
+			eval '! echo ",$unexplained," | grep -q ",[0-7],"'
+		# One hex digit of the log changed in transit.
+		line=$(head -n 1 "$work/eventlog")
+		data=${line#*'"data":"'}
+		digit=0
+		[ "${data:200:1}" = 0 ] && digit=1
+		{
+			printf '%s%s%s\n' "${line%"$data"}" "${data:0:200}" "$digit${data:201}"
+			tail -n +2 "$work/eventlog"
+		} >"$work/eventlog.changed"
+		check "a changed event log is noticed, and the attestation stays valid" \
+			eval 'attested --nonce "$nonce" --key "$key" --event-log "$work/eventlog.changed" <"$work/attestation" &&
+				grep -q "\"boot\":{\"problem\":\"does not match its digest\"}" "$work/verdict"'
+	else
+		echo "skipped - the TPM event log (the guest's firmware wrote none)"
+	fi
+
+	hwcheck_roots=()
+	[ -n "$ek_roots" ] && hwcheck_roots=(--ek-roots "$ek_roots")
+	"$build/lac-hwcheck" --save "$work/hwcheck" "${hwcheck_roots[@]}" >"$work/hwcheck.out" 2>&1
+	check "lac-hwcheck passes on this TPM" [ $? -eq 0 ]
+	check "and saves what it found" [ -s "$work/hwcheck/attestation.json" ]
+	sed -n '/^not ok/p; /^# registers/p; /^# event log/p; /^# EK/p; /^# TPM maker/p; /^# issued/p' "$work/hwcheck.out"
+	if [ -n "$ek_roots" ]; then
+		check "and the EK certificates" eval 'ls "$work"/hwcheck/ek-*.der >/dev/null 2>&1'
+		# The high-range ECC key is made from the right template too: the
+		# maker's certificate for it is for the key lacd made.
+		check "the H-3 EK certificate is for lacd's H-3 EK" \
+			eval 'attested --nonce "$nonce" --key "$key" --ek-roots "$ek_roots" \
+				--ek-cert "$work/hwcheck/ek-H-3.der" <"$work/attestation" &&
+				grep -q "\"ek\":{\"verified\":true,\"template\":\"H-3\"" "$work/verdict"'
+		"$build/lac-hwcheck" --ek-roots "$ek_roots" --ek-cert "$work/hwcheck/ek-H-3.der" >"$work/hwcheck.out" 2>&1
+		check "lac-hwcheck checks an EK certificate it is given" \
+			eval '[ $? -eq 0 ] && grep -q "^# EK certificate given:" "$work/hwcheck.out"'
+		"$build/lac-hwcheck" >"$work/hwcheck.out" 2>&1
+		status=$?
+		check "lac-hwcheck fails where the EK's maker is not among the bundled ones" \
+			eval '[ $status -ne 0 ] && [ "$(grep -c "^not ok" "$work/hwcheck.out")" -eq 1 ] &&
+				grep -q "^not ok - the EK certificate chains to a TPM maker" "$work/hwcheck.out"'
+	fi
 else
 	echo "skipped - TPM attestation (the guest has no TPM; install swtpm)"
 fi
@@ -799,6 +931,13 @@ else
 		"$lac" run -- "$lac" attest "$nonce" >"$work/confined.attestation" 2>"$work/confined.attest.err"
 		"$build/lac-verify" attest --nonce "$nonce" --key "$key" <"$work/confined.attestation" >"$work/verdict"
 		check "in its domain: the TPM vouches for lacd's key" [ $? -eq 0 ]
+		if [ -e /sys/kernel/security/tpm0/binary_bios_measurements ]; then
+			"$lac" run -- "$lac" eventlog >"$work/confined.eventlog" 2>"$work/confined.eventlog.err"
+			"$build/lac-verify" attest --nonce "$nonce" --key "$key" --event-log "$work/confined.eventlog" \
+				<"$work/confined.attestation" >"$work/verdict"
+			check "in its domain: lacd reads the TPM event log ($(cat "$work/confined.eventlog.err"))" \
+				grep -q '"replayed":\[0,' "$work/verdict"
+		fi
 	fi
 	check "in its domain: lacd's test of its own hooks passes" \
 		wait_for '"type":"heartbeat","count":3,.*"hooks_silent":\[\],.*"links_lost":\[\],"processes_checked":true,"modules_checked":true,"mismatches":0}' "$confined"

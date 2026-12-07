@@ -30,7 +30,8 @@ extern "C" {
  */
 int lac_register(const char *socket_path, uint64_t *session);
 
-/* Large enough for any reply to lac_report() or lac_attest(). */
+/* Large enough for any reply to lac_report(), lac_attest(),
+ * lac_event_log() or lac_activate(). */
 #define LAC_REPLY_MAX 65536
 
 /*
@@ -63,6 +64,41 @@ long lac_report(const char *socket_path, uint64_t after, const char *nonce,
  */
 long lac_attest(const char *socket_path, const char *nonce, char *reply,
 		size_t size);
+
+/*
+ * Fetches a piece of the TPM event log: the list of what the firmware and
+ * boot loader measured, which the judge replays against an attestation to
+ * learn what the machine booted. The reply is one line of text for the
+ * judge, to be passed on unchanged with the other pieces; lac-verify puts
+ * them together.
+ *
+ * `offset` is 0 for the first piece. The reply says where the piece starts
+ * ("offset"), how long the whole log is ("size"), and carries the piece in
+ * hex ("data"); call again with `offset` past the end of the piece until it
+ * reaches the size. "lac eventlog" does this and prints every piece.
+ *
+ * Returns as lac_report() does, and -ENOENT if the machine has no event log.
+ */
+long lac_event_log(const char *socket_path, uint64_t offset, char *reply,
+		   size_t size);
+
+/* The longest challenge lac_activate() takes, in hex digits. */
+#define LAC_CHALLENGE_MAX 1536
+
+/*
+ * Has the TPM answer a challenge from the judge, which shows the judge that
+ * the TPM that signs attestations is the one its maker's certificate is for.
+ * `challenge` is hex the judge made (lac-verify challenge) for this machine's
+ * TPM; the reply is one line of text for the judge, to be passed on
+ * unchanged. lacd asks the TPM at most once a second, for this and
+ * lac_attest() together.
+ *
+ * Returns as lac_attest() does, and -ENOKEY if the challenge is for a kind of
+ * endorsement key lacd does not make, -EKEYREJECTED if the TPM refused it:
+ * it was made for another TPM, or for another of this TPM's keys.
+ */
+long lac_activate(const char *socket_path, const char *challenge, char *reply,
+		  size_t size);
 
 #ifdef __cplusplus
 }
