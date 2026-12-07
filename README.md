@@ -167,6 +167,17 @@ maker's root lac knows, the `# issued by:` line names the authority that is
 missing from `ekroots/`. `--ek-roots <directory>` checks against the
 certificates in a directory instead, as lac-verify's option does.
 
+Firmware TPMs (AMD's and Intel's, built into the processor) often hold no
+certificate for their EK; their makers hand it out online. `--ek-cert <file>`
+checks one fetched that way, as lac-verify's option does. tpm2-tools fetches
+it, which tells the maker which TPM is asking:
+
+```sh
+tpm2_createek -G rsa -u ek.pub -c ek.ctx
+tpm2_getekcertificate -u ek.pub -o ek.der
+sudo build/lac-hwcheck --ek-cert ek.der
+```
+
 ## Installing
 
 ```sh

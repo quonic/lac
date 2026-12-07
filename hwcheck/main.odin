@@ -6,7 +6,7 @@ package main
 // QEMU boots with; this is for a real machine, where TPMs and firmware differ
 // in what they do.
 //
-//   lac-hwcheck [--save <directory>] [--ek-roots <directory>]
+//   lac-hwcheck [--save <directory>] [--ek-roots <directory>] [--ek-cert <file>]
 //
 // It loads no eBPF and needs no lacd, so it does nothing a machine you care
 // about would mind: it reads the TPM's registers, event log and EK
@@ -23,12 +23,17 @@ package main
 // directory instead of the makers' ones built in, as lac-verify's option of
 // the same name does.
 //
+// --ek-cert names a file with the EK certificate, DER or PEM, for a TPM that
+// does not hold its own: firmware TPMs, whose makers hand the certificate out
+// online instead. tpm2_getekcertificate from tpm2-tools fetches it.
+//
 // --save writes what it fetched and what the checks made of it to a new
 // directory, to bring back to wherever lac is being worked on. Those files
 // identify the machine.
 
 import "core:crypto"
 import "core:crypto/hash"
+import "core:encoding/pem"
 import "core:fmt"
 import "core:os"
 import "core:slice"
@@ -43,6 +48,7 @@ PCR_SYSFS :: "/sys/class/tpm/tpm0/pcr-sha256/"
 failed := false
 saved: map[string]string
 roots_directory := ""
+certificate_file := ""
 
 ok :: proc(description: string) {
 	fmt.printfln("ok - %s", description)
@@ -76,8 +82,10 @@ main :: proc() {
 			save_to = args[1]
 		case len(args) >= 2 && args[0] == "--ek-roots":
 			roots_directory = args[1]
+		case len(args) >= 2 && args[0] == "--ek-cert":
+			certificate_file = args[1]
 		case:
-			fmt.eprintln("usage: lac-hwcheck [--save <directory>] [--ek-roots <directory>]")
+			fmt.eprintln("usage: lac-hwcheck [--save <directory>] [--ek-roots <directory>] [--ek-cert <file>]")
 			os.exit(2)
 		}
 		args = args[2:]
@@ -191,8 +199,20 @@ check_endorsement :: proc(t: ^tpm.Tpm, result: evidence.Attestation) {
 	for certificate, i in e.chain {
 		saved[fmt.aprintf("ek-chain-%d.der", i)] = string(certificate)
 	}
-	if !check(with_certificate > 0, "the TPM holds a certificate for its EK") {
-		note("some makers, of firmware TPMs most of all, hand it out online instead; lac-verify takes it with --ek-cert")
+	extra: []u8
+	if certificate_file != "" {
+		data, err := os.read_entire_file(certificate_file, context.allocator)
+		if !check(err == nil, fmt.aprintf("the EK certificate given can be read from %s", certificate_file)) {
+			return
+		}
+		extra = data
+		if block, _, pem_err := pem.decode(data); pem_err == nil && block != nil {
+			extra = block.data[:]
+		}
+		note("EK certificate given: %s", certificate_file)
+	} else if !check(with_certificate > 0, "the TPM holds a certificate for its EK") {
+		note("some makers, of firmware TPMs most of all, hand it out online instead; give it with --ek-cert")
+		note("tpm2-tools fetches it: tpm2_createek -G rsa -u ek.pub -c ek.ctx && tpm2_getekcertificate -u ek.pub -o ek.der")
 		return
 	}
 
@@ -204,7 +224,7 @@ check_endorsement :: proc(t: ^tpm.Tpm, result: evidence.Attestation) {
 			return
 		}
 	}
-	ek := evidence.check_ek(result.ek, result.ek_chain, nil, &store)
+	ek := evidence.check_ek(result.ek, result.ek_chain, extra, &store)
 	b := strings.builder_make()
 	strings.write_byte(&b, '{')
 	evidence.write_ek_check(&b, ek)

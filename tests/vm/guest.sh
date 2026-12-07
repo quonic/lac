@@ -644,6 +644,9 @@ if [ -e /dev/tpmrm0 ]; then
 			eval 'attested --nonce "$nonce" --key "$key" --ek-roots "$ek_roots" \
 				--ek-cert "$work/hwcheck/ek-H-3.der" <"$work/attestation" &&
 				grep -q "\"ek\":{\"verified\":true,\"template\":\"H-3\"" "$work/verdict"'
+		"$build/lac-hwcheck" --ek-roots "$ek_roots" --ek-cert "$work/hwcheck/ek-H-3.der" >"$work/hwcheck.out" 2>&1
+		check "lac-hwcheck checks an EK certificate it is given" \
+			eval '[ $? -eq 0 ] && grep -q "^# EK certificate given:" "$work/hwcheck.out"'
 		"$build/lac-hwcheck" >"$work/hwcheck.out" 2>&1
 		status=$?
 		check "lac-hwcheck fails where the EK's maker is not among the bundled ones" \
