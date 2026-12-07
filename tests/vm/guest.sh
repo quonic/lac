@@ -4,11 +4,15 @@
 # End-to-end tests, run as root inside the test VM by tools/vmtest. Prints
 # one "ok"/"not ok" line per test and finishes with LAC_VM_RESULT=pass|fail.
 #
-# usage: guest.sh <build-dir> [<steam-linux-runtime-dir>]
+# usage: guest.sh <build-dir> [<steam-linux-runtime-dir> [<ek-roots-dir>]]
+#
+# <ek-roots-dir> holds the certificates of the authority that issued the
+# software TPM's EK certificates, if it has any.
 set -u
 
-build=${1:?usage: guest.sh <build-dir> [<steam-linux-runtime-dir>]}
+build=${1:?usage: guest.sh <build-dir> [<steam-linux-runtime-dir> [<ek-roots-dir>]]}
 steam_runtime=${2:-}
+ek_roots=${3:-}
 
 # This loads BPF programs and pokes at other processes; keep it off the host.
 if ! grep -qw virtme_hostname /proc/cmdline; then
@@ -522,6 +526,35 @@ if [ -e /dev/tpmrm0 ]; then
 	check "the TPM's key is the same the next time" \
 		attested --nonce "$nonce" --key "$key" --ak "$ak" <"$work/attestation"
 
+	# --- The TPM's endorsement key and its maker's certificate for it ---
+	if [ -n "$ek_roots" ]; then
+		check "the EK certificate chains to the TPM maker's root" \
+			eval 'attested --nonce "$nonce" --key "$key" --ek-roots "$ek_roots" <"$work/attestation" &&
+				grep -q "\"ek\":{\"verified\":true," "$work/verdict"'
+		grep -o '"ek":{[^}]*}' "$work/verdict" | cut -c1-300
+		check "with only the bundled roots, its issuer is unknown, and the attestation stays valid" \
+			eval 'attested --nonce "$nonce" --key "$key" <"$work/attestation" &&
+				grep -q "\"ek\":{\"verified\":false,\"problem\":\"unknown issuer\"" "$work/verdict"'
+		check "a certificate given for another key does not match" \
+			eval 'attested --nonce "$nonce" --key "$key" --ek-roots "$ek_roots" \
+				--ek-cert "$ek_roots/issuercert.pem" <"$work/attestation" &&
+				grep -q "\"problem\":\"key does not match\"" "$work/verdict"'
+		# The EKs lacd made are the ones tpm2-tools makes from the same
+		# templates (the TCG's), so they are the keys a maker certifies.
+		if command -v tpm2_createek >/dev/null; then
+			for kind in rsa:L-1 ecc:L-2; do
+				tpm2_createek -c "$work/ek.ctx" -G "${kind%:*}" -u "$work/ek.pub" >/dev/null 2>&1 ||
+					not_ok "fixture: tpm2_createek -G ${kind%:*}"
+				tpm2_flushcontext -t >/dev/null 2>&1
+				theirs=$(tail -c +3 "$work/ek.pub" | xxd -p | tr -d '\n')
+				ours=$(sed -n "s/.*\"template\":\"${kind#*:}\",\"nv_index\":\"[0-9a-f]*\",\"public\":\"\([0-9a-f]*\)\".*/\1/p" "$work/attestation")
+				check "lacd's ${kind#*:} EK is the one tpm2-tools makes" [ -n "$ours" ] && [ "$ours" = "$theirs" ]
+			done
+		fi
+	else
+		echo "skipped - the EK certificate (the TPM has none; install swtpm_setup)"
+	fi
+
 	# --- The event log, replayed against the quote ---
 	firmware_log=/sys/kernel/security/tpm0/binary_bios_measurements
 	if [ -e "$firmware_log" ]; then
@@ -557,10 +590,26 @@ if [ -e /dev/tpmrm0 ]; then
 		echo "skipped - the TPM event log (the guest's firmware wrote none)"
 	fi
 
-	"$build/lac-hwcheck" --save "$work/hwcheck" >"$work/hwcheck.out" 2>&1
+	hwcheck_roots=()
+	[ -n "$ek_roots" ] && hwcheck_roots=(--ek-roots "$ek_roots")
+	"$build/lac-hwcheck" --save "$work/hwcheck" "${hwcheck_roots[@]}" >"$work/hwcheck.out" 2>&1
 	check "lac-hwcheck passes on this TPM" [ $? -eq 0 ]
 	check "and saves what it found" [ -s "$work/hwcheck/attestation.json" ]
-	sed -n '/^not ok/p; /^# registers/p; /^# event log/p' "$work/hwcheck.out"
+	sed -n '/^not ok/p; /^# registers/p; /^# event log/p; /^# EK/p; /^# TPM maker/p; /^# issued/p' "$work/hwcheck.out"
+	if [ -n "$ek_roots" ]; then
+		check "and the EK certificates" eval 'ls "$work"/hwcheck/ek-*.der >/dev/null 2>&1'
+		# The high-range ECC key is made from the right template too: the
+		# maker's certificate for it is for the key lacd made.
+		check "the H-3 EK certificate is for lacd's H-3 EK" \
+			eval 'attested --nonce "$nonce" --key "$key" --ek-roots "$ek_roots" \
+				--ek-cert "$work/hwcheck/ek-H-3.der" <"$work/attestation" &&
+				grep -q "\"ek\":{\"verified\":true,\"template\":\"H-3\"" "$work/verdict"'
+		"$build/lac-hwcheck" >"$work/hwcheck.out" 2>&1
+		status=$?
+		check "lac-hwcheck fails where the EK's maker is not among the bundled ones" \
+			eval '[ $status -ne 0 ] && [ "$(grep -c "^not ok" "$work/hwcheck.out")" -eq 1 ] &&
+				grep -q "^not ok - the EK certificate chains to a TPM maker" "$work/hwcheck.out"'
+	fi
 else
 	echo "skipped - TPM attestation (the guest has no TPM; install swtpm)"
 fi

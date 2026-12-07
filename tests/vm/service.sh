@@ -111,6 +111,8 @@ exercise() { # exercise <as what> [<domain>]
 		lac run -- lac attest "$nonce" >"$work/attestation" 2>"$work/attest.err"
 		check "$as: the TPM vouches for lacd's key ($(cat "$work/attest.err"))" \
 			verified attest "$work/attestation" --nonce "$nonce" --key "$key"
+		check "$as: lacd reads the TPM's EK certificate" \
+			grep -q '"template":"L-1","nv_index":"01c00002","public":"[0-9a-f]*","certificate":"30' "$work/attestation"
 		if [ -e /sys/kernel/security/tpm0/binary_bios_measurements ]; then
 			lac run -- lac eventlog >"$work/eventlog" 2>"$work/eventlog.err"
 			check "$as: lacd reads the TPM event log ($(cat "$work/eventlog.err"))" \

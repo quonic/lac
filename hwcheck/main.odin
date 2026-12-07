@@ -6,17 +6,22 @@ package main
 // QEMU boots with; this is for a real machine, where TPMs and firmware differ
 // in what they do.
 //
-//   lac-hwcheck [--save <directory>]
+//   lac-hwcheck [--save <directory>] [--ek-roots <directory>]
 //
 // It loads no eBPF and needs no lacd, so it does nothing a machine you care
-// about would mind: it reads the TPM's registers and event log, and has the
-// TPM make keys it does not keep and sign quotes with them. It needs to be
+// about would mind: it reads the TPM's registers, event log and EK
+// certificates, and has the TPM make keys it does not keep and sign quotes
+// with them. It needs to be
 // root, or in the group that may use /dev/tpmrm0 and read the event log
 // ("tss" on most distributions).
 //
 // It prints one "ok" or "not ok" line per check, then lines starting with
 // "#" that describe what it found, and finally LAC_HWCHECK_RESULT=pass or
 // fail. Exit status 0 means every check passed.
+//
+// --ek-roots checks the EK certificate against the certificates in a
+// directory instead of the makers' ones built in, as lac-verify's option of
+// the same name does.
 //
 // --save writes what it fetched and what the checks made of it to a new
 // directory, to bring back to wherever lac is being worked on. Those files
@@ -29,6 +34,7 @@ import "core:os"
 import "core:slice"
 import "core:strings"
 
+import "../ekroots"
 import "../evidence"
 import "../tpm"
 
@@ -36,6 +42,7 @@ PCR_SYSFS :: "/sys/class/tpm/tpm0/pcr-sha256/"
 
 failed := false
 saved: map[string]string
+roots_directory := ""
 
 ok :: proc(description: string) {
 	fmt.printfln("ok - %s", description)
@@ -63,13 +70,17 @@ note :: proc(format: string, args: ..any) {
 main :: proc() {
 	save_to := ""
 	args := os.args[1:]
-	switch {
-	case len(args) == 0:
-	case len(args) == 2 && args[0] == "--save":
-		save_to = args[1]
-	case:
-		fmt.eprintln("usage: lac-hwcheck [--save <directory>]")
-		os.exit(2)
+	for len(args) > 0 {
+		switch {
+		case len(args) >= 2 && args[0] == "--save":
+			save_to = args[1]
+		case len(args) >= 2 && args[0] == "--ek-roots":
+			roots_directory = args[1]
+		case:
+			fmt.eprintln("usage: lac-hwcheck [--save <directory>] [--ek-roots <directory>]")
+			os.exit(2)
+		}
+		args = args[2:]
 	}
 
 	check_tpm()
@@ -103,7 +114,10 @@ check_tpm :: proc() {
 		return
 	}
 	b := strings.builder_make()
-	evidence.write_attestation(&b, nonce, key[:], t.ak[:], quote, signature[:], values)
+	evidence.write_attestation(
+		&b, nonce, key[:], t.ak[:], quote, signature[:], values,
+		t.endorsement.keys[:], t.endorsement.chain[:],
+	)
 	attestation := strings.to_string(b)
 	saved["attestation.json"] = attestation
 
@@ -115,6 +129,60 @@ check_tpm :: proc() {
 	note("registers quoted: %d", len(result.pcrs))
 	check_against_kernel(result)
 	check_event_log(result)
+	check_endorsement(&t, result)
+}
+
+check_endorsement :: proc(t: ^tpm.Tpm, result: evidence.Attestation) {
+	e := &t.endorsement
+	indices := make([dynamic]string)
+	for index in e.nv_present {
+		append(&indices, fmt.aprintf("%08x", index))
+	}
+	note("NV indices where EK certificates and templates are kept: %v", indices[:])
+	note("certificates of the EK's chain held by the TPM: %d", len(e.chain))
+	if !check(len(result.ek) > 0, "the TPM makes an endorsement key from a standard template") {
+		return
+	}
+	with_certificate := 0
+	for key in result.ek {
+		note("EK %s (NV %08x): certificate %s", key.template, key.nv_index, "held" if key.certificate != nil else "not held")
+		if key.certificate != nil {
+			with_certificate += 1
+			saved[fmt.aprintf("ek-%s.der", key.template)] = string(key.certificate)
+		}
+	}
+	for certificate, i in e.chain {
+		saved[fmt.aprintf("ek-chain-%d.der", i)] = string(certificate)
+	}
+	if !check(with_certificate > 0, "the TPM holds a certificate for its EK") {
+		note("some makers, of firmware TPMs most of all, hand it out online instead; lac-verify takes it with --ek-cert")
+		return
+	}
+
+	store := ekroots.bundled()
+	if roots_directory != "" {
+		problem: string
+		if store, problem = ekroots.from_directory(roots_directory); problem != "" {
+			not_ok(problem)
+			return
+		}
+	}
+	ek := evidence.check_ek(result.ek, result.ek_chain, nil, &store)
+	b := strings.builder_make()
+	strings.write_byte(&b, '{')
+	evidence.write_ek_check(&b, ek)
+	strings.write_byte(&b, '}')
+	saved["ek.json"] = strings.to_string(b)
+
+	check(ek.problem != "certificate not readable", "the EK certificate can be read")
+	check(ek.problem != "key does not match", "the EK certificate is for the key the TPM makes")
+	if !check(ek.verified, "the EK certificate chains to a TPM maker's root lac knows") {
+		note("problem: %s", ek.problem)
+		note("issued by: %s", ek.issuer)
+	} else {
+		note("root: %s", ek.root)
+	}
+	note("TPM maker %s, model %s, version %s", ek.manufacturer, ek.model, ek.version)
 }
 
 // The kernel reads the same registers; register 10 is left out, as the

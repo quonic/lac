@@ -14,6 +14,7 @@ import "core:sys/posix"
 import "core:time"
 
 import "../evidence"
+import "../tpm"
 import "crosscheck"
 
 BPF_OBJECT := #load("../build/lac.bpf.o")
@@ -197,6 +198,10 @@ main :: proc() {
 	watch(&d, d.listener, TAG_LISTENER)
 
 	d.event_log = read_event_log()
+	// Making the TPM's keys can take seconds on a real TPM, an RSA EK most
+	// of all. Better now, while no game is waiting, than at the first
+	// request for an attestation.
+	tpm.open(&d.tpm.device)
 
 	// The platform record states the taint flags and lockdown mode as they
 	// are now; later changes are printed as kernel_state records.

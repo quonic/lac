@@ -278,7 +278,7 @@ make_quote :: proc(nonce: string, quoted_values, sent_values: []Digest) -> (q: Q
 	assert(ecdsa.sign_raw(&ak_private, .SHA256, quote[:], signature[:]))
 
 	b := strings.builder_make(context.temp_allocator)
-	write_attestation(&b, nonce, key[:], ak[:], quote[:], signature[:], sent_values)
+	write_attestation(&b, nonce, key[:], ak[:], quote[:], signature[:], sent_values, nil, nil)
 	q.record = strings.to_string(b)
 	q.key = strings.clone(to_hex(key[:]), context.temp_allocator)
 	q.ak = strings.clone(to_hex(ak[:]), context.temp_allocator)

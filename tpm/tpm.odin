@@ -48,6 +48,7 @@ Tpm :: struct {
 	// The signing key, loaded for as long as the device stays open.
 	key_handle:   u32,
 	ak:           [evidence.AK_SIZE]u8,
+	endorsement:  Endorsement,
 }
 
 Command :: [dynamic]u8
@@ -207,6 +208,7 @@ open :: proc(t: ^Tpm) -> bool {
 		close(t)
 		return false
 	}
+	read_endorsement(t)
 	return true
 }
 

@@ -62,6 +62,7 @@ service that keeps five of root's capabilities and has no network.
 | `verify/` | `lac-verify`, which runs those checks for a receiver | AGPL-3.0-or-later |
 | `tpm/` | Speaks to the TPM; used by lacd and lac-hwcheck | AGPL-3.0-or-later |
 | `hwcheck/` | `lac-hwcheck`, which tries the TPM checks on a real machine | AGPL-3.0-or-later |
+| `ekroots/`, `tools/update-ek-roots` | The TPM makers' certificate authorities that EK certificates are checked against, built into lac-verify and lac-hwcheck, and the script that fetches them | AGPL-3.0-or-later |
 | `client/` | Library a game builds in to register itself and fetch its reports (C) | MPL-2.0 |
 | `client/lac/` | `lac`, the same as a program, for games that cannot build the library in (Odin) | MPL-2.0 |
 | `packaging/` | The systemd unit and an SELinux policy module | AGPL-3.0-or-later |
@@ -158,6 +159,11 @@ then lines starting with `#` about what it found, and exits 0 only if every
 check passed. `--save` writes what it fetched and what the checks made of it
 to a new directory; those files identify the machine, so share them only with
 people you would tell that to.
+
+If the only check that fails is that the EK certificate chains to a TPM
+maker's root lac knows, the `# issued by:` line names the authority that is
+missing from `ekroots/`. `--ek-roots <directory>` checks against the
+certificates in a directory instead, as lac-verify's option does.
 
 ## Installing
 
@@ -369,7 +375,8 @@ lac-verify attest --nonce <nonce> --key <key> [--ak <tpm key>] < reply
 ```
 
 ```json
-{"valid":true,"ak":"04c4…","reset_count":1,"restart_count":0,"firmware_version":"2024…","pcrs":{"0":"e21b…","1":"4ad4…"}}
+{"valid":true,"ak":"04c4…","reset_count":1,"restart_count":0,"firmware_version":"2024…","pcrs":{"0":"e21b…","1":"4ad4…"},
+ "ek":{"verified":true,"template":"L-1",…}}
 ```
 
 The TPM signs a quote of its platform configuration registers, which the
@@ -387,6 +394,55 @@ the receiver's job, as is deciding which states it accepts. lac-verify checks
 the signatures and that everything matches; it does not judge.
 
 lacd asks the TPM at most once a second.
+
+### The TPM's maker
+
+A software TPM quotes as well as a chip does. What tells them apart is the
+endorsement key (EK): a key the TPM makes from a seed burned in at the
+factory, and for which the maker issued a certificate, usually kept in the
+TPM. lacd has the TPM make its EKs from the TCG's standard templates when it
+starts, reads the certificates the TPM holds, and puts both in every
+attestation. lac-verify checks that a certificate is for one of those keys
+and chains to a TPM maker's root:
+
+```sh
+lac-verify attest … [--ek-roots <directory>] [--ek-cert <file>] < attestation
+```
+
+```json
+"ek":{"verified":true,"template":"L-1","certificate":"x509:9f2c…","manufacturer":"id:49465800","model":"…","version":"…",
+      "issuer":"CN=Infineon OPTIGA(TM) RSA Manufacturing CA …","root":"CN=Infineon OPTIGA(TM) RSA Root CA,…",
+      "not_before":"…","not_after":"…","public":"0001000b…"}
+```
+
+| Field | Meaning |
+|---|---|
+| `verified` | The certificate is for the TPM's EK and chains to a known root |
+| `problem` | Why not: `no endorsement key`, `no certificate`, `certificate not readable`, `malformed endorsement key`, `key does not match`, `unknown issuer`, `unsupported signature algorithm`, `bad signature`, `unhandled critical extension` |
+| `template` | Which TCG template the key was made from: `L-1` (RSA 2048), `L-2` (ECC P-256), `H-3` (ECC P-384) |
+| `certificate` | `x509:` and the SHA-256 of the certificate |
+| `manufacturer`, `model`, `version` | What the certificate says the TPM is, as the TCG's attributes write it |
+| `issuer`, `root` | The authority that issued the certificate, and the root it chains to |
+| `not_before`, `not_after` | The certificate's validity |
+| `public` | The EK's public area, as the TPM gives it |
+
+What could be read is said even when the check fails, so that `issuer` names
+an authority missing from the roots. The chain is checked as of the
+certificate's `not_before`: EK certificates outlive the authorities that
+issued them, and a TPM is not less genuine when they expire. A failed check
+leaves the attestation valid; whether to accept a TPM without a verified EK
+is for the receiver to decide.
+
+The roots are those of the TPM makers in the collection Microsoft publishes
+for Windows (`TrustedTpm.cab`), plus AMD's, built into lac-verify from
+`ekroots/`. `tools/update-ek-roots` fetches them again; `ekroots/MANIFEST`
+lists each certificate and where it came from. `--ek-roots` checks against the
+certificates in a directory instead. Some firmware TPMs keep no certificate;
+their makers hand it out online, and `--ek-cert` passes one in. lac-verify
+fetches nothing itself.
+
+A verified EK says that a TPM maker made a TPM with this key. It does not yet
+say that the TPM that signed the quote is that TPM.
 
 ### The event log
 
@@ -748,9 +804,20 @@ does.
 - lacd's signing key is in its memory. Root on the machine can read it there;
   doing so is an access to session 1 and is reported, by a lacd that is still
   honest.
-- The TPM key is trusted from the first time a receiver sees it. Nothing yet
-  checks the manufacturer's certificate for the TPM, so a software TPM passes
-  as well as a real one.
+- Nothing yet ties the TPM's signing key (`ak`) to its EK. An attestation
+  could carry a real TPM's EK and certificate and be signed by a software
+  TPM's key, so a verified EK does not yet rule out a software TPM.
+- The EK certificate identifies the machine's TPM, and so the machine, to
+  every receiver of an attestation, the same way every time.
+- Whether an EK certificate was revoked is not checked.
+- Some makers' chains cannot be checked, and such a TPM fails with
+  `unsupported signature algorithm`: certificates signed with SHA-1 (older
+  Infineon and Nuvoton ones) or with P-521 keys (some Infineon, NationZ and
+  Nuvoton ones). Seven of the collection's certificates are not strict DER,
+  and are left out of the roots. Of its 334 intermediate authorities, 260
+  chain to a root lac knows.
+- The roots are as of the last `tools/update-ek-roots`; a maker's new
+  authority is unknown until then.
 - lac-verify checks one reply at a time and keeps nothing; remembering keys
   and chain values, issuing nonces and noticing that heartbeats stopped is up
   to the receiver.

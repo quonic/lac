@@ -60,13 +60,13 @@ $(BUILD)/lac: $(wildcard client/lac/*.odin)
 		-default-to-nil-allocator -reloc-mode:static -extra-linker-flags:"-static"
 
 # Checks what lacd hands out; runs where the judging is done.
-$(BUILD)/lac-verify: $(wildcard verify/*.odin evidence/*.odin)
+$(BUILD)/lac-verify: $(wildcard verify/*.odin evidence/*.odin ekroots/*)
 	@mkdir -p $(BUILD)
 	$(ODIN) build verify -out:$@ -o:speed -vet
 
 # Tries the TPM checks on a real machine; see hwcheck/main.odin. Not
 # installed: it is copied to the machine to be tried along with the rest.
-$(BUILD)/lac-hwcheck: $(wildcard hwcheck/*.odin evidence/*.odin tpm/*.odin)
+$(BUILD)/lac-hwcheck: $(wildcard hwcheck/*.odin evidence/*.odin tpm/*.odin ekroots/*)
 	@mkdir -p $(BUILD)
 	$(ODIN) build hwcheck -out:$@ -o:speed -vet
 
@@ -95,6 +95,7 @@ check: $(BUILD)/lac.bpf.o
 	tools/check-bpf-no-usermem $<
 	$(ODIN) test lacd/crosscheck -out:$(BUILD)/crosscheck-test -vet
 	$(ODIN) test evidence -out:$(BUILD)/evidence-test -vet
+	$(ODIN) test ekroots -out:$(BUILD)/ekroots-test -vet
 
 # Boots a throwaway VM and runs the end-to-end tests inside it as root.
 vm-test: all

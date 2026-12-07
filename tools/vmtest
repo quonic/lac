@@ -23,7 +23,8 @@
 #                   where Steam installs it for this user; empty for none)
 #
 # If swtpm is installed, the guest gets a software TPM, and the tests of TPM
-# attestation run; otherwise they are skipped. So are the tests inside the
+# attestation run; otherwise they are skipped. With swtpm_setup as well, the
+# TPM has EK certificates, and the tests of them run too. So are the tests inside the
 # Steam Linux Runtime if there is none.
 #
 # Exit status 0 means every test passed. The full guest output is kept in
@@ -39,16 +40,48 @@ run=(--run)
 [ -n "${LAC_KERNEL:-}" ] && run+=("$LAC_KERNEL")
 qemu_opts=()
 
-# A TPM that starts out empty each time and is discarded afterwards.
+# A TPM made anew each time and discarded afterwards. Where swtpm_setup can,
+# it is made as a TPM maker would: with endorsement keys and certificates for
+# them, issued by a certificate authority of this machine's own that is kept
+# in build/swtpm-ca and stands in for the maker. The guest is told where its
+# certificates are, to check the EK certificate against.
 tpm=$(mktemp -d)
 swtpm_pid=
+ek_roots=
 cleanup() {
 	[ -n "$swtpm_pid" ] && kill "$swtpm_pid" 2>/dev/null
 	rm -rf "$tpm"
 }
 trap cleanup EXIT
+if command -v swtpm >/dev/null && command -v swtpm_setup >/dev/null &&
+	[ -x /usr/bin/swtpm_localca ]; then
+	ca=$PWD/build/swtpm-ca
+	mkdir -p "$ca/state" "$ca/roots"
+	cat >"$tpm/localca.conf" <<-EOF
+		statedir = $ca/state
+		signingkey = $ca/state/signkey.pem
+		issuercert = $ca/state/issuercert.pem
+		certserial = $ca/state/certserial
+	EOF
+	cat >"$tpm/setup.conf" <<-EOF
+		create_certs_tool = /usr/bin/swtpm_localca
+		create_certs_tool_config = $tpm/localca.conf
+		create_certs_tool_options = /etc/swtpm-localca.options
+	EOF
+	mkdir "$tpm/state"
+	if swtpm_setup --tpm2 --tpmstate "$tpm/state" --config "$tpm/setup.conf" \
+		--create-ek-cert --ecc --pcr-banks sha1,sha256 >"$tpm/setup.log" 2>&1; then
+		cp "$ca/state/swtpm-localca-rootca-cert.pem" "$ca/state/issuercert.pem" "$ca/roots/"
+		ek_roots=build/swtpm-ca/roots
+	else
+		echo "vmtest: swtpm_setup failed; the TPM has no EK certificate" >&2
+		cat "$tpm/setup.log" >&2
+		rm -rf "$tpm/state"
+	fi
+fi
 if command -v swtpm >/dev/null; then
-	swtpm socket --tpm2 --tpmstate "dir=$tpm" --ctrl "type=unixio,path=$tpm/ctrl" \
+	mkdir -p "$tpm/state"
+	swtpm socket --tpm2 --tpmstate "dir=$tpm/state" --ctrl "type=unixio,path=$tpm/ctrl" \
 		--terminate >"$tpm/log" 2>&1 &
 	swtpm_pid=$!
 	for _ in $(seq 50); do
@@ -85,7 +118,7 @@ elif [ -z "$mode" ]; then
 	else
 		steam=
 	fi
-	script="tests/vm/guest.sh build $(printf %q "$steam")"
+	script="tests/vm/guest.sh build $(printf %q "$steam") $(printf %q "$ek_roots")"
 else
 	echo "usage: tools/vmtest [service]" >&2
 	exit 2

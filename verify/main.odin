@@ -9,7 +9,8 @@ package main
 //
 //   lac-verify report --nonce N [--after A] [--key K] [--chain C]
 //                     [--require R,...] < report
-//   lac-verify attest --nonce N --key K [--ak A] [--event-log F] < attestation
+//   lac-verify attest --nonce N --key K [--ak A] [--event-log F]
+//                     [--ek-roots D] [--ek-cert C] < attestation
 //
 // It prints one line of JSON saying whether the input is valid, followed for
 // a valid report by the records it carried. Exit status 0 means valid.
@@ -25,11 +26,21 @@ package main
 // also says, as "boot", which registers the log replays to and what it says
 // about the boot; see evidence/eventlog.odin. A log that does not replay, or
 // cannot be read, leaves the attestation valid and says so there.
+//
+// A valid attestation's verdict also says, as "ek", whether the TPM's
+// endorsement key has a certificate from a TPM maker; see evidence/ek.odin.
+// The makers' authorities it checks against are built in (ekroots/);
+// --ek-roots names a directory of certificates to use instead, DER or PEM,
+// those that issued themselves as roots. --ek-cert names a file with the EK
+// certificate, for a TPM that does not hold its own. Either way, the
+// attestation stays valid if the check fails.
 
+import "core:encoding/pem"
 import "core:fmt"
 import "core:os"
 import "core:strings"
 
+import "../ekroots"
 import "../evidence"
 
 // Larger than anything lacd sends in one reply.
@@ -96,15 +107,33 @@ main :: proc() {
 		expected.key, has_key = take_option(&options, "key")
 		expected.ak, _ = take_option(&options, "ak")
 		log_path, has_log := take_option(&options, "event-log")
+		roots_path, has_roots := take_option(&options, "ek-roots")
+		cert_path, has_cert := take_option(&options, "ek-cert")
 		if !has_key || len(options) != 0 {
 			usage()
 		}
 		result := evidence.verify_attestation(string(input), expected)
 		boot: Maybe(evidence.Boot)
-		if result.valid && has_log {
-			boot = read_boot(log_path, result)
+		ek: evidence.Ek_Check
+		if result.valid {
+			if has_log {
+				boot = read_boot(log_path, result)
+			}
+			store := ekroots.bundled()
+			if has_roots {
+				problem: string
+				if store, problem = ekroots.from_directory(roots_path); problem != "" {
+					fmt.eprintfln("lac-verify: %s", problem)
+					os.exit(2)
+				}
+			}
+			extra: []u8
+			if has_cert {
+				extra = read_certificate(cert_path)
+			}
+			ek = evidence.check_ek(result.ek, result.ek_chain, extra, &store)
 		}
-		valid = print_attestation(result, boot)
+		valid = print_attestation(result, boot, ek)
 	}
 	os.exit(0 if valid else 1)
 }
@@ -163,8 +192,21 @@ read_boot :: proc(path: string, result: evidence.Attestation) -> evidence.Boot {
 	return evidence.read_boot(log, result.pcr_mask, result.pcr_values)
 }
 
+// A certificate from a file, DER or PEM.
+read_certificate :: proc(path: string) -> []u8 {
+	data, err := os.read_entire_file(path, context.allocator)
+	if err != nil {
+		fmt.eprintfln("lac-verify: cannot read %s", path)
+		os.exit(2)
+	}
+	if block, _, pem_err := pem.decode(data); pem_err == nil && block != nil {
+		return block.data[:]
+	}
+	return data
+}
+
 // `boot` is nil if no event log was given.
-print_attestation :: proc(result: evidence.Attestation, boot: Maybe(evidence.Boot)) -> bool {
+print_attestation :: proc(result: evidence.Attestation, boot: Maybe(evidence.Boot), ek: evidence.Ek_Check) -> bool {
 	if !result.valid {
 		fmt.printfln(`{{"valid":false,"problem":"%s"}}`, result.problem)
 		return false
@@ -184,7 +226,8 @@ print_attestation :: proc(result: evidence.Attestation, boot: Maybe(evidence.Boo
 		fmt.sbprintf(&b, `%s"%d":"%s"`, "," if next > 0 else "", index, result.pcrs[next])
 		next += 1
 	}
-	strings.write_byte(&b, '}')
+	strings.write_string(&b, "},")
+	evidence.write_ek_check(&b, ek)
 	if boot, given := boot.?; given {
 		strings.write_byte(&b, ',')
 		evidence.write_boot(&b, boot)
@@ -211,6 +254,6 @@ usage :: proc() -> ! {
 	fmt.eprintln("usage: lac-verify report --nonce <nonce> [--after <number>] [--key <key>] [--chain <chain>]")
 	fmt.eprintln("                         [--require iommu] < report")
 	fmt.eprintln("       lac-verify attest --nonce <nonce> --key <key> [--ak <tpm key>] [--event-log <file>]")
-	fmt.eprintln("                         < attestation")
+	fmt.eprintln("                         [--ek-roots <directory>] [--ek-cert <file>] < attestation")
 	os.exit(2)
 }

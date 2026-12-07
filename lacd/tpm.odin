@@ -40,6 +40,9 @@ attestation_reply :: proc(d: ^Daemon, nonce: string) -> string {
 		return "error tpm failed"
 	}
 	b := strings.builder_make(context.temp_allocator)
-	evidence.write_attestation(&b, nonce, d.reports.public_key[:], t.ak[:], quote, signature[:], values)
+	evidence.write_attestation(
+		&b, nonce, d.reports.public_key[:], t.ak[:], quote, signature[:], values,
+		t.endorsement.keys[:], t.endorsement.chain[:],
+	)
 	return strings.to_string(b)
 }
