@@ -43,8 +43,9 @@ And it checks what it is told:
 
 A game fetches the records about itself and about the machine from lacd,
 signed, and passes them to whoever judges it, typically its own server. That
-receiver checks them with `lac-verify`, and can ask the machine's TPM to vouch
-for the key they were signed with. lac itself sends nothing anywhere.
+receiver checks them with `lac-verify`, can ask the machine's TPM to vouch
+for the key they were signed with, and can replay the TPM's event log to
+learn what the machine booted. lac itself sends nothing anywhere.
 
 A game that cannot register itself, such as a Windows game under Proton, is
 started through a launcher that registers for it. lacd installs as a systemd
@@ -59,6 +60,8 @@ service that keeps five of root's capabilities and has no network.
 | `lacd/crosscheck/` | The comparisons between lists, with unit tests | AGPL-3.0-or-later |
 | `evidence/` | The format of signed reports and attestations, the checks on them, and the requirements a receiver can add, with unit tests | AGPL-3.0-or-later |
 | `verify/` | `lac-verify`, which runs those checks for a receiver | AGPL-3.0-or-later |
+| `tpm/` | Speaks to the TPM; used by lacd and lac-hwcheck | AGPL-3.0-or-later |
+| `hwcheck/` | `lac-hwcheck`, which tries the TPM checks on a real machine | AGPL-3.0-or-later |
 | `client/` | Library a game builds in to register itself and fetch its reports (C) | MPL-2.0 |
 | `client/lac/` | `lac`, the same as a program, for games that cannot build the library in (Odin) | MPL-2.0 |
 | `packaging/` | The systemd unit and an SELinux policy module | AGPL-3.0-or-later |
@@ -135,6 +138,26 @@ log is `build/vm-test-service.log`.
 
 Do not load the BPF programs or run the fixtures on a machine you care about;
 `guest.sh` refuses to run outside the guest for that reason.
+
+### Testing on real hardware
+
+The VM tests only ever see a software TPM and the firmware QEMU boots with.
+`lac-hwcheck` tries the same TPM checks on a real machine's TPM and
+firmware. It loads no eBPF and needs no lacd: it reads the TPM's registers
+and event log, and has the TPM make keys it does not keep and sign with them.
+Copy the project to the machine, then:
+
+```sh
+make
+sudo build/lac-hwcheck --save hwcheck-results
+```
+
+Instead of root, membership of the group that owns `/dev/tpmrm0` (`tss` on
+most distributions) is enough. It prints one `ok` / `not ok` line per check,
+then lines starting with `#` about what it found, and exits 0 only if every
+check passed. `--save` writes what it fetched and what the checks made of it
+to a new directory; those files identify the machine, so share them only with
+people you would tell that to.
 
 ## Installing
 
@@ -234,10 +257,11 @@ then Wine, Wine's server, and the game, so all of them are in the session.
 - If lacd cannot be reached, `lac run` says so and starts the command all the
   same; the game finds out when it asks for a report. With `--require` it
   exits with status 125 instead.
-- `lac report <after> <nonce>` and `lac attest <nonce>` print exactly what
-  `lac_report()` and `lac_attest()` return, for a process of the session to
-  run and pass on. Wine starts Linux programs as well as Windows ones, so a
-  game under Wine can run `lac` itself.
+- `lac report <after> <nonce>`, `lac attest <nonce>` and `lac eventlog`
+  print exactly what `lac_report()`, `lac_attest()` and `lac_event_log()`
+  return (`lac eventlog` every piece, one per line), for a process of the
+  session to run and pass on. Wine starts Linux programs as well as Windows
+  ones, so a game under Wine can run `lac` itself.
 - `lac` is one file with no libraries to find, so that it runs inside a
   container, where the libraries are other ones. The Steam Linux Runtime
   does not show a game the machine's `/usr`, so a game ships its own copy.
@@ -364,6 +388,66 @@ the signatures and that everything matches; it does not judge.
 
 lacd asks the TPM at most once a second.
 
+### The event log
+
+The register values say what the machine booted only to someone who knows
+what values to expect. The TPM event log says how they came about: each
+thing the firmware and the boot loader measured, with its digest, in order.
+A game fetches it from lacd in pieces and passes them on:
+
+```c
+long n = lac_event_log(NULL, offset, reply, sizeof(reply));
+```
+
+`offset` is 0 at first; each reply carries a piece of the log and says where
+it starts and how long the whole log is, and the next call starts where the
+piece ends. `lac eventlog` prints every piece. The receiver hands all of them
+to lac-verify together with the attestation:
+
+```sh
+lac-verify attest --nonce <nonce> --key <key> [--ak <tpm key>] --event-log <pieces> < attestation
+```
+
+```json
+{"valid":true,"ak":"04c4…",…,"boot":{"events":52,"mismatched":0,"replayed":[0,1,2,3,4,5,6,7,8,9,14],"unexplained":[10,11],
+ "secure_boot":true,"pk":["x509:…"],"kek":[…],"db":[…],"dbx":[…],
+ "authorities":[{"variable":"db","key":"x509:…"},{"variable":"Shim","key":"x509:…"},{"variable":"MokList","key":"x509:…"}],
+ "boot_applications":[{"digest":"…","claimed_path":"\\EFI\\fedora\\shimx64.efi"},…],
+ "kernel_cmdline":"BOOT_IMAGE=(hd0,gpt2)/vmlinuz-… root=… ro","shim_variables":{"MokList":"…","MokListX":"…"}}}
+```
+
+The log is not signed. lac-verify extends each register with the log's
+digests in turn; a register whose result is the quoted value is in
+`replayed`, and every digest the log has for it is one that was measured. A
+register that comes out differently is in `unexplained`, and nothing is read
+from it. A register the log does not touch and that still has its starting
+value is in neither.
+
+From registers that replayed, lac-verify reads:
+
+| Field | From | Meaning |
+|---|---|---|
+| `secure_boot` | register 7 | Whether Secure Boot was on, as the firmware measured it; `null` if the log does not say |
+| `pk`, `kek`, `db`, `dbx` | register 7 | The Secure Boot keys and hashes as measured, written as in the platform record; `null` if not measured |
+| `authorities` | register 7 | Each key that vouched for something loaded at boot, and where it was found: `db`, `Shim` for the key built into shim, `MokList` for one the machine's owner enrolled. Data that is not a certificate is `data:<SHA-256>` |
+| `boot_applications` | register 4 | Each program the firmware started, by the Authenticode digest it was measured by |
+| `kernel_cmdline` | register 8 | The kernel command line, as GRUB measures it |
+| `shim_variables` | register 14 | The digests of the variables shim measures there, by name |
+
+`authorities` is what answers whether the kernel was signed by a key the
+owner enrolled: a Microsoft key in `db` says little when a `MokList` key is
+what vouched for the kernel.
+
+What an event says besides its digest is believed only where the digest is a
+digest of it, as for the Secure Boot variables and the command line. An event
+whose data does not match its digest is left out and counted in
+`mismatched`. A program's `claimed_path` is not part of what was measured;
+the log can say anything there, and only the digest is evidence.
+
+A log that cannot be put together or read leaves the attestation valid, with
+`"boot":{"problem":"…"}`. Which values are acceptable is, as for the
+registers, for the receiver to decide.
+
 ### On the wire
 
 Each request is one packet on a `SOCK_SEQPACKET` unix socket, and so is the
@@ -374,6 +458,7 @@ reply:
 | `register` | `ok <session id>` |
 | `report <after> <nonce>` | The records, statement and signature, one per line |
 | `attest <nonce>` | An attestation record on one line |
+| `eventlog <offset>` | A piece of the TPM event log on one line |
 
 Any of them can be answered with `error <reason>` instead. A nonce is 1 to 64
 lower-case hex digits.
@@ -690,3 +775,9 @@ does.
   the IOMMU; neither shows here.
 - Only the first `MokListRT` variable is read; shim splits very long lists
   across several.
+- The event log is the firmware's. What systemd measures after boot, into
+  registers 11 to 15 on machines that use it, is not in it, so those
+  registers show as `unexplained`; so does register 10 where the kernel
+  measures files.
+- The kernel command line is read only as GRUB measures it. systemd-boot and
+  unified kernel images measure it elsewhere, and it is then `null`.

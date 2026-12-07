@@ -9,7 +9,7 @@ package main
 //
 //   lac-verify report --nonce N [--after A] [--key K] [--chain C]
 //                     [--require R,...] < report
-//   lac-verify attest --nonce N --key K [--ak A] < attestation
+//   lac-verify attest --nonce N --key K [--ak A] [--event-log F] < attestation
 //
 // It prints one line of JSON saying whether the input is valid, followed for
 // a valid report by the records it carried. Exit status 0 means valid.
@@ -19,6 +19,12 @@ package main
 // the ones this report shows unmet, and if there are any the exit status is
 // 3. The report is still valid, and its key and chain are still the ones to
 // pass next time.
+//
+// --event-log names a file holding the pieces of the TPM event log that
+// "lac eventlog" or lac_event_log() gave. A valid attestation's verdict then
+// also says, as "boot", which registers the log replays to and what it says
+// about the boot; see evidence/eventlog.odin. A log that does not replay, or
+// cannot be read, leaves the attestation valid and says so there.
 
 import "core:fmt"
 import "core:os"
@@ -89,10 +95,16 @@ main :: proc() {
 		has_key: bool
 		expected.key, has_key = take_option(&options, "key")
 		expected.ak, _ = take_option(&options, "ak")
+		log_path, has_log := take_option(&options, "event-log")
 		if !has_key || len(options) != 0 {
 			usage()
 		}
-		valid = print_attestation(evidence.verify_attestation(string(input), expected))
+		result := evidence.verify_attestation(string(input), expected)
+		boot: Maybe(evidence.Boot)
+		if result.valid && has_log {
+			boot = read_boot(log_path, result)
+		}
+		valid = print_attestation(result, boot)
 	}
 	os.exit(0 if valid else 1)
 }
@@ -133,7 +145,26 @@ print_report :: proc(report: evidence.Report, unmet: Maybe(evidence.Requirements
 	return true
 }
 
-print_attestation :: proc(result: evidence.Attestation) -> bool {
+// What the event log in the file at `path` says, replayed against the
+// registers `result` quoted.
+read_boot :: proc(path: string, result: evidence.Attestation) -> evidence.Boot {
+	text, err := os.read_entire_file(path, context.allocator)
+	if err != nil {
+		fmt.eprintfln("lac-verify: cannot read %s", path)
+		os.exit(2)
+	}
+	if len(text) > 3 * evidence.MAX_EVENT_LOG {
+		return {problem = "too large"}
+	}
+	log, problem := evidence.assemble_event_log(string(text))
+	if problem != "" {
+		return {problem = problem}
+	}
+	return evidence.read_boot(log, result.pcr_mask, result.pcr_values)
+}
+
+// `boot` is nil if no event log was given.
+print_attestation :: proc(result: evidence.Attestation, boot: Maybe(evidence.Boot)) -> bool {
 	if !result.valid {
 		fmt.printfln(`{{"valid":false,"problem":"%s"}}`, result.problem)
 		return false
@@ -153,7 +184,12 @@ print_attestation :: proc(result: evidence.Attestation) -> bool {
 		fmt.sbprintf(&b, `%s"%d":"%s"`, "," if next > 0 else "", index, result.pcrs[next])
 		next += 1
 	}
-	strings.write_string(&b, "}}")
+	strings.write_byte(&b, '}')
+	if boot, given := boot.?; given {
+		strings.write_byte(&b, ',')
+		evidence.write_boot(&b, boot)
+	}
+	strings.write_byte(&b, '}')
 	fmt.println(strings.to_string(b))
 	return true
 }
@@ -174,6 +210,7 @@ parse_decimal :: proc(text: string) -> (value: u64, ok: bool) {
 usage :: proc() -> ! {
 	fmt.eprintln("usage: lac-verify report --nonce <nonce> [--after <number>] [--key <key>] [--chain <chain>]")
 	fmt.eprintln("                         [--require iommu] < report")
-	fmt.eprintln("       lac-verify attest --nonce <nonce> --key <key> [--ak <tpm key>] < attestation")
+	fmt.eprintln("       lac-verify attest --nonce <nonce> --key <key> [--ak <tpm key>] [--event-log <file>]")
+	fmt.eprintln("                         < attestation")
 	os.exit(2)
 }

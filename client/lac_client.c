@@ -12,6 +12,9 @@
  *   -> "attest <nonce>"
  *   <- an attestation record, on one line
  *
+ *   -> "eventlog <byte offset in decimal>"
+ *   <- a piece of the TPM event log, on one line
+ *
  * or, in reply to any of them, "error <reason>". lacd identifies the caller
  * from the socket itself, so no request carries a process id.
  */
@@ -41,6 +44,7 @@ static const struct {
 	{ "busy", EBUSY },
 	{ "no tpm", ENODEV },
 	{ "tpm failed", EIO },
+	{ "no event log", ENOENT },
 };
 
 /*
@@ -138,4 +142,15 @@ long lac_attest(const char *socket_path, const char *nonce, char *reply,
 	    (int)sizeof(request))
 		return -EINVAL;
 	return transact(socket_path, request, reply, size, 10);
+}
+
+long lac_event_log(const char *socket_path, uint64_t offset, char *reply,
+		   size_t size)
+{
+	char request[128];
+
+	if (snprintf(request, sizeof(request), "eventlog %" PRIu64, offset) >=
+	    (int)sizeof(request))
+		return -EINVAL;
+	return transact(socket_path, request, reply, size, 2);
 }

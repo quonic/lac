@@ -64,8 +64,9 @@ Daemon :: struct {
 	state_check_due: i64, // in now_ns() time
 
 	// The signed logs games fetch, and the TPM that vouches for the key.
-	reports: Reports,
-	tpm:     Tpm,
+	reports:   Reports,
+	tpm:       Tpm,
+	event_log: Event_Log,
 
 	// For lacd's checks on itself; see selfcheck.odin.
 	attached:           [dynamic]Attached,
@@ -194,6 +195,8 @@ main :: proc() {
 	}
 	watch(&d, linux.Fd(ring_buffer__epoll_fd(d.ring)), TAG_RING)
 	watch(&d, d.listener, TAG_LISTENER)
+
+	d.event_log = read_event_log()
 
 	// The platform record states the taint flags and lockdown mode as they
 	// are now; later changes are printed as kernel_state records.
@@ -404,7 +407,7 @@ MAX_REQUEST :: 128
 // anything it says and without a pid race.
 answer :: proc(d: ^Daemon, sock: linux.Fd, request: string) -> string {
 	verb, _, arguments := strings.partition(request, " ")
-	if verb != "register" && verb != "report" && verb != "attest" {
+	if verb != "register" && verb != "report" && verb != "attest" && verb != "eventlog" {
 		return "error unknown request"
 	}
 
@@ -423,8 +426,11 @@ answer :: proc(d: ^Daemon, sock: linux.Fd, request: string) -> string {
 	if bpf_map_lookup_elem(d.tasks_fd, &pidfd, &record) < 0 || record.session == LACD_SESSION {
 		return "error not registered"
 	}
-	if verb == "report" {
+	switch verb {
+	case "report":
 		return report_reply(d, record.session, arguments)
+	case "eventlog":
+		return event_log_reply(d, arguments)
 	}
 	return attestation_reply(d, arguments)
 }

@@ -1,0 +1,251 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package main
+
+// lac-hwcheck tries lac's TPM checks on this machine's own TPM and firmware.
+// The tests in tools/vmtest only ever see a software TPM and the firmware
+// QEMU boots with; this is for a real machine, where TPMs and firmware differ
+// in what they do.
+//
+//   lac-hwcheck [--save <directory>]
+//
+// It loads no eBPF and needs no lacd, so it does nothing a machine you care
+// about would mind: it reads the TPM's registers and event log, and has the
+// TPM make keys it does not keep and sign quotes with them. It needs to be
+// root, or in the group that may use /dev/tpmrm0 and read the event log
+// ("tss" on most distributions).
+//
+// It prints one "ok" or "not ok" line per check, then lines starting with
+// "#" that describe what it found, and finally LAC_HWCHECK_RESULT=pass or
+// fail. Exit status 0 means every check passed.
+//
+// --save writes what it fetched and what the checks made of it to a new
+// directory, to bring back to wherever lac is being worked on. Those files
+// identify the machine.
+
+import "core:crypto"
+import "core:crypto/hash"
+import "core:fmt"
+import "core:os"
+import "core:slice"
+import "core:strings"
+
+import "../evidence"
+import "../tpm"
+
+PCR_SYSFS :: "/sys/class/tpm/tpm0/pcr-sha256/"
+
+failed := false
+saved: map[string]string
+
+ok :: proc(description: string) {
+	fmt.printfln("ok - %s", description)
+}
+
+not_ok :: proc(description: string) {
+	fmt.printfln("not ok - %s", description)
+	failed = true
+}
+
+check :: proc(passed: bool, description: string) -> bool {
+	if passed {
+		ok(description)
+	} else {
+		not_ok(description)
+	}
+	return passed
+}
+
+note :: proc(format: string, args: ..any) {
+	fmt.printf("# ")
+	fmt.printfln(format, ..args)
+}
+
+main :: proc() {
+	save_to := ""
+	args := os.args[1:]
+	switch {
+	case len(args) == 0:
+	case len(args) == 2 && args[0] == "--save":
+		save_to = args[1]
+	case:
+		fmt.eprintln("usage: lac-hwcheck [--save <directory>]")
+		os.exit(2)
+	}
+
+	check_tpm()
+
+	if save_to != "" {
+		save(save_to)
+	}
+	fmt.println("LAC_HWCHECK_RESULT=fail" if failed else "LAC_HWCHECK_RESULT=pass")
+	os.exit(1 if failed else 0)
+}
+
+check_tpm :: proc() {
+	t: tpm.Tpm
+	if !check(tpm.open(&t), "the TPM can be opened, and makes a signing key (" + tpm.TPM_DEVICE + ")") {
+		note("is there a TPM 2.0, and is this run as root or in the group that owns %s?", tpm.TPM_DEVICE)
+		return
+	}
+	defer tpm.close(&t)
+	note("the TPM's signing key (ak): %s", evidence.to_hex(t.ak[:]))
+
+	// A nonce, as a receiver would send, and a stand-in for lacd's key.
+	nonce_bytes: [16]u8
+	key: [evidence.KEY_SIZE]u8
+	crypto.rand_bytes(nonce_bytes[:])
+	crypto.rand_bytes(key[:])
+	nonce := strings.clone(evidence.to_hex(nonce_bytes[:]))
+	key_hex := strings.clone(evidence.to_hex(key[:]))
+
+	quote, signature, values, quoted := tpm.attest(&t, evidence.qualifying_data(key[:], nonce))
+	if !check(quoted, "the TPM quotes its registers") {
+		return
+	}
+	b := strings.builder_make()
+	evidence.write_attestation(&b, nonce, key[:], t.ak[:], quote, signature[:], values)
+	attestation := strings.to_string(b)
+	saved["attestation.json"] = attestation
+
+	result := evidence.verify_attestation(attestation, {nonce = nonce, key = key_hex})
+	if !check(result.valid, "the quote verifies") {
+		note("problem: %s", result.problem)
+		return
+	}
+	note("registers quoted: %d", len(result.pcrs))
+	check_against_kernel(result)
+	check_event_log(result)
+}
+
+// The kernel reads the same registers; register 10 is left out, as the
+// kernel's measurement of files may have changed it since.
+check_against_kernel :: proc(result: evidence.Attestation) {
+	compared, differ := 0, 0
+	next := 0
+	for index in 0 ..< u32(evidence.PCR_COUNT) {
+		if result.pcr_mask >> index & 1 == 0 {
+			continue
+		}
+		value := result.pcrs[next]
+		next += 1
+		text, err := os.read_entire_file(fmt.tprintf("%s%d", PCR_SYSFS, index), context.temp_allocator)
+		if err != nil || index == 10 {
+			continue
+		}
+		compared += 1
+		if strings.to_lower(strings.trim_space(string(text)), context.temp_allocator) != value {
+			differ += 1
+			note("register %d: quoted %s, the kernel shows %s", index, value, strings.trim_space(string(text)))
+		}
+	}
+	if compared == 0 {
+		note("the kernel does not show the registers (%s); not compared", PCR_SYSFS)
+		return
+	}
+	check(differ == 0, "the quoted registers are the ones the kernel shows")
+}
+
+check_event_log :: proc(result: evidence.Attestation) {
+	log := tpm.read_event_log()
+	if !check(log != nil, "the TPM event log can be read (" + tpm.EVENT_LOG_PATH + ")") {
+		return
+	}
+	note("event log: %d bytes", len(log))
+
+	// As lacd sends it and lac-verify puts it back together.
+	digest: evidence.Digest
+	hash.hash_bytes_to_buffer(.SHA256, log, digest[:])
+	b := strings.builder_make()
+	for offset := 0; offset < len(log); offset += evidence.EVENT_LOG_PIECE {
+		evidence.write_event_log_piece(&b, log, digest, offset)
+	}
+	pieces := strings.to_string(b)
+	saved["eventlog.jsonl"] = pieces
+	assembled, problem := evidence.assemble_event_log(pieces)
+	check(problem == "" && slice.equal(assembled, log), "the event log survives being sent in pieces")
+
+	events, parse_problem := evidence.parse_event_log(log)
+	if !check(parse_problem == "", "the event log can be read as a TCG crypto-agile log") {
+		note("problem: %s", parse_problem)
+		return
+	}
+	boot := evidence.read_boot(log, result.pcr_mask, result.pcr_values)
+	check(boot.problem == "", "the event log can be replayed")
+	check(boot.unexplained & 0xff == 0, "the firmware's registers (0 to 7) replay to the quoted values")
+	check(boot.mismatched == 0, "every event read from the log agrees with its digest")
+	if os.exists("/sys/firmware/efi") {
+		check(boot.secure_boot != nil, "the log says, in a register that replays, whether Secure Boot is on")
+	} else {
+		note("not booted through UEFI, so there is no Secure Boot state to look for")
+	}
+
+	b = strings.builder_make()
+	strings.write_byte(&b, '{')
+	evidence.write_boot(&b, boot)
+	strings.write_byte(&b, '}')
+	saved["boot.json"] = strings.to_string(b)
+	note("registers replayed: %v", registers(boot.replayed))
+	note("registers not explained by the log: %v", registers(boot.unexplained))
+	if secure_boot, known := boot.secure_boot.?; known {
+		note("secure boot: %v", secure_boot)
+	}
+	for authority in boot.authorities {
+		note("authority: %s %s", authority.variable, authority.key)
+	}
+	for application in boot.boot_applications {
+		note("boot application: %s %s", application.digest, application.claimed_path)
+	}
+	if cmdline, known := boot.kernel_cmdline.?; known {
+		note("kernel command line: %s", cmdline)
+	}
+
+	// Which kinds of event there are, for working out what else is worth
+	// reading on machines like this one.
+	counts: map[[2]u32]int
+	for event in events {
+		counts[{event.pcr, event.type}] += 1
+	}
+	kinds := make([dynamic][2]u32)
+	for kind in counts {
+		append(&kinds, kind)
+	}
+	slice.sort_by(kinds[:], proc(a, b: [2]u32) -> bool {
+		return a[0] < b[0] || (a[0] == b[0] && a[1] < b[1])
+	})
+	for kind in kinds {
+		note("events: register %d, type 0x%08x: %d", kind[0], kind[1], counts[kind])
+	}
+}
+
+registers :: proc(mask: u32) -> []int {
+	list := make([dynamic]int)
+	for index in 0 ..< 32 {
+		if mask >> uint(index) & 1 != 0 {
+			append(&list, index)
+		}
+	}
+	return list[:]
+}
+
+save :: proc(directory: string) {
+	if err := os.make_directory(directory, {.Read_User, .Write_User, .Execute_User}); err != nil {
+		fmt.eprintfln("lac-hwcheck: cannot make %s (it must not exist yet): %v", directory, err)
+		failed = true
+		return
+	}
+	names := make([dynamic]string)
+	for name in saved {
+		append(&names, name)
+	}
+	slice.sort(names[:])
+	for name in names {
+		path := strings.concatenate({directory, "/", name})
+		if err := os.write_entire_file(path, saved[name], {.Read_User, .Write_User}); err != nil {
+			fmt.eprintfln("lac-hwcheck: cannot write %s: %v", path, err)
+			failed = true
+		}
+	}
+	fmt.eprintfln("lac-hwcheck: saved %d files in %s.", len(names), directory)
+	fmt.eprintln("lac-hwcheck: they identify this machine (its TPM's key, its firmware and what it booted);")
+	fmt.eprintln("lac-hwcheck: share them only with people you would tell that to.")
+}

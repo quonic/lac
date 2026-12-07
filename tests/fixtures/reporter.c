@@ -9,6 +9,7 @@
  *
  *   report <after> <nonce> <file>   store lac_report()'s reply in <file>
  *   attest <nonce> <file>           store lac_attest()'s reply in <file>
+ *   eventlog <offset> <file>        store lac_event_log()'s reply in <file>
  *
  * answering each with "ok <bytes>" or "failed <errno name>".
  *
@@ -46,7 +47,7 @@ static void answer(long n, const char *file)
 int main(int argc, char **argv)
 {
 	char line[512], nonce[128], file[256];
-	uint64_t session = 0, after;
+	uint64_t session = 0, after, offset;
 	int err;
 
 	if (argc != 2 && !(argc == 3 && !strcmp(argv[2], "unregistered"))) {
@@ -66,6 +67,8 @@ int main(int argc, char **argv)
 			answer(lac_report(argv[1], after, nonce, reply, sizeof(reply)), file);
 		else if (sscanf(line, "attest %127s %255s", nonce, file) == 2)
 			answer(lac_attest(argv[1], nonce, reply, sizeof(reply)), file);
+		else if (sscanf(line, "eventlog %" SCNu64 " %255s", &offset, file) == 2)
+			answer(lac_event_log(argv[1], offset, reply, sizeof(reply)), file);
 		else
 			printf("failed to understand\n");
 	}

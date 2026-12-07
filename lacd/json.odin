@@ -3,27 +3,10 @@ package main
 
 import "core:strings"
 
-// Writes `text` as a JSON string. Process names and file paths are chosen
-// freely by whoever made them, so they are treated as untrusted bytes:
-// anything outside printable ASCII becomes \u00XX. Stops at the first NUL.
-write_json_string :: proc(b: ^strings.Builder, text: []u8) {
-	hex := "0123456789abcdef"
+import "../evidence"
 
-	strings.write_byte(b, '"')
-	for ch in text {
-		if ch == 0 {
-			break
-		}
-		if ch < 0x20 || ch > 0x7e || ch == '"' || ch == '\\' {
-			strings.write_string(b, "\\u00")
-			strings.write_byte(b, hex[ch >> 4])
-			strings.write_byte(b, hex[ch & 0xf])
-		} else {
-			strings.write_byte(b, ch)
-		}
-	}
-	strings.write_byte(b, '"')
-}
+// Writes `text` as a JSON string; see evidence.write_json_string.
+write_json_string :: evidence.write_json_string
 
 // As write_json_string, but an empty string is written as null.
 write_json_string_or_null :: proc(b: ^strings.Builder, text: string) {

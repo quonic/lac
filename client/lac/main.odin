@@ -8,6 +8,7 @@ package main
 //   lac run [--require] [--] <command> [<argument>...]
 //   lac report <after> <nonce>
 //   lac attest <nonce>
+//   lac eventlog
 //
 // "run" registers and then turns into the command. Registration carries
 // over to everything a process starts, so the command and all that comes of
@@ -18,6 +19,7 @@ package main
 //
 // "report" and "attest" print what lac_report() and lac_attest() return, and
 // are for a process of the session to run; under Wine, the game itself can.
+// "eventlog" prints every piece lac_event_log() returns, one per line.
 //
 // lacd is looked for at $LAC_SOCKET, or at /run/lac/lacd.sock.
 //
@@ -69,6 +71,11 @@ main :: proc() {
 		}
 		// A slow TPM takes its time.
 		fetch(10, "attest ", string(args[2]))
+	case "eventlog":
+		if len(args) != 2 {
+			usage()
+		}
+		fetch_event_log()
 	case:
 		usage()
 	}
@@ -78,6 +85,7 @@ usage :: proc() -> ! {
 	complain("usage: lac run [--require] [--] <command> [<argument>...]\n")
 	complain("       lac report <after> <nonce>\n")
 	complain("       lac attest <nonce>\n")
+	complain("       lac eventlog\n")
 	linux.exit(2)
 }
 
@@ -187,6 +195,84 @@ fetch :: proc(timeout_seconds: int, parts: ..string) -> ! {
 		complain("lac: ", problem, "\n")
 		linux.exit(1)
 	}
+	print_reply(reply)
+	linux.exit(0)
+}
+
+// Prints every piece of the event log, in order, each as lacd sent it.
+fetch_event_log :: proc() -> ! {
+	offset := 0
+	for {
+		digits: [20]u8
+		reply, problem := transact(2, "eventlog ", format_decimal(digits[:], offset))
+		if problem != "" {
+			complain("lac: ", problem, "\n")
+			linux.exit(1)
+		}
+		size, has_size := number_field(reply, `"size":`)
+		hex_length := string_field_length(reply, `"data":"`)
+		if !has_size || hex_length <= 0 || hex_length % 2 != 0 {
+			complain("lac: lacd gave no usable answer\n")
+			linux.exit(1)
+		}
+		print_reply(reply)
+		offset += hex_length / 2
+		if offset >= size {
+			linux.exit(0)
+		}
+	}
+}
+
+// The decimal number after `name` in `reply`.
+number_field :: proc(reply, name: string) -> (value: int, found: bool) {
+	at := index(reply, name)
+	if at < 0 {
+		return 0, false
+	}
+	for ch in transmute([]u8)reply[at + len(name):] {
+		if ch < '0' || ch > '9' || value > 1 << 40 {
+			break
+		}
+		value = value * 10 + int(ch - '0')
+		found = true
+	}
+	return
+}
+
+// How long the string that starts after `name` in `reply` is.
+string_field_length :: proc(reply, name: string) -> int {
+	at := index(reply, name)
+	if at < 0 {
+		return -1
+	}
+	rest := reply[at + len(name):]
+	return index_byte(rest, '"')
+}
+
+index :: proc(text, part: string) -> int {
+	for i in 0 ..= len(text) - len(part) {
+		if text[i:i + len(part)] == part {
+			return i
+		}
+	}
+	return -1
+}
+
+format_decimal :: proc(buffer: []u8, value: int) -> string {
+	value := value
+	i := len(buffer)
+	for {
+		i -= 1
+		buffer[i] = u8('0' + value % 10)
+		value /= 10
+		if value == 0 {
+			break
+		}
+	}
+	return string(buffer[i:])
+}
+
+print_reply :: proc(reply: string) {
 	for written := 0; written < len(reply); {
 		n, errno := linux.write(linux.STDOUT_FILENO, transmute([]u8)reply[written:])
 		if errno == .EINTR {
@@ -198,7 +284,6 @@ fetch :: proc(timeout_seconds: int, parts: ..string) -> ! {
 		}
 		written += n
 	}
-	linux.exit(0)
 }
 
 run :: proc(args: []cstring) -> ! {

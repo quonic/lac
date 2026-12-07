@@ -1,0 +1,406 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package evidence
+
+import "core:crypto/hash"
+import "core:strings"
+import "core:testing"
+
+// What SeaBIOS logs when QEMU boots with a software TPM, and the register
+// values the guest read afterwards. Register 10 has values from the kernel's
+// file measurement, which are not in this log.
+@(private = "file")
+SEABIOS_LOG :: #load("testdata/seabios.log")
+@(private = "file")
+SEABIOS_PCRS :: #load("testdata/seabios.pcrs", string)
+
+@(private = "file")
+ALL_REGISTERS :: u32(1) << PCR_COUNT - 1
+
+@(private = "file")
+seabios_values :: proc() -> []Digest {
+	values := make([]Digest, PCR_COUNT, context.temp_allocator)
+	text := SEABIOS_PCRS
+	i := 0
+	for line in strings.split_lines_iterator(&text) {
+		assert(from_hex(line, values[i][:]))
+		i += 1
+	}
+	assert(i == PCR_COUNT)
+	return values
+}
+
+@(test)
+the_seabios_log_replays :: proc(t: ^testing.T) {
+	boot := read_boot(SEABIOS_LOG, ALL_REGISTERS, seabios_values(), context.temp_allocator)
+	testing.expect_value(t, boot.problem, "")
+	testing.expect(t, boot.events > 0)
+	// SeaBIOS measures into the first eight.
+	testing.expect_value(t, boot.replayed & 0xff, u32(0xff))
+	testing.expect_value(t, boot.unexplained, u32(1) << 10)
+	testing.expect_value(t, boot.mismatched, 0)
+	_, known := boot.secure_boot.?
+	testing.expect(t, !known)
+}
+
+@(test)
+a_register_not_quoted_is_not_replayed :: proc(t: ^testing.T) {
+	values := seabios_values()
+	// Register 4 left out of the quote.
+	mask := ALL_REGISTERS &~ (1 << 4)
+	quoted := make([dynamic]Digest, context.temp_allocator)
+	for index in 0 ..< PCR_COUNT {
+		if index != 4 {
+			append(&quoted, values[index])
+		}
+	}
+	boot := read_boot(SEABIOS_LOG, mask, quoted[:], context.temp_allocator)
+	testing.expect_value(t, boot.replayed & (1 << 4), u32(0))
+	testing.expect(t, boot.unexplained & (1 << 4) != 0)
+	testing.expect_value(t, boot.replayed & 0xef, u32(0xef))
+}
+
+@(test)
+a_changed_digest_leaves_its_register_unexplained :: proc(t: ^testing.T) {
+	log := make([]u8, len(SEABIOS_LOG), context.temp_allocator)
+	copy(log, SEABIOS_LOG)
+	events, problem := parse_event_log(log, context.temp_allocator)
+	testing.expect_value(t, problem, "")
+	// Change one byte of the SHA-256 digest of the first event in register 4.
+	for &event in events {
+		if event.pcr == 4 && event.type != EV_NO_ACTION {
+			offset := find_digest(log, event.sha256)
+			testing.expect(t, offset >= 0)
+			log[offset] ~= 1
+			break
+		}
+	}
+	boot := read_boot(log, ALL_REGISTERS, seabios_values(), context.temp_allocator)
+	testing.expect(t, boot.unexplained & (1 << 4) != 0)
+	testing.expect_value(t, boot.replayed & (1 << 4), u32(0))
+}
+
+@(test)
+every_cut_off_log_is_read_without_harm :: proc(t: ^testing.T) {
+	whole := SEABIOS_LOG
+	complete, _ := parse_event_log(whole, context.temp_allocator)
+	for length in 0 ..< len(whole) {
+		events, problem := parse_event_log(whole[:length], context.temp_allocator)
+		testing.expect(t, problem != "" || len(events) < len(complete))
+		read_boot(whole[:length], ALL_REGISTERS, seabios_values(), context.temp_allocator)
+	}
+}
+
+@(test)
+not_a_log_is_a_problem :: proc(t: ^testing.T) {
+	boot := read_boot(transmute([]u8)string("hello"), ALL_REGISTERS, seabios_values(), context.temp_allocator)
+	testing.expect_value(t, boot.problem, "not a crypto-agile event log")
+	boot = read_boot(nil, ALL_REGISTERS, seabios_values(), context.temp_allocator)
+	testing.expect(t, boot.problem != "")
+}
+
+// A log as a UEFI machine booting shim, GRUB and Linux would write it, with
+// the values it replays to.
+@(private = "file")
+Uefi_Log :: struct {
+	log:         [dynamic]u8,
+	certificate: []u8,
+	values:      []Digest,
+	// Where each event starts in the log.
+	starts:      [dynamic]int,
+}
+
+@(private = "file")
+DB_CERTIFICATE := [?]u8{0x30, 0x82, 0x00, 0x05, 1, 2, 3, 4, 5}
+@(private = "file")
+SHIM_CERTIFICATE := [?]u8{0x30, 0x82, 0x00, 0x03, 9, 8, 7}
+@(private = "file")
+SHIM_LOCK_GUID :: [16]u8{0x50, 0xab, 0x5d, 0x60, 0x46, 0xe0, 0x00, 0x43, 0xab, 0xb6, 0x3d, 0xd8, 0x10, 0xdd, 0x8b, 0x23}
+@(private = "file")
+CMDLINE :: "BOOT_IMAGE=/vmlinuz root=/dev/sda1 ro"
+
+@(private = "file")
+make_uefi_log :: proc(locality: u8 = 0) -> (u: Uefi_Log) {
+	u.log = make([dynamic]u8, context.temp_allocator)
+	u.starts = make([dynamic]int, context.temp_allocator)
+	u.certificate = DB_CERTIFICATE[:]
+	add_header(&u.log)
+	if locality != 0 {
+		data := make([dynamic]u8, context.temp_allocator)
+		append(&data, "StartupLocality\x00")
+		append(&data, locality)
+		add_event(&u, 0, EV_NO_ACTION, data[:], {})
+	}
+	add_event(&u, 0, 0x8, transmute([]u8)string("firmware"))
+
+	secure_boot := variable(EFI_GLOBAL_VARIABLE, "SecureBoot", {1})
+	add_event(&u, 7, EV_EFI_VARIABLE_DRIVER_CONFIG, secure_boot)
+	db := variable(EFI_IMAGE_SECURITY_DATABASE, "db", signature_list(EFI_CERT_X509, DB_CERTIFICATE[:]))
+	add_event(&u, 7, EV_EFI_VARIABLE_DRIVER_CONFIG, db)
+	add_event(&u, 7, EV_SEPARATOR, {0, 0, 0, 0})
+
+	owner_and_certificate := make([dynamic]u8, context.temp_allocator)
+	append(&owner_and_certificate, ..make([]u8, 16, context.temp_allocator))
+	append(&owner_and_certificate, ..DB_CERTIFICATE[:])
+	add_event(&u, 7, EV_EFI_VARIABLE_AUTHORITY, variable(EFI_IMAGE_SECURITY_DATABASE, "db", owner_and_certificate[:]))
+	add_event(&u, 7, EV_EFI_VARIABLE_AUTHORITY, variable(SHIM_LOCK_GUID, "Shim", SHIM_CERTIFICATE[:]))
+
+	shim_digest: Digest = 0x11
+	add_event(&u, 4, EV_EFI_BOOT_SERVICES_APPLICATION, image_load_event("\\EFI\\fedora\\shimx64.efi"), shim_digest)
+
+	description := strings.concatenate({"kernel_cmdline: ", CMDLINE, "\x00"}, context.temp_allocator)
+	cmdline_digest: Digest
+	hash.hash_string_to_buffer(.SHA256, CMDLINE, cmdline_digest[:])
+	add_event(&u, 8, EV_IPL, transmute([]u8)description, cmdline_digest)
+
+	mok_digest: Digest = 0x22
+	add_event(&u, 14, EV_IPL, transmute([]u8)string("MokList\x00"), mok_digest)
+
+	events, problem := parse_event_log(u.log[:], context.temp_allocator)
+	assert(problem == "")
+	replay, _ := replay_event_log(events)
+	u.values = make([]Digest, PCR_COUNT, context.temp_allocator)
+	copy(u.values, replay.values[:])
+	return
+}
+
+@(test)
+what_a_uefi_log_says_is_read :: proc(t: ^testing.T) {
+	u := make_uefi_log()
+	boot := read_boot(u.log[:], ALL_REGISTERS, u.values, context.temp_allocator)
+	testing.expect_value(t, boot.problem, "")
+	testing.expect_value(t, boot.replayed, u32(1 << 0 | 1 << 4 | 1 << 7 | 1 << 8 | 1 << 14))
+	testing.expect_value(t, boot.unexplained, u32(0))
+	testing.expect_value(t, boot.mismatched, 0)
+
+	secure_boot, known := boot.secure_boot.?
+	testing.expect(t, known && secure_boot)
+	db, has_db := boot.db.?
+	testing.expect(t, has_db && len(db) == 1)
+	certificate := certificate_name(DB_CERTIFICATE[:], context.temp_allocator)
+	if has_db && len(db) == 1 {
+		testing.expect_value(t, db[0], certificate)
+	}
+	_, has_pk := boot.pk.?
+	testing.expect(t, !has_pk)
+
+	testing.expect_value(t, len(boot.authorities), 2)
+	if len(boot.authorities) == 2 {
+		testing.expect_value(t, boot.authorities[0].variable, "db")
+		testing.expect_value(t, boot.authorities[0].key, certificate)
+		testing.expect_value(t, boot.authorities[1].variable, "Shim")
+		testing.expect_value(t, boot.authorities[1].key, certificate_name(SHIM_CERTIFICATE[:], context.temp_allocator))
+	}
+
+	testing.expect_value(t, len(boot.boot_applications), 1)
+	if len(boot.boot_applications) == 1 {
+		testing.expect_value(t, boot.boot_applications[0].claimed_path, "\\EFI\\fedora\\shimx64.efi")
+		testing.expect_value(t, boot.boot_applications[0].digest, strings.repeat("11", 32, context.temp_allocator))
+	}
+	cmdline, has_cmdline := boot.kernel_cmdline.?
+	testing.expect(t, has_cmdline)
+	testing.expect_value(t, cmdline, CMDLINE)
+	testing.expect_value(t, boot.shim_variables["MokList"], strings.repeat("22", 32, context.temp_allocator))
+
+	b := strings.builder_make(context.temp_allocator)
+	write_boot(&b, boot)
+	verdict := strings.to_string(b)
+	testing.expect(t, strings.contains(verdict, `"secure_boot":true`))
+	testing.expect(t, strings.contains(verdict, `"replayed":[0,4,7,8,14]`))
+	testing.expect(t, strings.contains(verdict, `"kernel_cmdline":"BOOT_IMAGE=/vmlinuz root=/dev/sda1 ro"`))
+	testing.expect(t, strings.contains(verdict, `"shim_variables":{"MokList":"2222`))
+}
+
+@(test)
+data_that_does_not_match_its_digest_is_left_out :: proc(t: ^testing.T) {
+	u := make_uefi_log()
+	// The SecureBoot variable's value, in the second event, says 0 instead
+	// of 1; its digest still says 1, so the register still replays.
+	start := u.starts[1]
+	assert(u.log[start + 4] == EV_EFI_VARIABLE_DRIVER_CONFIG & 0xff)
+	value := len(u.log[:start]) + event_length(u.log[start:]) - 1
+	assert(u.log[value] == 1)
+	u.log[value] = 0
+
+	boot := read_boot(u.log[:], ALL_REGISTERS, u.values, context.temp_allocator)
+	testing.expect(t, boot.replayed & (1 << 7) != 0)
+	testing.expect_value(t, boot.mismatched, 1)
+	_, known := boot.secure_boot.?
+	testing.expect(t, !known)
+}
+
+@(test)
+nothing_is_taken_from_a_register_that_does_not_replay :: proc(t: ^testing.T) {
+	u := make_uefi_log()
+	u.values[7][0] ~= 1
+	boot := read_boot(u.log[:], ALL_REGISTERS, u.values, context.temp_allocator)
+	testing.expect_value(t, boot.unexplained, u32(1 << 7))
+	_, known := boot.secure_boot.?
+	testing.expect(t, !known)
+	testing.expect_value(t, len(boot.authorities), 0)
+	_, has_cmdline := boot.kernel_cmdline.?
+	testing.expect(t, has_cmdline)
+}
+
+@(test)
+the_startup_locality_sets_where_register_0_starts :: proc(t: ^testing.T) {
+	u := make_uefi_log(locality = 3)
+	events, _ := parse_event_log(u.log[:], context.temp_allocator)
+	replay, _ := replay_event_log(events)
+
+	start: Digest
+	start[DIGEST_SIZE - 1] = 3
+	firmware: Digest
+	hash.hash_string_to_buffer(.SHA256, "firmware", firmware[:])
+	expected: Digest
+	ctx: hash.Context
+	hash.init(&ctx, .SHA256)
+	hash.update(&ctx, start[:])
+	hash.update(&ctx, firmware[:])
+	hash.final(&ctx, expected[:])
+	testing.expect_value(t, replay.values[0], expected)
+}
+
+@(test)
+pieces_put_the_log_back_together :: proc(t: ^testing.T) {
+	log := make([]u8, 2 * EVENT_LOG_PIECE + 123, context.temp_allocator)
+	for i in 0 ..< len(log) {
+		log[i] = u8(i * 7)
+	}
+	digest: Digest
+	hash.hash_bytes_to_buffer(.SHA256, log, digest[:])
+	pieces: [3]string
+	for i in 0 ..< 3 {
+		b := strings.builder_make(context.temp_allocator)
+		testing.expect(t, write_event_log_piece(&b, log, digest, i * EVENT_LOG_PIECE))
+		pieces[i] = strings.to_string(b)
+		testing.expect(t, len(pieces[i]) < 65536)
+	}
+
+	all := strings.concatenate(pieces[:], context.temp_allocator)
+	assembled, problem := assemble_event_log(all, context.temp_allocator)
+	testing.expect_value(t, problem, "")
+	testing.expect(t, string(assembled) == string(log))
+
+	_, problem = assemble_event_log(strings.concatenate({pieces[0], pieces[2]}, context.temp_allocator), context.temp_allocator)
+	testing.expect_value(t, problem, "pieces missing or out of order")
+	_, problem = assemble_event_log(strings.concatenate({pieces[1], pieces[0], pieces[2]}, context.temp_allocator), context.temp_allocator)
+	testing.expect_value(t, problem, "pieces missing or out of order")
+	_, problem = assemble_event_log(strings.concatenate({pieces[0], pieces[1]}, context.temp_allocator), context.temp_allocator)
+	testing.expect_value(t, problem, "pieces missing or out of order")
+
+	// Data changed in transit.
+	changed, _ := strings.replace(all, `"data":"00`, `"data":"01`, 1, context.temp_allocator)
+	_, problem = assemble_event_log(changed, context.temp_allocator)
+	testing.expect_value(t, problem, "does not match its digest")
+
+	b := strings.builder_make(context.temp_allocator)
+	testing.expect(t, !write_event_log_piece(&b, log, digest, len(log) + 1))
+}
+
+@(private = "file")
+put_le :: proc(b: ^[dynamic]u8, value: u64, size: int) {
+	for i in 0 ..< size {
+		append(b, u8(value >> (8 * uint(i))))
+	}
+}
+
+// The header of a log with SHA-1 and SHA-256 digests.
+@(private = "file")
+add_header :: proc(log: ^[dynamic]u8) {
+	spec := make([dynamic]u8, context.temp_allocator)
+	append(&spec, "Spec ID Event03\x00")
+	put_le(&spec, 0, 4)
+	append(&spec, 0, 2, 0, 2) // version 2.0, errata 0, 64-bit
+	put_le(&spec, 2, 4)
+	put_le(&spec, 0x0004, 2)
+	put_le(&spec, 20, 2)
+	put_le(&spec, u64(TPM_ALG_SHA256), 2)
+	put_le(&spec, 32, 2)
+	append(&spec, 0)
+
+	put_le(log, 0, 4)
+	put_le(log, EV_NO_ACTION, 4)
+	append(log, ..make([]u8, 20, context.temp_allocator))
+	put_le(log, u64(len(spec)), 4)
+	append(log, ..spec[:])
+}
+
+// Adds an event whose SHA-256 digest is `digest`, or that of its data.
+@(private = "file")
+add_event :: proc(u: ^Uefi_Log, pcr: u32, type: u32, data: []u8, digest: Maybe(Digest) = nil) {
+	sha256, given := digest.?
+	if !given {
+		hash.hash_bytes_to_buffer(.SHA256, data, sha256[:])
+	}
+	append(&u.starts, len(u.log))
+	put_le(&u.log, u64(pcr), 4)
+	put_le(&u.log, u64(type), 4)
+	put_le(&u.log, 2, 4)
+	put_le(&u.log, 0x0004, 2)
+	append(&u.log, ..make([]u8, 20, context.temp_allocator))
+	put_le(&u.log, u64(TPM_ALG_SHA256), 2)
+	append(&u.log, ..sha256[:])
+	put_le(&u.log, u64(len(data)), 4)
+	append(&u.log, ..data)
+}
+
+// The length of the event that starts `data`, as add_event writes it.
+@(private = "file")
+event_length :: proc(data: []u8) -> int {
+	header := 4 + 4 + 4 + 2 + 20 + 2 + 32
+	return header + 4 + int(read_u32le(data[header:]))
+}
+
+@(private = "file")
+variable :: proc(guid: [16]u8, name: string, value: []u8) -> []u8 {
+	guid := guid
+	b := make([dynamic]u8, context.temp_allocator)
+	append(&b, ..guid[:])
+	put_le(&b, u64(len(name)), 8)
+	put_le(&b, u64(len(value)), 8)
+	for ch in transmute([]u8)name {
+		append(&b, ch, 0)
+	}
+	append(&b, ..value)
+	return b[:]
+}
+
+@(private = "file")
+signature_list :: proc(type: [16]u8, signature: []u8) -> []u8 {
+	type := type
+	b := make([dynamic]u8, context.temp_allocator)
+	append(&b, ..type[:])
+	put_le(&b, u64(28 + 16 + len(signature)), 4)
+	put_le(&b, 0, 4)
+	put_le(&b, u64(16 + len(signature)), 4)
+	append(&b, ..make([]u8, 16, context.temp_allocator))
+	append(&b, ..signature)
+	return b[:]
+}
+
+// A UEFI_IMAGE_LOAD_EVENT whose device path is a file path.
+@(private = "file")
+image_load_event :: proc(path: string) -> []u8 {
+	node := make([dynamic]u8, context.temp_allocator)
+	append(&node, 0x04, 0x04)
+	put_le(&node, u64(4 + 2 * len(path) + 2), 2)
+	for ch in transmute([]u8)path {
+		append(&node, ch, 0)
+	}
+	append(&node, 0, 0)
+	append(&node, 0x7f, 0xff, 4, 0)
+
+	b := make([dynamic]u8, context.temp_allocator)
+	put_le(&b, 0x1000, 8)
+	put_le(&b, 0x2000, 8)
+	put_le(&b, 0, 8)
+	put_le(&b, u64(len(node)), 8)
+	append(&b, ..node[:])
+	return b[:]
+}
+
+@(private = "file")
+find_digest :: proc(log: []u8, digest: Digest) -> int {
+	digest := digest
+	return strings.index(string(log), string(digest[:]))
+}

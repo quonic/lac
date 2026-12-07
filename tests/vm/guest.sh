@@ -521,6 +521,46 @@ if [ -e /dev/tpmrm0 ]; then
 	ask attest "$nonce" "$work/attestation" || not_ok "fixture: second attest ($asked)"
 	check "the TPM's key is the same the next time" \
 		attested --nonce "$nonce" --key "$key" --ak "$ak" <"$work/attestation"
+
+	# --- The event log, replayed against the quote ---
+	firmware_log=/sys/kernel/security/tpm0/binary_bios_measurements
+	if [ -e "$firmware_log" ]; then
+		check "a game fetches the TPM event log" ask eventlog 0 "$work/eventlog.0"
+		check "and it is the firmware's, whole" \
+			[ "$(field sha256 "$work/eventlog.0")" = "$(sha256 "$firmware_log")" ]
+		size=$(sed -n 's/.*"size":\([0-9]*\).*/\1/p' "$work/eventlog.0")
+		ask eventlog $((size + 1)) "$work/eventlog.bad"
+		check "lacd refuses a piece past the end" [ "$asked" = "failed EINVAL" ]
+		LAC_SOCKET=$socket "$build/lac" run -- "$build/lac" eventlog >"$work/eventlog" 2>"$work/eventlog.err"
+		check "lac eventlog prints every piece ($(cat "$work/eventlog.err"))" \
+			[ "$(grep -c '"type":"event_log"' "$work/eventlog")" -ge 1 ]
+		check "the event log replays against the quote" \
+			attested --nonce "$nonce" --key "$key" --event-log "$work/eventlog" <"$work/attestation"
+		check "and explains the firmware's registers" \
+			grep -q '"boot":{"events":[0-9]*,"mismatched":0,"replayed":\[0,1,2,3,4,5,6,7[],]' "$work/verdict"
+		unexplained=$(sed -n 's/.*"unexplained":\[\([0-9,]*\)\].*/\1/p' "$work/verdict")
+		check "and none of them is unexplained (unexplained: $unexplained)" \
+			eval '! echo ",$unexplained," | grep -q ",[0-7],"'
+		# One hex digit of the log changed in transit.
+		line=$(head -n 1 "$work/eventlog")
+		data=${line#*'"data":"'}
+		digit=0
+		[ "${data:200:1}" = 0 ] && digit=1
+		{
+			printf '%s%s%s\n' "${line%"$data"}" "${data:0:200}" "$digit${data:201}"
+			tail -n +2 "$work/eventlog"
+		} >"$work/eventlog.changed"
+		check "a changed event log is noticed, and the attestation stays valid" \
+			eval 'attested --nonce "$nonce" --key "$key" --event-log "$work/eventlog.changed" <"$work/attestation" &&
+				grep -q "\"boot\":{\"problem\":\"does not match its digest\"}" "$work/verdict"'
+	else
+		echo "skipped - the TPM event log (the guest's firmware wrote none)"
+	fi
+
+	"$build/lac-hwcheck" --save "$work/hwcheck" >"$work/hwcheck.out" 2>&1
+	check "lac-hwcheck passes on this TPM" [ $? -eq 0 ]
+	check "and saves what it found" [ -s "$work/hwcheck/attestation.json" ]
+	sed -n '/^not ok/p; /^# registers/p; /^# event log/p' "$work/hwcheck.out"
 else
 	echo "skipped - TPM attestation (the guest has no TPM; install swtpm)"
 fi
@@ -799,6 +839,13 @@ else
 		"$lac" run -- "$lac" attest "$nonce" >"$work/confined.attestation" 2>"$work/confined.attest.err"
 		"$build/lac-verify" attest --nonce "$nonce" --key "$key" <"$work/confined.attestation" >"$work/verdict"
 		check "in its domain: the TPM vouches for lacd's key" [ $? -eq 0 ]
+		if [ -e /sys/kernel/security/tpm0/binary_bios_measurements ]; then
+			"$lac" run -- "$lac" eventlog >"$work/confined.eventlog" 2>"$work/confined.eventlog.err"
+			"$build/lac-verify" attest --nonce "$nonce" --key "$key" --event-log "$work/confined.eventlog" \
+				<"$work/confined.attestation" >"$work/verdict"
+			check "in its domain: lacd reads the TPM event log ($(cat "$work/confined.eventlog.err"))" \
+				grep -q '"replayed":\[0,' "$work/verdict"
+		fi
 	fi
 	check "in its domain: lacd's test of its own hooks passes" \
 		wait_for '"type":"heartbeat","count":3,.*"hooks_silent":\[\],.*"links_lost":\[\],"processes_checked":true,"modules_checked":true,"mismatches":0}' "$confined"

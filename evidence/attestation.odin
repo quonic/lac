@@ -145,8 +145,10 @@ Attestation :: struct {
 	restart_count:    u32,
 	firmware_version: u64,
 	pcr_mask:         u32,
-	// The covered registers' values in hex, lowest register first.
+	// The covered registers' values in hex, lowest register first, and
+	// the same as bytes.
 	pcrs:             []string,
+	pcr_values:       []Digest,
 }
 
 @(private)
@@ -258,5 +260,6 @@ verify_attestation :: proc(
 	result.firmware_version = quote.firmware_version
 	result.pcr_mask = quote.pcr_mask
 	result.pcrs = record.pcrs
+	result.pcr_values = values
 	return
 }
