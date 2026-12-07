@@ -42,6 +42,8 @@ platform_record :: proc() -> string {
 	write_tainted_modules(&b)
 	strings.write_string(&b, `,"tpm_version":`)
 	write_number(&b, "/sys/class/tpm/tpm0/tpm_version_major")
+	strings.write_string(&b, `,"iommu":`)
+	write_iommu(&b)
 
 	// Keys the firmware trusts to start a boot loader, and keys the shim
 	// boot loader trusts on top of those, which the machine's owner can add

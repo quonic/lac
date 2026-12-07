@@ -7,11 +7,18 @@ package main
 // remembers, between calls, the key, the last record number and the chain
 // value it printed, and hands them back the next time.
 //
-//   lac-verify report --nonce N [--after A] [--key K] [--chain C] < report
+//   lac-verify report --nonce N [--after A] [--key K] [--chain C]
+//                     [--require R,...] < report
 //   lac-verify attest --nonce N --key K [--ak A] < attestation
 //
 // It prints one line of JSON saying whether the input is valid, followed for
 // a valid report by the records it carried. Exit status 0 means valid.
+//
+// --require names what the machine must show besides a valid report; see
+// evidence/requirements.odin. The first line then also lists, as "unmet",
+// the ones this report shows unmet, and if there are any the exit status is
+// 3. The report is still valid, and its key and chain are still the ones to
+// pass next time.
 
 import "core:fmt"
 import "core:os"
@@ -58,10 +65,23 @@ main :: proc() {
 		}
 		expected.key, _ = take_option(&options, "key")
 		expected.chain, _ = take_option(&options, "chain")
+		required: evidence.Requirements
+		require_text, has_require := take_option(&options, "require")
+		if has_require {
+			ok: bool
+			if required, ok = evidence.parse_requirements(require_text); !ok {
+				usage()
+			}
+		}
 		if len(options) != 0 {
 			usage()
 		}
-		valid = print_report(evidence.verify_report(string(input), expected))
+		report := evidence.verify_report(string(input), expected)
+		unmet := evidence.unmet_requirements(report, required) if report.valid else {}
+		valid = print_report(report, unmet if has_require else nil)
+		if valid && unmet != {} {
+			os.exit(3)
+		}
 	} else {
 		expected := evidence.Attestation_Expectation {
 			nonce = nonce,
@@ -83,16 +103,30 @@ take_option :: proc(options: ^map[string]string, name: string) -> (value: string
 	return
 }
 
-print_report :: proc(report: evidence.Report) -> bool {
+// `unmet` is nil if nothing was required.
+print_report :: proc(report: evidence.Report, unmet: Maybe(evidence.Requirements)) -> bool {
 	if !report.valid {
 		fmt.printfln(`{{"valid":false,"problem":"%s"}}`, report.problem)
 		return false
 	}
-	fmt.printfln(
-		`{{"valid":true,"session":%d,"first":%d,"last":%d,"latest":%d,"lost":%d,"continuous":%v,"key":"%s","chain":"%s"}}`,
+	b := strings.builder_make()
+	fmt.sbprintf(
+		&b,
+		`{{"valid":true,"session":%d,"first":%d,"last":%d,"latest":%d,"lost":%d,"continuous":%v,"key":"%s","chain":"%s"`,
 		report.session, report.first, report.last, report.latest, report.lost, report.continuous,
 		report.key, report.chain,
 	)
+	if unmet, required := unmet.?; required {
+		strings.write_string(&b, `,"unmet":[`)
+		next := 0
+		for requirement in unmet {
+			fmt.sbprintf(&b, `%s"%s"`, "," if next > 0 else "", evidence.REQUIREMENT_NAMES[requirement])
+			next += 1
+		}
+		strings.write_byte(&b, ']')
+	}
+	strings.write_byte(&b, '}')
+	fmt.println(strings.to_string(b))
 	for record in report.records {
 		fmt.println(record)
 	}
@@ -138,7 +172,8 @@ parse_decimal :: proc(text: string) -> (value: u64, ok: bool) {
 }
 
 usage :: proc() -> ! {
-	fmt.eprintln("usage: lac-verify report --nonce <nonce> [--after <number>] [--key <key>] [--chain <chain>] < report")
+	fmt.eprintln("usage: lac-verify report --nonce <nonce> [--after <number>] [--key <key>] [--chain <chain>]")
+	fmt.eprintln("                         [--require iommu] < report")
 	fmt.eprintln("       lac-verify attest --nonce <nonce> --key <key> [--ak <tpm key>] < attestation")
 	os.exit(2)
 }

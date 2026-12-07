@@ -37,6 +37,7 @@ mkdir -p build
 
 run=(--run)
 [ -n "${LAC_KERNEL:-}" ] && run+=("$LAC_KERNEL")
+qemu_opts=()
 
 # A TPM that starts out empty each time and is discarded afterwards.
 tpm=$(mktemp -d)
@@ -58,7 +59,7 @@ if command -v swtpm >/dev/null; then
 		# The minimal machine type virtme-ng prefers does not describe a
 		# TPM to the guest.
 		run+=(--disable-microvm)
-		run+=("--qemu-opts=-chardev socket,id=chrtpm,path=$tpm/ctrl -tpmdev emulator,id=tpm0,chardev=chrtpm -device tpm-tis,tpmdev=tpm0")
+		qemu_opts+=("-chardev socket,id=chrtpm,path=$tpm/ctrl -tpmdev emulator,id=tpm0,chardev=chrtpm -device tpm-tis,tpmdev=tpm0")
 	else
 		echo "vmtest: swtpm did not start; running without a TPM" >&2
 	fi
@@ -72,6 +73,11 @@ if [ "$mode" = service ]; then
 		--append systemd.unit=multi-user.target)
 	script="tests/vm/service.sh build"
 elif [ -z "$mode" ]; then
+	# An Intel IOMMU, which needs the q35 machine type and, in distribution
+	# kernels, the kernel to be told to use it; and a PCI device no driver
+	# takes, which the tests switch to passthrough.
+	run+=(--disable-microvm --append intel_iommu=on)
+	qemu_opts+=("-machine q35 -device intel-iommu,intremap=off -device edu")
 	# The runtime is put together in the guest's memory for each use.
 	steam=${LAC_STEAM_RUNTIME-$HOME/.local/share/Steam/steamapps/common/SteamLinuxRuntime_sniper}
 	if [ -n "$steam" ] && [ -x "$steam/run" ]; then
@@ -84,6 +90,8 @@ else
 	echo "usage: tools/vmtest [service]" >&2
 	exit 2
 fi
+
+[ ${#qemu_opts[@]} -gt 0 ] && run+=("--qemu-opts=${qemu_opts[*]}")
 
 timeout "${LAC_VM_TIMEOUT:-300}" \
 	vng "${run[@]}" --user root --exec "$script" 2>&1 | tee "$log"

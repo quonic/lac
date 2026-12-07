@@ -30,7 +30,9 @@ whole machine and from the moment it starts:
 - every eBPF program loaded;
 - every process that opens a way into kernel or physical memory, such as
   `/dev/mem`;
-- changes to the kernel's taint flags and lockdown mode.
+- changes to the kernel's taint flags and lockdown mode;
+- whether an IOMMU keeps the machine's devices from reading memory directly,
+  and any device switched to passthrough while it runs.
 
 And it checks what it is told:
 
@@ -55,7 +57,7 @@ service that keeps five of root's capabilities and has no network.
 | `bpf/` | Kernel-side eBPF programs (C) | GPL-2.0-only |
 | `lacd/` | Daemon that loads them and prints records (Odin) | AGPL-3.0-or-later |
 | `lacd/crosscheck/` | The comparisons between lists, with unit tests | AGPL-3.0-or-later |
-| `evidence/` | The format of signed reports and attestations, and the checks on them, with unit tests | AGPL-3.0-or-later |
+| `evidence/` | The format of signed reports and attestations, the checks on them, and the requirements a receiver can add, with unit tests | AGPL-3.0-or-later |
 | `verify/` | `lac-verify`, which runs those checks for a receiver | AGPL-3.0-or-later |
 | `client/` | Library a game builds in to register itself and fetch its reports (C) | MPL-2.0 |
 | `client/lac/` | `lac`, the same as a program, for games that cannot build the library in (Odin) | MPL-2.0 |
@@ -298,6 +300,38 @@ continue the earlier one. It asks again while `last` is below `latest`.
 A valid report says the records are what the holder of that key recorded,
 complete and in order. It does not say who holds the key.
 
+### Requirements
+
+A receiver that wants lac-verify to read the records as well can name what
+the machine must show:
+
+```sh
+lac-verify report --nonce <nonce> --after <after> ... --require iommu < reply
+```
+
+The verdict then lists the requirements this reply shows unmet, and the exit
+status is 3 if there are any. The reply is still valid, and `last`, `key` and
+`chain` are still the ones to pass next time.
+
+```json
+{"valid":true,"session":3,"first":1,"last":80,"latest":80,"lost":0,"continuous":true,"key":"e104…","chain":"bdd6…","unmet":["iommu"]}
+```
+
+| Requirement | Met when |
+|---|---|
+| `iommu` | The machine has an IOMMU, every group of devices it has is translated (`DMA` or `DMA-FQ`), blocked or managed by a virtual machine, and none is in passthrough. |
+
+A requirement is unmet if any record in the reply says otherwise, which
+includes a `kernel_state` record from while the receiver was not asking, or if
+the reply starts at the beginning of the log and nothing in it says either
+way. A later reply that says nothing new leaves it met; the receiver has seen
+the state in the earlier ones.
+
+These are self-reported, like the platform record they read. They are one
+reading of the records, for receivers that want it: some machines put a
+device in passthrough on their own, often an integrated graphics chip, and a
+receiver that accepts that reads the `iommu` object itself.
+
 ### Attestation
 
 For that, the receiver can have the machine's TPM vouch for the key:
@@ -361,7 +395,7 @@ lacd prints one JSON object per line.
 | `mapping` | A file is newly mapped as executable in a game process | `path`, `sha256`, `deleted`, `memory_backed` |
 | `anon_exec` | A game process's executable memory without a file changed | `regions`, `bytes`, `writable_regions` |
 | `module` | After a `module_load` event | `name`, `path`, `sha256` |
-| `kernel_state` | The taint flags or the lockdown mode changed | `tainted`, `lockdown` |
+| `kernel_state` | The taint flags, the lockdown mode or the IOMMU groups changed | `tainted`, `lockdown`, `iommu` |
 | `heartbeat` | At startup and at every interval | See below |
 | `mismatch` | Two lists of the same thing keep disagreeing | `check`, `problem`, and `tgid` or `name` |
 
@@ -513,10 +547,31 @@ what the machine says about its boot chain:
 | `tpm_version` | Major version of the TPM, if there is one |
 | `db` | Keys the firmware trusts to start a boot loader |
 | `mok` | Keys the shim boot loader trusts on top of those; the machine's owner can add to these |
+| `iommu` | Whether devices reach memory through an IOMMU; see below |
 
-`lockdown` and `tainted` are as they were when lacd started; `kernel_state`
-records carry later changes, which lacd looks for every two seconds and after
-each module load.
+`lockdown`, `tainted` and `iommu` are as they were when lacd started;
+`kernel_state` records carry later changes, which lacd looks for every two
+seconds and after each module load.
+
+A device that writes to memory directly (DMA), such as a PCIe card made to
+cheat, can read a game's memory without the kernel seeing it. An IOMMU that
+translates the device's addresses limits it to the memory its driver gave it.
+`iommu` is:
+
+```json
+{"units":["dmar0"],"groups":{"DMA-FQ":10,"identity":1},"passthrough":[{"device":"0000:00:09.0","id":"1234:11e8","class":"0x00ff00"}],"dma_protection":null}
+```
+
+| Field | Meaning |
+|---|---|
+| `units` | The IOMMUs the kernel uses: `dmar*` for Intel VT-d, `ivhd*` for AMD-Vi; empty if none |
+| `groups` | How many of the kernel's IOMMU groups have each domain type: `DMA` and `DMA-FQ` translate, `identity` is passthrough (the device reaches all of memory), `blocked` reaches nothing, `unknown` belongs to a virtual machine |
+| `passthrough` | The devices in `identity` groups, with their PCI vendor:device ID and class; `id` and `class` are `null` for a device that is not PCI |
+| `dma_protection` | Whether the kernel keeps Thunderbolt and USB4 devices from DMA until they are approved; `null` without such ports |
+
+Root can switch a group whose devices have no driver to passthrough while the
+machine runs, so a change shows up as a `kernel_state` record. So does a
+device plugged in later, since it gets a group of its own.
 
 A field is `null` when the machine does not expose it. Each key is
 `x509:<SHA-256 of the certificate>`, or `sha256:<hash>` for one specific
@@ -630,5 +685,8 @@ does.
   not by when it last changed.
 - A module whose path is longer than 255 bytes is reported without its path
   and is not hashed.
+- `iommu` says what the kernel set up. A device can claim to be something
+  else, and firmware can let a device reach memory before the kernel sets up
+  the IOMMU; neither shows here.
 - Only the first `MokListRT` variable is read; shim splits very long lists
   across several.
