@@ -44,7 +44,7 @@ It prints a verdict, then the records if the reply is valid, and exits 0 only
 then:
 
 ```json
-{"valid":true,"session":3,"first":75,"last":80,"latest":80,"lost":0,"continuous":true,"key":"e104…","chain":"bdd6…"}
+{"valid":true,"session":3,"first":75,"last":80,"latest":80,"lost":0,"continuous":true,"checkpoint":false,"key":"e104…","chain":"bdd6…"}
 ```
 
 The receiver keeps `last`, `key` and `chain` and passes them as `--after`,
@@ -56,8 +56,11 @@ continue the earlier one. It asks again while `last` is below `latest`.
   sees how many.
 - `continuous` is false when the reply could not be tied to the previous one
   or to the start of the log: records were lost, or no `--chain` was given.
-- The key is made when lacd starts and exists only in its memory. A new key
-  means lacd was restarted, and every game has to register again.
+- The key is made when lacd starts and exists only in its memory (the `key`
+  record says `"in_tpm":false`). A new key means lacd was restarted, and
+  every game has to register again.
+- `checkpoint` is true when the records reached a checkpoint from an
+  attestation and agreed with it; see [below](#the-checkpoint).
 
 A valid report says the records are what the holder of that key recorded,
 complete and in order. It does not say who holds the key.
@@ -108,13 +111,14 @@ lac-verify attest --nonce <nonce> --key <key> [--ak <tpm key>] < reply
 ```
 
 ```json
-{"valid":true,"ak":"04c4…","reset_count":1,"restart_count":0,"firmware_version":"2024…","pcrs":{"0":"e21b…","1":"4ad4…"},
- "ek":{"verified":true,"template":"L-1",…}}
+{"valid":true,"session":3,"last":80,"chain":"bdd6…","ak":"04c4…","reset_count":1,"restart_count":0,"firmware_version":"2024…",
+ "pcrs":{"0":"e21b…","1":"4ad4…"},"ek":{"verified":true,"template":"L-1",…}}
 ```
 
 The TPM signs a quote of its platform configuration registers, which the
 firmware, boot loader and kernel extend with what they load, together with a
-hash of lacd's key and the nonce. `ak` is the TPM's signing key; it is the
+hash of lacd's key, the nonce and a [checkpoint](#the-checkpoint) of the
+game's log. `ak` is the TPM's signing key; it is the
 same every time on the same TPM, so the receiver remembers it per machine and
 passes it as `--ak` from then on.
 
@@ -127,6 +131,44 @@ the receiver's job, as is deciding which states it accepts. lac-verify checks
 the signatures and that everything matches; it does not judge.
 
 lacd asks the TPM at most once a second.
+
+### The checkpoint
+
+lacd's signing key is in its memory, where root on the machine can read it
+(an access to lacd's session, which lacd reports, if it is still honest). A
+copy of the key signs whatever its holder likes, elsewhere and for as long
+as the receiver accepts the key. The checkpoint limits what it can sign that
+the receiver believes: each attestation also covers where the asking game's
+log stood when the game asked for the attestation, `session`, `last` (the
+number of its newest record) and `chain` (the chain value after that
+record); records added while the TPM is busy with it come after it. Records up
+to that point have to chain to the value the TPM signed; a copied key can
+make up only records after the last attestation the receiver saw.
+
+The receiver fetches reports until `last` reaches `latest`, then asks for an
+attestation, and keeps its `last` and `chain`. Records are only ever added,
+so the checkpoint is at or after the last record the receiver has. On the
+next report it passes them on:
+
+```sh
+lac-verify report --nonce <nonce> --after <after> --key <key> --chain <chain> \
+    --checkpoint <attested last>:<attested chain> < reply
+```
+
+A report whose records reach the checkpoint has to agree with it, or it is
+not valid (`records do not match the attested checkpoint`); one that agrees
+says `"checkpoint":true`. One that stops short says `"checkpoint":false`,
+and the receiver passes the checkpoint again next time. Attesting more often
+narrows the stretch a copied key could forge, at the cost of a TPM quote
+each time.
+
+The checkpoint vouches for the log only as far as the attestation vouches
+for lacd. Root that can read lacd's memory can usually also ask the TPM for
+quotes itself, with whatever checkpoint it likes; what stops that is the
+same as for the rest of the attestation: a boot state in which nothing but
+lacd could have asked, which is for the receiver to judge from the register
+values. What the checkpoint stops is a key copied and used where this TPM
+cannot be asked, such as on another machine.
 
 ## The TPM's maker
 

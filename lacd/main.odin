@@ -235,7 +235,9 @@ main :: proc() {
 	// The platform record states the taint flags and lockdown mode as they
 	// are now; later changes are printed as kernel_state records.
 	emit(&d, 0, platform_record(), .Pinned)
-	emit(&d, 0, fmt.tprintf(`{{"type":"key","alg":"ed25519","key":"%s"}}`, evidence.to_hex(d.reports.public_key[:])), .Pinned)
+	// The key is in lacd's memory, not the TPM's: each attestation vouches
+	// for the log up to where it was asked instead (see tpm.odin).
+	emit(&d, 0, fmt.tprintf(`{{"type":"key","alg":"ed25519","key":"%s","in_tpm":false}}`, evidence.to_hex(d.reports.public_key[:])), .Pinned)
 	d.kernel_state = strings.clone(kernel_state())
 	d.state_check_due = now_ns(&d) + KERNEL_STATE_INTERVAL
 	print_existing_bpf_progs(&d)
@@ -503,7 +505,7 @@ answer :: proc(d: ^Daemon, sock: linux.Fd, slot: int, request: string) -> string
 	case "activate":
 		return activation_reply(d, slot, arguments)
 	}
-	return attestation_reply(d, slot, arguments)
+	return attestation_reply(d, slot, record.session, arguments)
 }
 
 // Marks the process behind `pidfd` as protected.

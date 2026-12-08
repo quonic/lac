@@ -3,9 +3,10 @@ package main
 
 // Asks the machine's TPM to vouch for lacd's signing key: a quote of the
 // platform configuration registers, which record what the machine booted,
-// that also covers a hash of the key and of the asker's nonce. How the TPM
-// is spoken to is in tpm/; what a quote does and does not show is described
-// in evidence/attestation.odin.
+// that also covers a hash of the key, of the asker's nonce, and of where the
+// asking session's log stands (its checkpoint). How the TPM is spoken to is
+// in tpm/; what a quote does and does not show is described in
+// evidence/attestation.odin.
 //
 // A TPM can take a large part of a second to answer, and seconds to make its
 // keys, so only a worker thread speaks to it (see workers.odin). The client
@@ -74,6 +75,8 @@ Tpm_Job :: struct {
 	// The nonce, or the challenge's bytes. The worker frees it.
 	argument:   string,
 	public_key: [evidence.KEY_SIZE]u8,
+	// For an attestation: where the asking session's log stood.
+	checkpoint: evidence.Checkpoint,
 }
 
 Tpm_Reply :: struct {
@@ -97,23 +100,50 @@ tpm_start :: proc(d: ^Daemon) {
 // Checks that the TPM may be asked now, and hands the request to the worker.
 // Returns an error to send at once, or "" if the reply will come from the
 // worker.
-ask_tpm :: proc(d: ^Daemon, slot: int, request: Tpm_Request, argument: string) -> string {
+ask_tpm :: proc(
+	d: ^Daemon,
+	slot: int,
+	request: Tpm_Request,
+	argument: string,
+	checkpoint := evidence.Checkpoint{},
+) -> string {
 	t := &d.tpm
 	if t.busy || now_ns(d) < t.next_allowed {
 		return "error busy"
 	}
 	t.next_allowed = now_ns(d) + ATTESTATION_INTERVAL
 	t.busy = true
-	worker_submit(&t.worker, Tpm_Job{request, slot, strings.clone(argument), d.reports.public_key})
+	worker_submit(
+		&t.worker,
+		Tpm_Job {
+			request = request,
+			slot = slot,
+			argument = strings.clone(argument),
+			public_key = d.reports.public_key,
+			checkpoint = checkpoint,
+		},
+	)
 	return ""
 }
 
-// The reply to "attest <nonce>", or "" if the worker will give it.
-attestation_reply :: proc(d: ^Daemon, slot: int, nonce: string) -> string {
+// The reply to "attest <nonce>" from a process of `session`, or "" if the
+// worker will give it.
+attestation_reply :: proc(d: ^Daemon, slot: int, session: u64, nonce: string) -> string {
 	if !evidence.valid_nonce(nonce) {
 		return "error bad request"
 	}
-	return ask_tpm(d, slot, .Attest, nonce)
+	log, found := d.reports.logs[session]
+	if !found {
+		return "error not registered"
+	}
+	// Where the log stands as the request is taken. Records added while
+	// the worker asks the TPM come after it.
+	checkpoint := evidence.Checkpoint {
+		session = session,
+		last    = log.next - 1,
+		chain   = log.chain,
+	}
+	return ask_tpm(d, slot, .Attest, nonce, checkpoint)
 }
 
 // The longest challenge lacd takes, in bytes: enough for an RSA EK of 4096
@@ -158,7 +188,7 @@ run_tpm_job :: proc(state: rawptr, job: ^Tpm_Job) -> Tpm_Reply {
 	case .Open:
 		tpm.open(device)
 	case .Attest:
-		reply = attest(device, job.argument, job.public_key[:])
+		reply = attest(device, job.argument, job.public_key[:], job.checkpoint)
 	case .Activate:
 		reply = activate(device, transmute([]u8)job.argument)
 	}
@@ -166,18 +196,18 @@ run_tpm_job :: proc(state: rawptr, job: ^Tpm_Job) -> Tpm_Reply {
 }
 
 @(private = "file")
-attest :: proc(device: ^tpm.Tpm, nonce: string, public_key: []u8) -> string {
+attest :: proc(device: ^tpm.Tpm, nonce: string, public_key: []u8, checkpoint: evidence.Checkpoint) -> string {
 	if !tpm.open(device) {
 		return "error no tpm"
 	}
-	qualifying := evidence.qualifying_data(public_key, nonce)
+	qualifying := evidence.qualifying_data(public_key, checkpoint, nonce)
 	quote, signature, values, ok := tpm.attest(device, qualifying)
 	if !ok {
 		return "error tpm failed"
 	}
 	b := strings.builder_make(context.temp_allocator)
 	evidence.write_attestation(
-		&b, nonce, public_key, device.ak[:], quote, signature[:], values,
+		&b, nonce, public_key, checkpoint, device.ak[:], quote, signature[:], values,
 		device.endorsement.keys[:], device.endorsement.chain[:],
 	)
 	return strings.to_string(b)

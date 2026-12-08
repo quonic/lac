@@ -75,7 +75,10 @@
   than an interval can go unnoticed.
 - lacd's signing key is in its memory. Root on the machine can read it there;
   doing so is an access to session 1 and is reported, by a lacd that is still
-  honest.
+  honest. A copy of the key can sign records after the receiver's last
+  attestation, whose checkpoint ties the records before it to the TPM; root
+  that can ask the TPM for quotes itself can make checkpoints too, unless the
+  boot state the attestation shows rules that out.
 - Where the machine's owner set a password on the TPM's endorsement
   hierarchy and did not give it to lacd, an attestation carries only the EKs
   kept in the TPM (at `0x81010001` and `0x81010002`), or none, and

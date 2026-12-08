@@ -6,7 +6,7 @@ service. A game's [reports](verifying.md#reports) carry the same records.
 | `type` | When | Notable fields |
 |---|---|---|
 | `platform` | At startup | See [the platform record](#the-platform-record) |
-| `key` | At startup | `key`: the key this run of lacd signs reports with |
+| `key` | At startup | `alg` (`ed25519`), `key`: the key this run of lacd signs reports with, `in_tpm`: whether the TPM holds it, which it does not (`false`): it is in lacd's memory, and [attestations](verifying.md#the-checkpoint) vouch for the records instead |
 | `existing_bpf_prog` | At startup, once for each eBPF program already loaded | `id`, `prog_type`, `name`, `uid`, `loaded_boot_ns` |
 | `existing_bpf_progs` | At startup, after those | `listed`, `count` |
 | `existing_module` | At startup, once for each module already loaded | `name`, `taint`, `build_id`, `path`, `sha256`, `build_id_matches`; see [modules loaded before lacd](#modules-loaded-before-lacd) |
