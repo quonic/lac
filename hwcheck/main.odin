@@ -258,6 +258,10 @@ check_endorsement :: proc(t: ^tpm.Tpm, result: evidence.Attestation) {
 		}
 	}
 	ek := evidence.check_ek(result.ek, result.ek_chain, extra, &store)
+	if roots_directory == "" {
+		ek.roots_as_of = ekroots.as_of()
+		note("EK roots built in as of %s", ek.roots_as_of)
+	}
 	b := strings.builder_make()
 	strings.write_byte(&b, '{')
 	evidence.write_ek_check(&b, ek)
@@ -271,6 +275,12 @@ check_endorsement :: proc(t: ^tpm.Tpm, result: evidence.Attestation) {
 		note("issued by: %s", ek.issuer)
 	} else {
 		note("root: %s", ek.root)
+		if ek.issuer_matched_by == "key_id" {
+			note("its issuer is a certificate the TPM holds, found by key identifier: none has the name it gives")
+		}
+		if ek.weak != "" {
+			note("the chain holds only with a %s signature", ek.weak)
+		}
 	}
 	note("TPM maker %s, model %s, version %s", ek.manufacturer, ek.model, ek.version)
 }
