@@ -57,8 +57,8 @@ Daemon :: struct {
 	next_session: u64,
 	// Processes of registered games, by thread-group id.
 	processes:    map[u32]^Process,
-	// Actors already reported.
-	actors:       map[Actor_Id]struct{},
+	// Actors already reported, and to which session.
+	actors:       map[Described_Actor]struct{},
 	// Digests of files as they were, and what waits for one; see hashing.odin.
 	digests:       map[File_Version]string,
 	hashing:       map[File_Version][dynamic]Digest_Waiter,

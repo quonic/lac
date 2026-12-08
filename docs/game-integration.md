@@ -22,6 +22,22 @@ lacd registers itself as session 1 when it starts, so that a process reaching
 into lacd is reported the same way. Games are numbered from 2. At most 32
 sessions exist at a time; a game and everything it starts is one.
 
+### What a game learns
+
+A registered game can fetch the records about its own session and about the
+machine, as listed in [Who receives what](records.md#who-receives-what). The
+records about the machine tell it which kernel modules and eBPF programs are
+loaded, when performance probes or ways into kernel memory are opened, and
+which programs did these things, with their paths and hashes. It does not get
+what happens to other games, nor who reached into them.
+
+Everything lacd sends to any game is also in the journal, so the user can
+see what was sent:
+
+```sh
+journalctl -u lacd -o cat
+```
+
 With `NULL` for the path, the client looks for lacd where the environment
 variable `LAC_SOCKET` says, or else at `/run/lac/lacd.sock`.
 

@@ -52,6 +52,28 @@ An `actor` record follows the first attach-level `access_check` by a process,
 and its first `perf`, `module_load`, `bpf_prog`, `kernel_access` or `connect`
 event.
 
+## Who receives what
+
+Every record is in the journal. A game's report holds the records about its
+own session and the records about the machine:
+
+| Records | Go to |
+|---|---|
+| `platform`, `key`, `existing_bpf_prog(s)`, `ready`, `kernel_state`, `heartbeat`, `mismatch` | Every game |
+| `module_load`, `module_free`, `bpf_prog`, `kernel_access` events, and `module` | Every game |
+| A `perf` event for a probe placed anywhere | Every game |
+| `access_check`, `connect`, `perf` on a process, `exec_map`, `process`, `mapping`, `anon_exec` | The session they are about |
+| `session` | That session, except lacd's, which goes to every game |
+| What is done to lacd itself | Every game |
+
+An `actor` record goes where the event it follows goes. A process that
+reaches into one game is described to that game, and a process that loads a
+module or an eBPF program is described to every game. If the same process
+does both, each receiver gets its own `actor` record for it. A game is never
+told which processes reached into another game.
+
+The same rules apply to every game; there is no setting for them.
+
 ## Order
 
 Records are printed in the order lacd has them complete, which for most is

@@ -65,8 +65,10 @@
   and chain values, issuing nonces and noticing that heartbeats stopped is up
   to the receiver.
 - Records about the machine go to every registered game, so a game learns
-  which modules and eBPF programs were loaded and which programs touched
-  lacd-reported interfaces, though nothing about other games' sessions.
+  which modules and eBPF programs were loaded and which programs did that or
+  opened a way into kernel memory, with their paths. It learns nothing about
+  other games' sessions. The journal holds all of it, so the user can see
+  what was sent.
 - A performance event opened on a whole CPU instead of on a process observes
   the game too, and is not reported.
 - User-space probes created through tracefs are not reported. Probes attached
