@@ -6,7 +6,7 @@ package main
 COMM_LEN :: 16
 MODULE_NAME_LEN :: 56
 PROG_NAME_LEN :: 16
-PATH_LEN :: 256
+PATH_LEN :: 4096 // PATH_MAX
 
 Config :: struct {
 	lacd_tgid:   u32,
@@ -232,7 +232,7 @@ Vma_Record :: struct {
 #assert(size_of(Access_Event) == 128)
 #assert(size_of(Map_Event) == 48)
 #assert(size_of(Process_Event) == 48)
-#assert(size_of(Module_Event) == 464)
+#assert(size_of(Module_Event) == 4304)
 #assert(size_of(Bpf_Prog_Event) == 128)
 #assert(size_of(Kernel_Access_Event) == 112)
 #assert(size_of(Perf_Event) == 144)

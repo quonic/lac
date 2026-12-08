@@ -114,7 +114,11 @@ struct {
 	__type(value, __u64); /* the process's start time */
 } kernel_access_seen SEC(".maps");
 
-/* The file a thread has handed to the kernel as a module; see lac_module_load. */
+/*
+ * The file a thread has handed to the kernel as a module; see
+ * lac_module_load. Kept with the thread, so that the path, up to PATH_MAX,
+ * is written straight into it rather than on the stack.
+ */
 struct module_file {
 	__u64 ino;
 	__u64 size;
@@ -125,9 +129,9 @@ struct module_file {
 };
 
 struct {
-	__uint(type, BPF_MAP_TYPE_LRU_HASH);
-	__uint(max_entries, 64);
-	__type(key, __u64); /* pid_tgid */
+	__uint(type, BPF_MAP_TYPE_TASK_STORAGE);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, int);
 	__type(value, struct module_file);
 } module_files SEC(".maps");
 
@@ -708,8 +712,7 @@ SEC("lsm/kernel_read_file")
 int BPF_PROG(lac_kernel_read_file, struct file *file,
 	     enum kernel_read_file_id id, bool contents, int ret)
 {
-	__u64 pid_tgid = bpf_get_current_pid_tgid();
-	struct module_file remembered = {};
+	struct module_file *remembered;
 	struct inode *inode;
 	bool is_module;
 
@@ -720,19 +723,22 @@ int BPF_PROG(lac_kernel_read_file, struct file *file,
 	if (!is_module)
 		return ret;
 
+	remembered = bpf_task_storage_get(&module_files, bpf_get_current_task_btf(), 0,
+					  BPF_LOCAL_STORAGE_GET_F_CREATE);
+	if (!remembered)
+		return ret;
 	inode = file->f_inode;
-	remembered.ino = inode->i_ino;
-	remembered.size = inode->i_size;
+	remembered->ino = inode->i_ino;
+	remembered->size = inode->i_size;
 	/*
 	 * The change time lets lacd tell whether the file it hashes later is
 	 * still what the kernel read. The top bits of the nanoseconds are
 	 * flags.
 	 */
-	remembered.ctime_sec = inode->i_ctime_sec;
-	remembered.ctime_nsec = inode->i_ctime_nsec & 0x3fffffff;
-	remembered.path_len = bpf_d_path(&file->f_path, remembered.path,
-					 sizeof(remembered.path));
-	bpf_map_update_elem(&module_files, &pid_tgid, &remembered, BPF_ANY);
+	remembered->ctime_sec = inode->i_ctime_sec;
+	remembered->ctime_nsec = inode->i_ctime_nsec & 0x3fffffff;
+	remembered->path_len = bpf_d_path(&file->f_path, remembered->path,
+					  sizeof(remembered->path));
 	return ret;
 }
 
@@ -745,10 +751,8 @@ SEC("lsm/kernel_load_data")
 int BPF_PROG(lac_kernel_load_data, enum kernel_load_data_id id, bool contents,
 	     int ret)
 {
-	__u64 pid_tgid = bpf_get_current_pid_tgid();
-
 	if (id == bpf_core_enum_value(enum kernel_load_data_id, LOADING_MODULE))
-		bpf_map_delete_elem(&module_files, &pid_tgid);
+		bpf_task_storage_delete(&module_files, bpf_get_current_task_btf());
 	return ret;
 }
 
@@ -800,7 +804,7 @@ static __always_inline void fill_module_actor(struct lac_actor *actor, char *pat
 SEC("tp_btf/module_load")
 int BPF_PROG(lac_module_load, struct module *mod)
 {
-	__u64 pid_tgid = bpf_get_current_pid_tgid();
+	struct task_struct *task = bpf_get_current_task_btf();
 	struct path_event_space *space;
 	struct lac_module_event *ev;
 	struct module_file *file;
@@ -818,9 +822,9 @@ int BPF_PROG(lac_module_load, struct module *mod)
 	ev->file_ctime_nsec = 0;
 	ev->pad = 0;
 	__builtin_memcpy(ev->name, mod->name, sizeof(ev->name));
-	__builtin_memset(ev->path, 0, sizeof(ev->path));
+	ev->path[0] = 0;
 
-	file = bpf_map_lookup_elem(&module_files, &pid_tgid);
+	file = bpf_task_storage_get(&module_files, task, 0, 0);
 	if (file) {
 		ev->flags |= LAC_MODULE_FROM_FILE;
 		ev->file_ino = file->ino;
@@ -828,8 +832,8 @@ int BPF_PROG(lac_module_load, struct module *mod)
 		ev->file_ctime_sec = file->ctime_sec;
 		ev->file_ctime_nsec = file->ctime_nsec;
 		ev->path_len = file->path_len;
-		__builtin_memcpy(ev->path, file->path, sizeof(ev->path));
-		bpf_map_delete_elem(&module_files, &pid_tgid);
+		bpf_probe_read_kernel(ev->path, sizeof(ev->path), file->path);
+		bpf_task_storage_delete(&module_files, task);
 	}
 	submit_path_event(ev, sizeof(*ev), ev->actor.exe_path_len, space);
 	return 0;
