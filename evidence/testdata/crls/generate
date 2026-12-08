@@ -1,0 +1,147 @@
+#!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# Makes the test revocation lists in this directory, with a throwaway local
+# authority: EK certificates, an authority between, and CRLs from each
+# authority that revoke nothing, revoke one of them (giving a reason, which
+# is an extension of the entry), are out of date, are
+# signed with SHA-1 or on P-521, or carry a critical extension nobody knows.
+# Nothing here comes from a real TPM. The keys are thrown away; running this
+# again makes different files, which the tests do not mind.
+#
+# Needs openssl 3.4 or later. Writes DER certificates (.der) and CRLs (.crl),
+# and root-empty.crl.pem, the same CRL as PEM.
+set -euo pipefail
+cd "$(dirname "$0")"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+# Not the system's openssl configuration, which may refuse to make SHA-1
+# signatures (Fedora's crypto policies do, unless told otherwise as here).
+cat >"$work/openssl.cnf" <<'CONF'
+openssl_conf = openssl_init
+[openssl_init]
+alg_section = evp_properties
+[evp_properties]
+rh-allow-sha1-signatures = yes
+CONF
+export OPENSSL_CONF=$work/openssl.cnf
+
+FROM=20200101000000Z
+UNTIL=20491231235959Z
+EK_FROM=20250101000000Z
+
+cat >"$work/ext" <<'CONF'
+[root]
+basicConstraints = critical, CA:TRUE
+keyUsage = critical, keyCertSign, cRLSign
+subjectKeyIdentifier = hash
+[ca]
+basicConstraints = critical, CA:TRUE
+keyUsage = critical, keyCertSign, cRLSign
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid
+[ca_no_crlsign]
+basicConstraints = critical, CA:TRUE
+keyUsage = critical, keyCertSign
+subjectKeyIdentifier = hash
+[ek]
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, keyEncipherment
+CONF
+
+key() { # key <name> <rsa|p521>
+	case $2 in
+	rsa) openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$work/$1.key" 2>/dev/null ;;
+	p521) openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-521 -out "$work/$1.key" ;;
+	esac
+}
+
+root() { # root <name> <digest>
+	openssl req -new -x509 -key "$work/$1.key" -subj "/CN=LAC test $1" -"$2" \
+		-not_before $FROM -not_after $UNTIL -set_serial 1 \
+		-config "$work/ext" -extensions root -out "$work/$1.pem"
+	openssl x509 -in "$work/$1.pem" -outform DER -out "$1.der"
+}
+
+# issue <name> <key> <issuer> <digest> <extensions> <serial> [<from> [<until>]]
+issue() {
+	openssl req -new -key "$work/$2.key" -subj "/CN=LAC test $1" -out "$work/$1.csr" 2>/dev/null
+	openssl x509 -req -in "$work/$1.csr" -CA "$work/$3.pem" -CAkey "$work/$3.key" -"$4" \
+		-not_before "${7:-$FROM}" -not_after "${8:-$UNTIL}" -set_serial "$6" \
+		-extfile "$work/ext" -extensions "$5" -out "$work/$1.pem" 2>/dev/null
+	openssl x509 -in "$work/$1.pem" -outform DER -out "$1.der"
+	[ -e "$work/$1.key" ] || cp "$work/$2.key" "$work/$1.key"
+}
+
+# crl <name> <issuer> <digest> <this update> <next update> <extensions> [<serial in hex>...]
+crl() {
+	local name=$1 issuer=$2 digest=$3 last=$4 next=$5 extensions=$6
+	shift 6
+	: >"$work/index.txt"
+	for serial in "$@"; do
+		printf 'R\t491231235959Z\t250601000000Z,keyCompromise\t%s\tunknown\t/CN=revoked\n' "$serial" >>"$work/index.txt"
+	done
+	cat >"$work/ca.cnf" <<-CONF
+		[ca]
+		default_ca = test
+		[test]
+		database = $work/index.txt
+		crl_extensions = $extensions
+		[plain]
+		authorityKeyIdentifier = keyid:always
+		[critical]
+		authorityKeyIdentifier = keyid:always
+		1.3.6.1.4.1.55555.2 = critical, ASN1:NULL
+	CONF
+	openssl ca -batch -gencrl -config "$work/ca.cnf" -cert "$work/$issuer.pem" -keyfile "$work/$issuer.key" \
+		-md "$digest" -crl_lastupdate "$last" -crl_nextupdate "$next" -out "$work/$name.pem" 2>/dev/null
+	openssl crl -in "$work/$name.pem" -outform DER -out "$name.crl"
+}
+
+key rsa-root rsa
+key rsa-ca rsa
+key p521-root p521
+key ek rsa
+
+root rsa-root sha256
+root p521-root sha512
+
+# Serials in hex: 1e is 30, 1f 31, 20 32, 22 34, 23 35, 25 37.
+issue ek-signed-rsa ek rsa-root sha256 ek 30 $EK_FROM
+issue crl-ca rsa-ca rsa-root sha256 ca 31
+issue ek-below-crl-ca ek crl-ca sha256 ek 32 $EK_FROM
+issue no-crlsign-ca rsa-ca rsa-root sha256 ca_no_crlsign 33
+issue ek-below-no-crlsign-ca ek no-crlsign-ca sha256 ek 34 $EK_FROM
+issue ek-signed-p521 ek p521-root sha512 ek 35 $EK_FROM
+# An authority that expired in 2022, and an EK certificate it issued in 2021:
+# current CRLs that do not list the authority say nothing about it.
+issue expired-ca rsa-ca rsa-root sha256 ca 36 $FROM 20220101000000Z
+issue ek-below-expired-ca ek expired-ca sha256 ek 37 20210101000000Z
+
+NOW=20250601000000Z
+LATER=20490101000000Z
+crl root-empty rsa-root sha256 $NOW $LATER plain
+openssl crl -in "$work/root-empty.pem" -out root-empty.crl.pem
+crl root-revokes-ek rsa-root sha256 $NOW $LATER plain 1E
+crl root-revokes-ca rsa-root sha256 $NOW $LATER plain 1F
+crl root-expired rsa-root sha256 20200101000000Z 20210101000000Z plain
+crl root-expired-revokes-ek rsa-root sha256 20200101000000Z 20210101000000Z plain 1E
+crl root-critical rsa-root sha256 $NOW $LATER critical
+# A list that cannot be used, but that lists the EK certificate.
+crl root-critical-revokes-ek rsa-root sha256 $NOW $LATER critical 1E
+# "No next CRL is planned" (RFC 5280, 5.1.2.5).
+crl root-no-next rsa-root sha256 $NOW 99991231235959Z plain
+crl root-sha1-empty rsa-root sha1 $NOW $LATER plain
+crl root-sha1-revokes-ek rsa-root sha1 $NOW $LATER plain 1E
+crl ca-empty crl-ca sha256 $NOW $LATER plain
+crl ca-revokes-ek crl-ca sha256 $NOW $LATER plain 20
+crl expired-ca-empty expired-ca sha256 $NOW $LATER plain
+# The serial of ek-signed-rsa, which crl-ca did not issue.
+crl ca-revokes-serial-30 crl-ca sha256 $NOW $LATER plain 1E
+crl no-crlsign-ca-empty no-crlsign-ca sha256 $NOW $LATER plain
+# Signed with crl-ca's key, which no-crlsign-ca shares, but in another name:
+# it revokes the serial of ek-below-crl-ca, and must not count for it.
+crl no-crlsign-ca-revokes-serial-32 no-crlsign-ca sha256 $NOW $LATER plain 20
+crl p521-root-empty p521-root sha512 $NOW $LATER plain
+crl p521-root-revokes-ek p521-root sha512 $NOW $LATER plain 23

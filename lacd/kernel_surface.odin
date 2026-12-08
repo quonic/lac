@@ -10,6 +10,7 @@ import "core:fmt"
 import "core:os"
 import "core:strconv"
 import "core:strings"
+import "core:sys/linux"
 
 // How often lacd looks whether the kernel's taint flags or lockdown mode
 // changed.
@@ -17,7 +18,7 @@ KERNEL_STATE_INTERVAL :: 2000 * MILLISECOND
 
 MAX_TRACKED_MODULES :: 4096
 
-on_module_event :: proc(d: ^Daemon, ev: ^Module_Event) {
+on_module_event :: proc(d: ^Daemon, ev: ^Module_Event, exe: string) {
 	from_file := .From_File in ev.flags
 	path := ""
 	if from_file && ev.path_len > 1 && int(ev.path_len) <= len(ev.path) {
@@ -35,34 +36,39 @@ on_module_event :: proc(d: ^Daemon, ev: ^Module_Event) {
 
 	// A module given to the kernel from memory has no file to hash, and lacd
 	// does not read the memory it came from.
-	digest, problem := "", HASH_MEMORY_BACKED
+	request := Hash_Request{problem = HASH_MEMORY_BACKED}
 	if from_file {
-		digest, problem = hash_module_file(d, ev, path)
+		request = look_at_module_file(d, ev, path)
 	}
-	strings.builder_reset(&b)
-	strings.write_string(&b, `{"type":"module","name":`)
-	write_json_string(&b, ev.name[:])
-	strings.write_string(&b, `,"path":`)
-	write_json_string_or_null(&b, path)
-	strings.write_byte(&b, ',')
-	write_json_digest(&b, digest, problem)
-	strings.write_byte(&b, '}')
-	emit(d, 0, strings.to_string(b))
+	r := begin_record(0)
+	strings.write_string(&r.text, `{"type":"module","name":`)
+	write_json_string(&r.text, ev.name[:])
+	strings.write_string(&r.text, `,"path":`)
+	write_json_string_or_null(&r.text, path)
+	strings.write_byte(&r.text, ',')
+	write_digest(d, r, request)
+	strings.write_byte(&r.text, '}')
+	finish_record(d, r)
 
-	report_actor(d, &ev.actor)
+	report_actor(d, &ev.actor, 0, exe)
 	// Loading a module is the usual way the taint flags change.
 	check_kernel_state(d)
 
-	// Remembered until it is removed, to compare with the kernel's lists.
-	if name := string(cstring(raw_data(ev.name[:]))); name not_in d.loaded_modules {
-		if len(d.loaded_modules) >= MAX_TRACKED_MODULES {
-			for old in d.loaded_modules {
-				delete(old)
-			}
-			clear(&d.loaded_modules)
-		}
-		d.loaded_modules[strings.clone(name)] = {}
+	remember_loaded_module(d, string(cstring(raw_data(ev.name[:]))))
+}
+
+// Remembered until it is removed, to compare with the kernel's lists.
+remember_loaded_module :: proc(d: ^Daemon, name: string) {
+	if name in d.loaded_modules {
+		return
 	}
+	if len(d.loaded_modules) >= MAX_TRACKED_MODULES {
+		for old in d.loaded_modules {
+			delete(old)
+		}
+		clear(&d.loaded_modules)
+	}
+	d.loaded_modules[strings.clone(name)] = {}
 }
 
 on_module_free_event :: proc(d: ^Daemon, ev: ^Module_Free_Event) {
@@ -83,13 +89,10 @@ on_module_free_event :: proc(d: ^Daemon, ev: ^Module_Free_Event) {
 // lacd has is a path, which can be made to lead somewhere else afterwards. So
 // the kernel side records which file it was and when it last changed, and
 // only a file that still matches is hashed.
-hash_module_file :: proc(d: ^Daemon, ev: ^Module_Event, path: string) -> (digest: string, problem: string) {
-	if path == "" {
-		return "", HASH_UNREADABLE
-	}
-	// The kernel marks the path of a file that no longer has a name.
-	if strings.has_suffix(path, " (deleted)") {
-		return "", HASH_GONE
+look_at_module_file :: proc(d: ^Daemon, ev: ^Module_Event, path: string) -> (request: Hash_Request) {
+	// d_path can make paths longer than PATH_MAX, which do not fit.
+	if ev.path_len == -i32(linux.Errno.ENAMETOOLONG) {
+		return {problem = HASH_PATH_TOO_LONG}
 	}
 	identity := File_Identity {
 		ino        = ev.file_ino,
@@ -97,17 +100,11 @@ hash_module_file :: proc(d: ^Daemon, ev: ^Module_Event, path: string) -> (digest
 		ctime_sec  = ev.file_ctime_sec,
 		ctime_nsec = ev.file_ctime_nsec,
 	}
-	// The path is as the loading process saw it, which matters if it runs in
-	// a container. That process has often exited already; then the path is
-	// tried as lacd sees it.
-	digest, problem = hash_file(d, fmt.ctprintf("/proc/%d/root%s", ev.actor.tgid, path), &identity)
-	if digest == "" && problem != HASH_NOT_A_FILE && problem != HASH_TOO_LARGE {
-		digest, problem = hash_file(d, fmt.ctprintf("%s", path), &identity)
-	}
-	return
+	// The loading process has often exited already.
+	return look_at_recorded_file(d, ev.actor.tgid, path, &identity)
 }
 
-on_bpf_prog_event :: proc(d: ^Daemon, ev: ^Bpf_Prog_Event) {
+on_bpf_prog_event :: proc(d: ^Daemon, ev: ^Bpf_Prog_Event, exe: string) {
 	b := strings.builder_make(context.temp_allocator)
 	begin_event(&b, &ev.header, "bpf_prog")
 	fmt.sbprintf(
@@ -119,7 +116,7 @@ on_bpf_prog_event :: proc(d: ^Daemon, ev: ^Bpf_Prog_Event) {
 	strings.write_byte(&b, ',')
 	finish_with_actor(d, 0, &b, &ev.actor)
 
-	report_actor(d, &ev.actor)
+	report_actor(d, &ev.actor, 0, exe)
 }
 
 // enum bpf_prog_type in include/uapi/linux/bpf.h; the numbers never change.
@@ -135,7 +132,7 @@ bpf_prog_type_name :: proc(type: u32) -> string {
 	return names[type] if int(type) < len(names) else "other"
 }
 
-on_kernel_access_event :: proc(d: ^Daemon, ev: ^Kernel_Access_Event) {
+on_kernel_access_event :: proc(d: ^Daemon, ev: ^Kernel_Access_Event, exe: string) {
 	access := "other"
 	switch ev.access {
 	case .Dev_Mem:
@@ -170,25 +167,131 @@ on_kernel_access_event :: proc(d: ^Daemon, ev: ^Kernel_Access_Event) {
 
 	b := strings.builder_make(context.temp_allocator)
 	begin_event(&b, &ev.header, "kernel_access")
-	fmt.sbprintf(&b, `"access":"%s",`, access)
+	fmt.sbprintf(&b, `"access":"%s","allowed":%v,`, access, ev.refused == 0)
 	finish_with_actor(d, 0, &b, &ev.actor)
 
-	report_actor(d, &ev.actor)
+	report_actor(d, &ev.actor, 0, exe)
 }
 
-on_perf_event :: proc(d: ^Daemon, ev: ^Perf_Event) {
-	pmu := pmu_name(d, ev.type)
-
+on_perf_event :: proc(d: ^Daemon, ev: ^Perf_Event, exe: string) {
 	b := strings.builder_make(context.temp_allocator)
 	begin_event(&b, &ev.header, "perf")
-	fmt.sbprintf(
-		&b,
-		`"session":%d,"target_tgid":%d,"pmu":"%s","pmu_type":%d,"config":%d,"bp_type":%d,"actor_session":%d,`,
-		ev.target_session, ev.target_tgid, pmu, ev.type, ev.config, ev.bp_type, ev.actor_session,
-	)
+	fmt.sbprintf(&b, `"session":%d,"target_tgid":%d,`, ev.target_session, ev.target_tgid)
+	write_perf_kind(d, &b, ev.type, ev.config, ev.bp_type, ev.cpu, ev.sample_type, ev.flags)
+	fmt.sbprintf(&b, `,"actor_session":%d,`, ev.actor_session)
 	finish_with_actor(d, ev.target_session, &b, &ev.actor)
 
-	report_actor(d, &ev.actor)
+	report_actor(d, &ev.actor, ev.target_session, exe)
+}
+
+// A user-space probe is placed on a file, and fires in every process that
+// runs the code it is on. The record goes to each session that has the file
+// mapped as executable, naming it; if none has, it goes to every game, with
+// session 0. The actor is described to each receiver in the same way.
+on_uprobe_event :: proc(d: ^Daemon, ev: ^Uprobe_Event) {
+	id := File_Id{ev.dev, ev.ino}
+	path := ""
+	sessions := make(map[u64]struct{}, context.temp_allocator)
+	for tgid, p in d.processes {
+		if id not_in p.files {
+			continue
+		}
+		sessions[p.session] = {}
+		if path == "" {
+			path = mapped_path(d, tgid, id)
+		}
+	}
+	if len(sessions) == 0 {
+		sessions[0] = {}
+	}
+
+	b := strings.builder_make(context.temp_allocator)
+	for session in sessions {
+		strings.builder_reset(&b)
+		begin_event(&b, &ev.header, "uprobe")
+		fmt.sbprintf(&b, `"session":%d,"dev":%d,"ino":%d,"offset":%d,"path":`, session, ev.dev, ev.ino, ev.offset)
+		write_json_string_or_null(&b, path)
+		fmt.sbprintf(&b, `,"actor_session":%d,`, ev.actor_session)
+		finish_with_actor(d, session, &b, &ev.actor)
+	}
+
+	// The kernel side cannot read the path of the actor's program here.
+	for session in sessions {
+		report_actor(d, &ev.actor, session, "")
+	}
+}
+
+// The path of a file that process `tgid` maps as executable, as the process
+// sees it, found the way report_mapping finds it; "" if it is not mapped.
+// The result lasts until the temporary allocator is next emptied.
+mapped_path :: proc(d: ^Daemon, tgid: u32, id: File_Id) -> string {
+	info := Bpf_Iter_Task_Info {
+		tid = tgid,
+	}
+	data, _ := read_iterator(d.vma_iterator, &info)
+	for offset := 0; offset + size_of(Vma_Record) <= len(data); offset += size_of(Vma_Record) {
+		record := (^Vma_Record)(&data[offset])
+		if .File not_in record.flags || record.dev != id.dev || record.ino != id.ino {
+			continue
+		}
+		link := fmt.ctprintf("/proc/%d/map_files/%x-%x", tgid, record.start, record.end)
+		return strings.trim_suffix(read_link(link), " (deleted)")
+	}
+	return ""
+}
+
+// The fields that say what a performance event is and what it can see.
+write_perf_kind :: proc(
+	d: ^Daemon,
+	b: ^strings.Builder,
+	type: u32,
+	config: u64,
+	bp_type: u32,
+	cpu: i32,
+	sample_type: u64,
+	flags: Perf_Flags,
+) {
+	fmt.sbprintf(
+		b,
+		`"pmu":"%s","pmu_type":%d,"config":%d,"bp_type":%d,"cpu":%d,"sample_type":%d,"exclude_user":%v,"aux":%v`,
+		pmu_name(d, type), type, config, bp_type, cpu, sample_type, .Exclude_User in flags, .Aux in flags,
+	)
+}
+
+// Lists, for a session that has just started, the performance events open
+// on a whole CPU that can see into user space. The kernel side reports such
+// an event when it is opened, but one opened before the game started
+// observes it all the same. One record per process and kind, as for new
+// ones: a profiler has one open on each CPU.
+list_open_perf_events :: proc(d: ^Daemon, session: u64) {
+	data, ok := read_iterator(d.perf_iterator)
+	if !ok {
+		emitf(d, session, `{{"type":"existing_perf_events","session":%d,"listed":false}}`, session)
+		return
+	}
+	Kind :: struct {
+		tgid:     u32,
+		type:     u32,
+		start_ns: u64,
+		config:   u64,
+	}
+	seen := make(map[Kind]struct{}, context.temp_allocator)
+	b := strings.builder_make(context.temp_allocator)
+	for offset := 0; offset + size_of(Open_Perf_Record) <= len(data); offset += size_of(Open_Perf_Record) {
+		record := (^Open_Perf_Record)(&data[offset])
+		kind := Kind{record.holder.tgid, record.type, record.holder.start_ns, record.config}
+		if kind in seen {
+			continue
+		}
+		seen[kind] = {}
+		strings.builder_reset(&b)
+		fmt.sbprintf(&b, `{{"type":"existing_perf","session":%d,`, session)
+		write_perf_kind(d, &b, record.type, record.config, record.bp_type, record.cpu, record.sample_type, record.flags)
+		strings.write_byte(&b, ',')
+		finish_with_actor(d, session, &b, &record.holder)
+		report_actor(d, &record.holder, session, "")
+	}
+	emitf(d, session, `{{"type":"existing_perf_events","session":%d,"listed":true,"count":%d}}`, session, len(seen))
 }
 
 PMU_DIRECTORY :: "/sys/bus/event_source/devices"

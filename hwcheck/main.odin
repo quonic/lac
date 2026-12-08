@@ -7,11 +7,13 @@ package main
 // in what they do.
 //
 //   lac-hwcheck [--save <directory>] [--ek-roots <directory>] [--ek-cert <file>]
+//               [--endorsement-auth <file>]
 //
 // It loads no eBPF and needs no lacd, so it does nothing a machine you care
 // about would mind: it reads the TPM's registers, event log and EK
 // certificates, and has the TPM make keys it does not keep, sign quotes
-// with them and decrypt challenges made for them. It needs to be
+// with them and decrypt challenges made for them, and times how long it
+// takes to sign. It needs to be
 // root, or in the group that may use /dev/tpmrm0 and read the event log
 // ("tss" on most distributions).
 //
@@ -27,17 +29,24 @@ package main
 // does not hold its own: firmware TPMs, whose makers hand the certificate out
 // online instead. tpm2_getekcertificate from tpm2-tools fetches it.
 //
+// --endorsement-auth names a file with the endorsement hierarchy's password,
+// for a machine whose owner set one, as lacd is given it (one newline at the
+// end is not part of it). Without it, such a machine's EKs cannot be made
+// unless one is kept in the TPM, and this says so.
+//
 // --save writes what it fetched and what the checks made of it to a new
 // directory, to bring back to wherever lac is being worked on. Those files
 // identify the machine.
 
 import "core:crypto"
+import "core:crypto/ecdsa"
 import "core:crypto/hash"
 import "core:encoding/pem"
 import "core:fmt"
 import "core:os"
 import "core:slice"
 import "core:strings"
+import "core:time"
 
 import "../ekroots"
 import "../evidence"
@@ -49,6 +58,7 @@ failed := false
 saved: map[string]string
 roots_directory := ""
 certificate_file := ""
+endorsement_auth_file := ""
 
 ok :: proc(description: string) {
 	fmt.printfln("ok - %s", description)
@@ -84,8 +94,11 @@ main :: proc() {
 			roots_directory = args[1]
 		case len(args) >= 2 && args[0] == "--ek-cert":
 			certificate_file = args[1]
+		case len(args) >= 2 && args[0] == "--endorsement-auth":
+			endorsement_auth_file = args[1]
 		case:
 			fmt.eprintln("usage: lac-hwcheck [--save <directory>] [--ek-roots <directory>] [--ek-cert <file>]")
+			fmt.eprintln("                   [--endorsement-auth <file>]")
 			os.exit(2)
 		}
 		args = args[2:]
@@ -102,12 +115,30 @@ main :: proc() {
 
 check_tpm :: proc() {
 	t: tpm.Tpm
+	if endorsement_auth_file != "" {
+		data, err := os.read_entire_file(endorsement_auth_file, context.allocator)
+		if !check(err == nil, fmt.aprintf("the endorsement hierarchy's password can be read from %s", endorsement_auth_file)) {
+			return
+		}
+		t.endorsement_auth = transmute([]u8)strings.trim_suffix(strings.trim_suffix(string(data), "\n"), "\r")
+	}
 	if !check(tpm.open(&t), "the TPM can be opened, and makes a signing key (" + tpm.TPM_DEVICE + ")") {
 		note("is there a TPM 2.0, and is this run as root or in the group that owns %s?", tpm.TPM_DEVICE)
 		return
 	}
 	defer tpm.close(&t)
 	note("the TPM's signing key (ak): %s", evidence.to_hex(t.ak[:]))
+	switch t.ak_hierarchy {
+	case tpm.TPM_RH_ENDORSEMENT:
+		note("the signing key is made under the endorsement hierarchy")
+	case tpm.TPM_RH_OWNER:
+		note("the signing key is made under the owner hierarchy: the endorsement hierarchy has a password")
+	case tpm.TPM_RH_NULL:
+		note("the signing key is made under the null hierarchy, and changes at every reboot: the endorsement and owner hierarchies have passwords")
+	}
+	if t.endorsement.auth_refused {
+		note("endorsement auth required: the endorsement hierarchy has a password, so some EKs could not be made; give it with --endorsement-auth")
+	}
 
 	// A nonce, as a receiver would send, and a stand-in for lacd's key.
 	nonce_bytes: [16]u8
@@ -117,14 +148,43 @@ check_tpm :: proc() {
 	nonce := strings.clone(evidence.to_hex(nonce_bytes[:]))
 	key_hex := strings.clone(evidence.to_hex(key[:]))
 
-	quote, signature, values, quoted := tpm.attest(&t, evidence.qualifying_data(key[:], nonce))
+	// And a stand-in for where a session's log stands.
+	checkpoint := evidence.Checkpoint {
+		session = 2,
+		last    = 1,
+	}
+	crypto.rand_bytes(checkpoint.chain[:])
+
+	quote, signature, values, quoted := tpm.attest(&t, evidence.qualifying_data(key[:], checkpoint, nonce))
 	if !check(quoted, "the TPM quotes its registers") {
 		return
 	}
+	// The logs of what was measured after boot, read after the quote as
+	// lacd reads them.
+	systemd_log = tpm.make_growing_log(tpm.SYSTEMD_LOG_PATH, evidence.MAX_LOG_SIZE[.Systemd], lock = true)
+	ima_log = tpm.make_growing_log(tpm.IMA_LOG_PATH, evidence.MAX_LOG_SIZE[.Ima])
+	tpm.update_growing_log(&systemd_log)
+	tpm.update_growing_log(&ima_log)
+	firmware_log = tpm.read_event_log()
+	sizes := [evidence.Measurement_Log]int {
+		.Firmware = len(firmware_log),
+		.Systemd  = len(systemd_log.data),
+		.Ima      = len(ima_log.data),
+	}
+	logs: [evidence.Measurement_Log]evidence.Log_State
+	for size, which in sizes {
+		logs[which] = {size = size} if size > 0 else {problem = "none"}
+	}
+	if systemd_log.too_large {
+		logs[.Systemd] = {problem = "too large"}
+	}
+	if ima_log.too_large {
+		logs[.Ima] = {problem = "too large"}
+	}
 	b := strings.builder_make()
 	evidence.write_attestation(
-		&b, nonce, key[:], t.ak[:], quote, signature[:], values,
-		t.endorsement.keys[:], t.endorsement.chain[:],
+		&b, nonce, key[:], checkpoint, t.ak[:], quote, signature[:], values,
+		t.endorsement.keys[:], t.endorsement.chain[:], tpm.read_kernel_cmdline(), logs,
 	)
 	attestation := strings.to_string(b)
 	saved["attestation.json"] = attestation
@@ -139,6 +199,45 @@ check_tpm :: proc() {
 	check_event_log(result)
 	check_endorsement(&t, result)
 	check_activation(&t, result)
+	check_signing_time(&t)
+}
+
+// How long the TPM takes to sign, which is what signing each report in the
+// TPM, instead of with the key in lacd's memory, would cost lacd's only
+// thread per report. Through /dev/tpmrm0 this includes the kernel saving and
+// loading the key around each command.
+check_signing_time :: proc(t: ^tpm.Tpm) {
+	handle, point, made := tpm.create_signing_key(t)
+	if !check(made, "the TPM makes a key that signs what it is given") {
+		return
+	}
+	defer tpm.flush(t, handle)
+	public_key: ecdsa.Public_Key
+	if !check(ecdsa.public_key_set_bytes(&public_key, .SECP256R1, point[:]), "its public key is a P-256 point") {
+		return
+	}
+
+	SIGNINGS :: 10
+	message := transmute([]u8)string("a report statement\n")
+	digest: evidence.Digest
+	hash.hash_bytes_to_buffer(.SHA256, message, digest[:])
+	times: [SIGNINGS]f64
+	verified := true
+	for &took in times {
+		start := time.tick_now()
+		signature, signed := tpm.sign(t, handle, digest)
+		took = time.duration_milliseconds(time.tick_since(start))
+		if !check(signed, "the TPM signs with it") {
+			return
+		}
+		verified &&= ecdsa.verify_raw(&public_key, .SHA256, message, signature[:])
+	}
+	check(verified, "the TPM's signatures with it verify")
+	slice.sort(times[:])
+	note(
+		"TPM2_Sign (ECDSA P-256), %d times: fastest %.1f ms, median %.1f ms, slowest %.1f ms",
+		SIGNINGS, times[0], times[SIGNINGS / 2], times[SIGNINGS - 1],
+	)
 }
 
 // Has the TPM answer a challenge made for each of its EKs, as a receiver
@@ -160,7 +259,9 @@ check_activation :: proc(t: ^tpm.Tpm, result: evidence.Attestation) {
 			refused == .None && string(given) == string(secret[:]),
 			fmt.aprintf("the TPM answers a challenge made for its %s EK and its signing key", key.template),
 		)
-		if refused != .None {
+		if refused == .Auth_Required {
+			note("problem: endorsement auth required; give the endorsement hierarchy's password with --endorsement-auth")
+		} else if refused != .None {
 			note("problem: %v", refused)
 		}
 	}
@@ -186,6 +287,9 @@ check_endorsement :: proc(t: ^tpm.Tpm, result: evidence.Attestation) {
 	note("NV indices where EK certificates and templates are kept: %v", indices[:])
 	note("certificates of the EK's chain held by the TPM: %d", len(e.chain))
 	if !check(len(result.ek) > 0, "the TPM makes an endorsement key from a standard template") {
+		if e.auth_refused {
+			note("problem: endorsement auth required; give the endorsement hierarchy's password with --endorsement-auth")
+		}
 		return
 	}
 	with_certificate := 0
@@ -225,6 +329,10 @@ check_endorsement :: proc(t: ^tpm.Tpm, result: evidence.Attestation) {
 		}
 	}
 	ek := evidence.check_ek(result.ek, result.ek_chain, extra, &store)
+	if roots_directory == "" {
+		ek.roots_as_of = ekroots.as_of()
+		note("EK roots built in as of %s", ek.roots_as_of)
+	}
 	b := strings.builder_make()
 	strings.write_byte(&b, '{')
 	evidence.write_ek_check(&b, ek)
@@ -238,6 +346,12 @@ check_endorsement :: proc(t: ^tpm.Tpm, result: evidence.Attestation) {
 		note("issued by: %s", ek.issuer)
 	} else {
 		note("root: %s", ek.root)
+		if ek.issuer_matched_by == "key_id" {
+			note("its issuer is a certificate the TPM holds, found by key identifier: none has the name it gives")
+		}
+		if ek.weak != "" {
+			note("the chain holds only with a %s signature", ek.weak)
+		}
 	}
 	note("TPM maker %s, model %s, version %s", ek.manufacturer, ek.model, ek.version)
 }
@@ -270,31 +384,58 @@ check_against_kernel :: proc(result: evidence.Attestation) {
 	check(differ == 0, "the quoted registers are the ones the kernel shows")
 }
 
+// The event logs, as read right after the quote.
+firmware_log: []u8
+systemd_log, ima_log: tpm.Growing_Log
+
 check_event_log :: proc(result: evidence.Attestation) {
-	log := tpm.read_event_log()
+	log := firmware_log
 	if !check(log != nil, "the TPM event log can be read (" + tpm.EVENT_LOG_PATH + ")") {
 		return
 	}
 	note("event log: %d bytes", len(log))
+	note("systemd's log: %d bytes (%s)", len(systemd_log.data), tpm.SYSTEMD_LOG_PATH)
+	note("IMA's log: %d bytes (%s)", len(ima_log.data), tpm.IMA_LOG_PATH)
 
-	// As lacd sends it and lac-verify puts it back together.
-	digest: evidence.Digest
-	hash.hash_bytes_to_buffer(.SHA256, log, digest[:])
+	// As lacd sends them and lac-verify puts them back together.
 	b := strings.builder_make()
-	for offset := 0; offset < len(log); offset += evidence.EVENT_LOG_PIECE {
-		evidence.write_event_log_piece(&b, log, digest, offset)
+	all := [evidence.Measurement_Log][]u8 {
+		.Firmware = log,
+		.Systemd  = systemd_log.data[:],
+		.Ima      = ima_log.data[:],
+	}
+	for data, which in all {
+		digest: evidence.Digest
+		hash.hash_bytes_to_buffer(.SHA256, data, digest[:])
+		for offset := 0; offset < len(data); offset += evidence.EVENT_LOG_PIECE {
+			evidence.write_event_log_piece(&b, which, data, digest, offset)
+		}
 	}
 	pieces := strings.to_string(b)
 	saved["eventlog.jsonl"] = pieces
-	assembled, problem := evidence.assemble_event_log(pieces)
-	check(problem == "" && slice.equal(assembled, log), "the event log survives being sent in pieces")
+	assembled, problems, problem := evidence.assemble_event_logs(pieces)
+	same := problem == ""
+	for which in evidence.Measurement_Log {
+		same &&= problems[which] == "" && slice.equal(assembled[which], all[which])
+	}
+	check(same, "the event logs survive being sent in pieces")
 
 	events, parse_problem := evidence.parse_event_log(log)
 	if !check(parse_problem == "", "the event log can be read as a TCG crypto-agile log") {
 		note("problem: %s", parse_problem)
 		return
 	}
-	boot := evidence.read_boot(log, result.pcr_mask, result.pcr_values)
+	runtime_log :: proc(data: []u8) -> Maybe(evidence.Runtime_Log) {
+		return evidence.Runtime_Log{data = data} if len(data) > 0 else nil
+	}
+	boot := evidence.read_boot(
+		log,
+		result.pcr_mask,
+		result.pcr_values,
+		cmdline = result.cmdline,
+		systemd = runtime_log(systemd_log.data[:]),
+		ima = runtime_log(ima_log.data[:]),
+	)
 	check(boot.problem == "", "the event log can be replayed")
 	check(boot.unexplained & 0xff == 0, "the firmware's registers (0 to 7) replay to the quoted values")
 	check(boot.mismatched == 0, "every event read from the log agrees with its digest")
@@ -320,8 +461,23 @@ check_event_log :: proc(result: evidence.Attestation) {
 	for application in boot.boot_applications {
 		note("boot application: %s %s", application.digest, application.claimed_path)
 	}
-	if cmdline, known := boot.kernel_cmdline.?; known {
-		note("kernel command line: %s", cmdline)
+	for cmdline in boot.kernel_cmdlines {
+		note("kernel command line, register %d, from %s: %s", cmdline.register, cmdline.source, cmdline.text)
+	}
+	if _, known := boot.kernel_cmdline.?; !known {
+		note("kernel command line: none that the log shows (the kernel's: %s)", result.cmdline)
+	}
+	if systemd, given := boot.systemd.?; given {
+		note("systemd's log: %d records, %d covered by the quote, problem: %q", systemd.records, systemd.used, systemd.problem)
+		for measurement in systemd.measurements {
+			note("systemd measured, register %d, %s: %s", measurement.register, measurement.type, measurement.text)
+		}
+	}
+	if ima, given := boot.ima.?; given {
+		note(
+			"IMA's log: %d entries, %d covered by the quote, %d violations, problem: %q",
+			ima.entries, ima.used, ima.violations, ima.problem,
+		)
 	}
 
 	// Which kinds of event there are, for working out what else is worth
@@ -371,6 +527,7 @@ save :: proc(directory: string) {
 		}
 	}
 	fmt.eprintfln("lac-hwcheck: saved %d files in %s.", len(names), directory)
-	fmt.eprintln("lac-hwcheck: they identify this machine (its TPM's key, its firmware and what it booted);")
+	fmt.eprintln("lac-hwcheck: they identify this machine (its TPM's key, its firmware and what it booted,")
+	fmt.eprintln("lac-hwcheck: and where IMA measures files, which files were used);")
 	fmt.eprintln("lac-hwcheck: share them only with people you would tell that to.")
 }

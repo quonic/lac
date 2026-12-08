@@ -4,8 +4,9 @@ package evidence
 // What a receiver remembers about one game's lacd between replies, for
 // receivers that let lac-verify keep it ("--state <file>"). One state
 // follows one game on one machine: the run of lacd it talks to (its key),
-// the game's log in it (session, last record and chain value), what the
-// records said about the IOMMU and the heartbeats, the TPM it attested
+// the game's log in it (session, last record and chain value), the
+// checkpoint of an attestation that the reports have not reached yet, what
+// the records said about the IOMMU and the heartbeats, the TPM it attested
 // with, and the nonces and challenges handed out and not yet answered.
 //
 // Everything here works on a State in memory; reading and writing the file,
@@ -35,6 +36,11 @@ State :: struct {
 	session:        u64,
 	last:           u64,
 	chain:          string,
+	// A checkpoint of this log from an attestation, beyond `last`: the
+	// record number and chain value the TPM vouched for, which the next
+	// reports must agree with once they reach it. "" if there is none.
+	checkpoint_last:  u64,
+	checkpoint_chain: string,
 	// What the last record that spoke of the IOMMU said: "met", "unmet",
 	// or "" if none has yet.
 	iommu:          string,
@@ -192,16 +198,20 @@ check_report :: proc(
 ) -> (result: State_Report) {
 	statement, _ := peek_statement(text)
 	expected := Expectation {
-		nonce = nonce if nonce != "" else statement.nonce,
-		after = state.last,
-		key   = state.key,
-		chain = state.chain,
+		nonce            = nonce if nonce != "" else statement.nonce,
+		after            = state.last,
+		key              = state.key,
+		chain            = state.chain,
+		checkpoint_last  = state.checkpoint_last,
+		checkpoint_chain = state.checkpoint_chain,
 	}
 	new_log := state.key != "" && (statement.key != state.key || statement.session != state.session)
 	if new_log {
 		expected.after = 0
 		expected.key = ""
 		expected.chain = ""
+		expected.checkpoint_last = 0
+		expected.checkpoint_chain = ""
 		result.previous_key = state.key
 		result.previous_session = state.session
 	}
@@ -235,6 +245,10 @@ check_report :: proc(
 	state.session = result.session
 	state.last = result.last
 	state.chain = result.chain
+	if new_log || result.checkpoint {
+		state.checkpoint_last = 0
+		state.checkpoint_chain = ""
+	}
 
 	stated, any_unmet, last_met := read_iommu(result.report)
 	if stated {
@@ -338,6 +352,11 @@ State_Attestation :: struct {
 	previous:          Maybe(Previous_Attestation),
 	// Whether a challenge for this TPM key was answered before.
 	activated:         bool,
+	// What became of its checkpoint: "agreed" with the last report checked,
+	// "pending" for the reports to come, or "unchecked" if it is of
+	// another session, or of a record before the last one checked, whose
+	// chain value the state no longer has.
+	checkpoint:        string,
 }
 
 // Checks an attestation of the state's report key with the state's TPM key,
@@ -363,10 +382,25 @@ check_attestation :: proc(
 	if !result.valid {
 		return
 	}
+	switch {
+	case result.session != state.session || result.last < state.last:
+		result.checkpoint = "unchecked"
+	case result.last == state.last:
+		if result.chain != state.chain {
+			return {attestation = {problem = "records do not match the attested checkpoint"}}
+		}
+		result.checkpoint = "agreed"
+	case:
+		result.checkpoint = "pending"
+	}
 	if problem := use_nonce(state, expected.nonce, now); problem != "" {
 		return {attestation = {problem = problem}}
 	}
 	forget_expired(state, now)
+	if result.checkpoint == "pending" {
+		state.checkpoint_last = result.last
+		state.checkpoint_chain = result.chain
+	}
 	if state.ak != "" {
 		result.previous = Previous_Attestation{state.reset_count, state.restart_count, state.ek_certificate, state.ek_verified}
 	}
@@ -393,6 +427,7 @@ write_attestation_facts :: proc(b: ^strings.Builder, result: State_Attestation) 
 			previous.reset_count, previous.restart_count, previous.ek_certificate, previous.ek_verified,
 		)
 	}
+	fmt.sbprintf(b, `,"checkpoint":"%s"`, result.checkpoint)
 }
 
 // Records a challenge made for the state's TPM key, and its answer.

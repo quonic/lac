@@ -391,3 +391,89 @@ a_state_survives_being_written_and_read :: proc(t: ^testing.T) {
 	_, ok = state_parse(`not json`, context.temp_allocator)
 	testing.expect(t, !ok)
 }
+
+@(test)
+the_state_keeps_an_attested_checkpoint_until_a_report_reaches_it :: proc(t: ^testing.T) {
+	r: Run
+	start_run(&r)
+	add(&r, `{"type":"test"}`, `{"type":"test"}`)
+	state := new_state()
+	testing.expect(t, fetch_with(&state, &r, 10).valid)
+
+	// An attestation of record 4, which the receiver has not fetched yet.
+	add(&r, `{"type":"test"}`, `{"type":"test"}`)
+	state.checkpoint_last = 4
+	state.checkpoint_chain = strings.clone(to_hex(r.log.chain[:]), context.temp_allocator)
+	add(&r, `{"type":"test"}`)
+
+	// Records that continue the ones fetched but disagree with it, signed
+	// with a copy of the key.
+	forged: Run
+	forged.private_key = r.private_key
+	forged.key = r.key
+	key: [KEY_SIZE]u8
+	ed25519.private_key_public_bytes(&r.private_key, key[:])
+	log_init(&forged.log, key[:], 2, 1 << 20, context.temp_allocator)
+	add(&forged, `{"type":"test"}`, `{"type":"test"}`, `{"type":"other"}`, `{"type":"test"}`, `{"type":"test"}`)
+	refused := fetch_with(&state, &forged, 11)
+	testing.expect_value(t, refused.problem, "records do not match the attested checkpoint")
+	testing.expect_value(t, state.last, 2)
+
+	reached := fetch_with(&state, &r, 12)
+	testing.expect_value(t, reached.problem, "")
+	testing.expect(t, reached.checkpoint)
+	testing.expect_value(t, state.checkpoint_chain, "")
+
+	// One a report has not reached yet stays.
+	state.checkpoint_last = 10
+	state.checkpoint_chain = strings.repeat("cc", 32, context.temp_allocator)
+	add(&r, `{"type":"test"}`)
+	short := fetch_with(&state, &r, 13)
+	testing.expect(t, short.valid)
+	testing.expect(t, !short.checkpoint)
+	testing.expect_value(t, state.checkpoint_last, 10)
+
+	// And one that a report reaches and disagrees with makes it invalid.
+	for _ in 0 ..< 5 {
+		add(&r, `{"type":"test"}`)
+	}
+	before := state.last
+	wrong := fetch_with(&state, &r, 14)
+	testing.expect_value(t, wrong.problem, "records do not match the attested checkpoint")
+	testing.expect_value(t, state.last, before)
+}
+
+@(test)
+an_attestation_s_checkpoint_is_checked_or_kept :: proc(t: ^testing.T) {
+	values := some_registers()
+	// make_quote's checkpoint: session 2, record 4, chain cc00…00cc.
+	attested_chain := strings.concatenate({"cc", strings.repeat("00", 30, context.temp_allocator), "cc"}, context.temp_allocator)
+
+	attest_with :: proc(state: ^State, values: []Digest, now: i64) -> State_Attestation {
+		nonce := nonce_of(state, now)
+		q := make_quote(nonce, values, values)
+		state.key = q.key
+		state.ak = ""
+		return check_attestation(state, q.record, "", now, context.temp_allocator)
+	}
+
+	state := new_state()
+	state.session, state.last, state.chain = 2, 4, attested_chain
+	testing.expect_value(t, attest_with(&state, values, 10).checkpoint, "agreed")
+	testing.expect_value(t, state.checkpoint_chain, "")
+
+	state.chain = strings.repeat("dd", 32, context.temp_allocator)
+	testing.expect_value(t, attest_with(&state, values, 11).problem, "records do not match the attested checkpoint")
+
+	state.last, state.chain = 3, strings.repeat("dd", 32, context.temp_allocator)
+	testing.expect_value(t, attest_with(&state, values, 12).checkpoint, "pending")
+	testing.expect_value(t, state.checkpoint_last, 4)
+	testing.expect_value(t, state.checkpoint_chain, attested_chain)
+
+	state.checkpoint_last, state.checkpoint_chain = 0, ""
+	state.last = 5
+	testing.expect_value(t, attest_with(&state, values, 13).checkpoint, "unchecked")
+	state.last, state.session = 3, 7
+	testing.expect_value(t, attest_with(&state, values, 14).checkpoint, "unchecked")
+	testing.expect_value(t, state.checkpoint_chain, "")
+}

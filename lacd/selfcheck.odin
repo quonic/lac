@@ -172,8 +172,7 @@ heartbeat :: proc(d: ^Daemon) {
 	d.heartbeat_due = now_ns(d) + d.heartbeat_interval
 	d.heartbeats += 1
 
-	processes_checked := check_processes(d)
-	modules_checked := check_modules(d)
+	processes_checked, modules_checked := compare_lists(d)
 
 	b := strings.builder_make(context.temp_allocator)
 	fmt.sbprintf(

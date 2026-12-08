@@ -2,86 +2,167 @@
 
 - None of this has been tried with a real game under Proton or Wine. What the
   tests run is the Steam Linux Runtime container, with a stand-in for the
-  game inside it, and a stand-in for Wine's server. Steam installed as a
-  Flatpak has not been tried at all; there, `lac` and lacd's socket both
-  have to be made visible to the sandbox first.
-- A `connect` is reported for sockets that started listening when their
-  process was already in a session, which under `lac run` is all of them. It
-  covers stream and sequenced-packet unix sockets, not datagram sockets, and
-  no other way processes have of asking things of each other.
+  game inside it, and a stand-in for Wine's server.
+- Under the Steam Flatpak, `lac run %command%` does not cover a game in the
+  Steam Linux Runtime, which includes every game under Proton: the runtime
+  has `flatpak-portal` start the game, outside the session. A native game
+  there can register itself; a Windows game cannot. `lac` and lacd's socket
+  also have to be made visible to the sandbox first, and none of this has
+  been tried with the Steam Flatpak itself. See
+  [game-integration.md](game-integration.md#steam-as-a-flatpak).
+- A `connect` covers unix sockets only, and no other way processes have of
+  asking things of each other, such as signals, shared memory, or TCP and
+  UDP on the loopback address. A datagram socket counts as a game's only if
+  the game made it after it registered; one made before, which under
+  `lac run` none is, is not covered.
 - A Wine server that was already running when the game was started through
-  `lac run` is not part of the session. What it does to the game is then
-  reported as access from outside, and connections to it are not reported.
-- The SELinux module has not been used where SELinux refuses things; see
-  [installing.md](installing.md#selinux).
+  `lac run` is not part of the session. `lac run` waits up to four seconds
+  for this user's Wine servers to exit, which a server left over from the
+  last launch does three seconds after its last client. One that stays is
+  reported through the game's `connect_out` to it, and what it does to the
+  game as access from outside.
 - There is no distribution package. One would need the Odin compiler to be
   packaged first.
-- A new child process can be looked up by id for an instant before it is
-  marked as part of the session.
-- A process that attaches and exits before lacd has looked at it is reported
-  without its program's name and hash. Its parent is still identified.
-- Hashing runs on lacd's only thread. While it hashes a large file, events
-  wait in a 1 MiB buffer; if that fills up, events are dropped, which shows as
-  a gap in `seq`.
-- A mapping that is removed again within 50 ms produces an `exec_map` event
-  but no `mapping` record.
-- Changing the pages of a file that is already mapped is not detected.
-- Events about the kernel start when lacd does. Modules loaded earlier appear
-  only in `tainted_modules`, and only if they carry a taint flag, and are
-  compared between `/proc/modules` and `/sys/module` only.
+- The program of a process that attaches and exits before lacd has looked
+  at it is found by the path the kernel side recorded. If that file was
+  deleted or replaced in the meantime, the `actor` record names it but has
+  no hash.
+- For a `kernel_access` that the kernel refused, the kernel side has no path
+  for the actor's program, so an actor that has exited before lacd looks
+  has no program and no hash in its `actor` record.
+- lacd reads files to hash them one at a time. While it reads a large one,
+  the records naming other files wait, and if 512 files are waiting, the next
+  one is not hashed (`"hash_error":"busy"`). Events and heartbeats do not
+  wait. They can still be dropped when they come faster than lacd prints
+  them for long enough to fill the kernel side's 1 MiB buffer, which shows in
+  `dropped`; the tests start 40,000 processes in about two seconds without a
+  drop.
+- A file that was mapped and unmapped again within 50 ms is hashed by the
+  path it was mapped from. If it was deleted or replaced in that time, its
+  `mapping` record has no hash. An `mprotect` that makes a file mapping
+  executable is limited like the others to one event per process per
+  second, and one left out of those is only found if it is still mapped
+  when lacd looks. Its event names the file but not its path, which Linux
+  6.12 does not let that hook read, so if the mapping is gone by then, its
+  `mapping` record has no path and no hash.
+- Changes to a file that a game has mapped executable are not seen when
+  they are made by writing to the block device under the filesystem, by the
+  server of a network filesystem or FUSE, or through a writable shared
+  mapping made before lacd started. On overlayfs, a write to the file
+  underneath, through the directory it lives in rather than through the
+  overlay, is not seen either.
+- A file remembers 8 sessions that mapped it. Sessions that have ended
+  keep their place, so a library that many games have mapped since lacd
+  started, such as libc, runs out; lacd then finds the sessions to tell
+  among the processes it knows of, which covers the ones whose mapping it
+  has seen.
+- Events about the kernel start when lacd does, which is in early boot, after
+  the initramfs. The modules the initramfs loaded are reported as lacd finds
+  them: with the file `modules.dep` names for them now, which a build ID that
+  matches ties to the loaded module only as far as "built the same".
+- The kernel's list of modules that lacd compares `/proc/modules` and
+  `/sys/module` with is read from the same list `/proc/modules` is. A module
+  that takes itself off that list is in none of them, and is noticed only if
+  lacd saw it loaded or found it at startup.
+- If the TPM's driver is a module, it can be loaded after lacd starts. The
+  platform record then has `"tpm_version":null`, although attestations work
+  once the driver is there.
 - The checks lacd runs on itself and on the lists run on the machine being
   judged. They catch lists that were made to disagree and hooks that stopped
   working; whoever controls the kernel can make everything agree.
   Heartbeats are in every report; `lac-verify --state` notices them stop
   (`--require heartbeat`), and a receiver that keeps no state has to look
   itself.
-- A `mismatch` takes two heartbeats to be reported, so 20 seconds by default.
+- The lists are compared at each heartbeat, and again a second after one
+  finds something new. A disagreement is reported up to one interval and a
+  second after it starts, 11 seconds by default, and one that lasts less
+  than an interval can go unnoticed.
 - lacd's signing key is in its memory. Root on the machine can read it there;
   doing so is an access to session 1 and is reported, by a lacd that is still
-  honest.
-- Activation with an EK of the low range (`L-1`, `L-2`) uses the
-  endorsement hierarchy's password, which is empty unless the machine's
-  owner set one. If they did, lacd answers `error tpm failed`; a high-range
-  EK (`H-3`), where the TPM has one, does not need it.
+  honest. A copy of the key can sign records after the receiver's last
+  attestation, whose checkpoint ties the records before it to the TPM; root
+  that can ask the TPM for quotes itself can make checkpoints too, unless the
+  boot state the attestation shows rules that out.
+- Where the machine's owner set a password on the TPM's endorsement
+  hierarchy and did not give it to lacd, an attestation carries only the EKs
+  kept in the TPM (at `0x81010001` and `0x81010002`), or none, and
+  activation answers `error endorsement auth required`; making an EK and
+  activating with a low-range one (`L-1`, `L-2`) both need the password.
+  Given it, lacd holds it in its memory, where root can read it.
+- Where the owner hierarchy has a password as well, the TPM's signing key
+  is made under the null hierarchy, and is a new key after every reboot.
 - A verified EK and a valid activation show that a real TPM signed the
   quote, not that the machine was not tampered with: what the registers say
   about the boot is still for the receiver to judge, and some TPMs have had
   flaws that let their keys be taken out of them.
 - The EK certificate identifies the machine's TPM, and so the machine, to
   every receiver of an attestation, the same way every time.
-- Whether an EK certificate was revoked is not checked.
-- Some makers' chains cannot be checked, and such a TPM fails with
-  `unsupported signature algorithm`: certificates signed with SHA-1 (older
-  Infineon and Nuvoton ones) or with P-521 keys (some Infineon, NationZ and
-  Nuvoton ones). Seven of the collection's certificates are not strict DER,
-  and are left out of the roots. Of its 334 intermediate authorities, 260
-  chain to a root LAC knows.
-- The roots are as of the last `tools/update-ek-roots`; a maker's new
-  authority is unknown until then.
+- Whether an EK certificate, or an authority above it, was revoked is
+  checked only against the revocation lists the receiver passes with
+  `--crl`, and is as fresh as they are; without them it is `unknown`. Delta
+  CRLs, indirect CRLs and CRLs that cover only part of an authority's
+  certificates are not used, nor is a CRL signed by any key but the issuer's
+  own.
+- Chains with certificates signed with SHA-1 (among the bundled authorities,
+  older Infineon ones) verify, and say `"weak":"sha1"`; those with P-521 keys
+  (roots of Infineon, NationZ, Nuvoton, Qualcomm and STMicro) verify too.
+  Six of the collection's certificates (STMicro intermediates) are not strict
+  DER, and are left out of the roots. Of its 335 intermediate authorities,
+  331 chain to a root LAC knows; `ekroots/MANIFEST` lists the other four and
+  why: they name their STMicro root in other string types than the root's
+  own certificate does, and names are matched byte for byte.
+- Issuers are found by name, except that an EK certificate whose issuer no
+  certificate is named after may chain through a certificate the TPM holds
+  with its key (`"issuer_matched_by":"key_id"`), as AMD Pluton TPMs need.
+  That is not done above the EK certificate, nor with a built-in or added
+  authority, nor where an authority of the chain has name constraints.
+- An authority of an EK certificate's chain is accepted if it is valid either
+  when the EK certificate was issued or now. One that has expired since makes
+  the revocation status `unknown`, never `good`.
+- The built-in roots are as of the last refresh (`roots_as_of` in the
+  verdict), which a monthly job proposes when Microsoft's collection changes
+  and which is made before each release; a receiver has it once it builds
+  again. Until then a maker's new authority is unknown, and a receiver adds
+  it with `--ek-roots-add`. The job only proposes a refresh; a person merges
+  it.
 - Records about the machine go to every registered game, so a game learns
-  which modules and eBPF programs were loaded and which programs touched
-  lacd-reported interfaces, though nothing about other games' sessions.
-- Asking the TPM blocks lacd for as long as the TPM takes, which on real
-  hardware can be a noticeable fraction of a second.
-- A performance event opened on a whole CPU instead of on a process observes
-  the game too, and is not reported.
-- User-space probes created through tracefs are not reported. Probes attached
-  as an eBPF link show up only as the `bpf_prog` event of their program.
-- `kernel_access` covers what the kernel allowed. With lockdown on, the
-  kernel refuses most of these operations before LAC is asked, and a refused
-  attempt is not reported.
-- On kernels before 6.11, a module's file is compared by inode and size only,
-  not by when it last changed.
-- A module whose path is longer than 255 bytes is reported without its path
-  and is not hashed.
+  which modules and eBPF programs were loaded and which programs did that,
+  opened a way into kernel memory or watched a whole CPU, with their paths.
+  It learns nothing about other games' sessions. The journal holds all of
+  it, so the user can see what was sent.
+- A performance event opened on a whole CPU is reported only if it can see
+  into user space; one that only counts is not. Those already open when a
+  game registers are listed for it then, and not again.
+- A user-space probe names a session only if that session had the file
+  mapped when the probe was placed. One placed before the game maps the file
+  is reported with session 0, and is not reported again when the game maps
+  it. Probes placed before lacd started are not reported. The program of
+  the process that placed one is recorded without its path, so if that
+  process has exited before lacd looks, its `actor` record has no program
+  and no hash.
+- A module whose path is longer than 4095 bytes is reported without its path
+  and is not hashed (`"hash_error":"path-too-long"`). So is the program of
+  an `actor` that has exited, if its path is that long.
 - `iommu` says what the kernel set up. A device can claim to be something
   else, and firmware can let a device reach memory before the kernel sets up
   the IOMMU; neither shows here.
-- Only the first `MokListRT` variable is read; shim splits very long lists
-  across several.
-- The event log is the firmware's. What systemd measures after boot, into
-  registers 11 to 15 on machines that use it, is not in it, so those
-  registers show as `unexplained`; so does register 10 where the kernel
-  measures files.
-- The kernel command line is read only as GRUB measures it. systemd-boot and
-  unified kernel images measure it elsewhere, and it is then `null`.
+- Registers 10, 11 and 15 replay only with IMA's and systemd's logs. IMA's
+  is handed out only where the machine's owner allows it, and up to 16 MiB;
+  otherwise register 10 is `unexplained` wherever IMA measures anything (it
+  always measures `boot_aggregate`). IMA's log in the oldest template,
+  `ima`, is not read. What else measures into registers 12 to 14 after
+  boot, and systemd's NV-index registers, is not covered. systemd's log has
+  been checked against systemd 259's `systemd-pcrextend` in the VM tests,
+  not against a machine that booted a unified kernel image.
+- lacd reads what systemd and IMA added to their logs at every attestation,
+  and IMA's whole log when it starts, on its thread that asks the TPM; a
+  large IMA log delays attestations, not the rest of lacd. Each time a log
+  grew, lacd copies and hashes it whole, so for a moment it holds it twice.
+- A kernel command line that a boot stage measures only as a digest (a
+  unified kernel image's built-in one, and the one Linux's EFI stub
+  measures) is reported only if it matches `/proc/cmdline`, which it does
+  not where the kernel adds to it itself. A unified kernel image's is read
+  from register 11, which replays only with systemd's log where systemd
+  measures into it after boot. The forms these are measured in were taken
+  from systemd's and Linux's sources and test logs built to match, not from
+  real machines' logs.
