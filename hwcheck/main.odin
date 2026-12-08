@@ -7,6 +7,7 @@ package main
 // in what they do.
 //
 //   lac-hwcheck [--save <directory>] [--ek-roots <directory>] [--ek-cert <file>]
+//               [--endorsement-auth <file>]
 //
 // It loads no eBPF and needs no lacd, so it does nothing a machine you care
 // about would mind: it reads the TPM's registers, event log and EK
@@ -26,6 +27,11 @@ package main
 // --ek-cert names a file with the EK certificate, DER or PEM, for a TPM that
 // does not hold its own: firmware TPMs, whose makers hand the certificate out
 // online instead. tpm2_getekcertificate from tpm2-tools fetches it.
+//
+// --endorsement-auth names a file with the endorsement hierarchy's password,
+// for a machine whose owner set one, as lacd is given it (one newline at the
+// end is not part of it). Without it, such a machine's EKs cannot be made
+// unless one is kept in the TPM, and this says so.
 //
 // --save writes what it fetched and what the checks made of it to a new
 // directory, to bring back to wherever lac is being worked on. Those files
@@ -49,6 +55,7 @@ failed := false
 saved: map[string]string
 roots_directory := ""
 certificate_file := ""
+endorsement_auth_file := ""
 
 ok :: proc(description: string) {
 	fmt.printfln("ok - %s", description)
@@ -84,8 +91,11 @@ main :: proc() {
 			roots_directory = args[1]
 		case len(args) >= 2 && args[0] == "--ek-cert":
 			certificate_file = args[1]
+		case len(args) >= 2 && args[0] == "--endorsement-auth":
+			endorsement_auth_file = args[1]
 		case:
 			fmt.eprintln("usage: lac-hwcheck [--save <directory>] [--ek-roots <directory>] [--ek-cert <file>]")
+			fmt.eprintln("                   [--endorsement-auth <file>]")
 			os.exit(2)
 		}
 		args = args[2:]
@@ -102,12 +112,30 @@ main :: proc() {
 
 check_tpm :: proc() {
 	t: tpm.Tpm
+	if endorsement_auth_file != "" {
+		data, err := os.read_entire_file(endorsement_auth_file, context.allocator)
+		if !check(err == nil, fmt.aprintf("the endorsement hierarchy's password can be read from %s", endorsement_auth_file)) {
+			return
+		}
+		t.endorsement_auth = transmute([]u8)strings.trim_suffix(strings.trim_suffix(string(data), "\n"), "\r")
+	}
 	if !check(tpm.open(&t), "the TPM can be opened, and makes a signing key (" + tpm.TPM_DEVICE + ")") {
 		note("is there a TPM 2.0, and is this run as root or in the group that owns %s?", tpm.TPM_DEVICE)
 		return
 	}
 	defer tpm.close(&t)
 	note("the TPM's signing key (ak): %s", evidence.to_hex(t.ak[:]))
+	switch t.ak_hierarchy {
+	case tpm.TPM_RH_ENDORSEMENT:
+		note("the signing key is made under the endorsement hierarchy")
+	case tpm.TPM_RH_OWNER:
+		note("the signing key is made under the owner hierarchy: the endorsement hierarchy has a password")
+	case tpm.TPM_RH_NULL:
+		note("the signing key is made under the null hierarchy, and changes at every reboot: the endorsement and owner hierarchies have passwords")
+	}
+	if t.endorsement.auth_refused {
+		note("endorsement auth required: the endorsement hierarchy has a password, so some EKs could not be made; give it with --endorsement-auth")
+	}
 
 	// A nonce, as a receiver would send, and a stand-in for lacd's key.
 	nonce_bytes: [16]u8
@@ -160,7 +188,9 @@ check_activation :: proc(t: ^tpm.Tpm, result: evidence.Attestation) {
 			refused == .None && string(given) == string(secret[:]),
 			fmt.aprintf("the TPM answers a challenge made for its %s EK and its signing key", key.template),
 		)
-		if refused != .None {
+		if refused == .Auth_Required {
+			note("problem: endorsement auth required; give the endorsement hierarchy's password with --endorsement-auth")
+		} else if refused != .None {
 			note("problem: %v", refused)
 		}
 	}
@@ -186,6 +216,9 @@ check_endorsement :: proc(t: ^tpm.Tpm, result: evidence.Attestation) {
 	note("NV indices where EK certificates and templates are kept: %v", indices[:])
 	note("certificates of the EK's chain held by the TPM: %d", len(e.chain))
 	if !check(len(result.ek) > 0, "the TPM makes an endorsement key from a standard template") {
+		if e.auth_refused {
+			note("problem: endorsement auth required; give the endorsement hierarchy's password with --endorsement-auth")
+		}
 		return
 	}
 	with_certificate := 0

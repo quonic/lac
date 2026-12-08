@@ -294,10 +294,26 @@ and a valid activation together say that a TPM its maker certified signed
 the quote.
 
 The signing key is the same every time on the same TPM, so a receiver that
-remembers which `ak` it has activated need not do it again. lacd answers a
-challenge at most once a second, together with `attest`. `-ENOKEY` means the
-challenge is for a kind of EK lacd does not make, and `-EKEYREJECTED` that
-the TPM refused it: it was made for another TPM or another key.
+remembers which `ak` it has activated need not do it again. lacd makes it
+under the TPM's endorsement hierarchy, or under the owner hierarchy where
+the endorsement hierarchy has a password lacd was not given; if both have
+passwords, it makes it under the null hierarchy, which no password locks but
+whose secret the TPM replaces at every reboot. Then `ak` is a new key after
+every reboot, and is to be activated again. Activation binds the key to the
+EK by its name, whatever the hierarchy, so it shows the same thing.
+
+lacd answers a challenge at most once a second, together with `attest`.
+`-ENOKEY` means the challenge is for a kind of EK lacd does not make,
+`-EKEYREJECTED` that the TPM refused it: it was made for another TPM or
+another key, and `-EACCES` (`error endorsement auth required`) that the TPM
+wants its endorsement hierarchy's password, which the machine's owner set and
+did not give lacd. A low-range EK (`L-1`, `L-2`) always needs that password
+to answer; a high-range one (`H-3`) needs it only to be made. Where the
+owner set a password and gave lacd none, an attestation carries only the EKs
+kept in the TPM at the TCG's handles, which need no password to read, and
+otherwise none (`"problem":"no endorsement key"`). How the owner gives lacd
+the password is in
+[installing.md](installing.md#a-tpm-whose-endorsement-hierarchy-has-a-password).
 
 ## The event log
 

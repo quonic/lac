@@ -76,10 +76,14 @@
 - lacd's signing key is in its memory. Root on the machine can read it there;
   doing so is an access to session 1 and is reported, by a lacd that is still
   honest.
-- Activation with an EK of the low range (`L-1`, `L-2`) uses the
-  endorsement hierarchy's password, which is empty unless the machine's
-  owner set one. If they did, lacd answers `error tpm failed`; a high-range
-  EK (`H-3`), where the TPM has one, does not need it.
+- Where the machine's owner set a password on the TPM's endorsement
+  hierarchy and did not give it to lacd, an attestation carries only the EKs
+  kept in the TPM (at `0x81010001` and `0x81010002`), or none, and
+  activation answers `error endorsement auth required`; making an EK and
+  activating with a low-range one (`L-1`, `L-2`) both need the password.
+  Given it, lacd holds it in its memory, where root can read it.
+- Where the owner hierarchy has a password as well, the TPM's signing key
+  is made under the null hierarchy, and is a new key after every reboot.
 - A verified EK and a valid activation show that a real TPM signed the
   quote, not that the machine was not tampered with: what the registers say
   about the boot is still for the receiver to judge, and some TPMs have had

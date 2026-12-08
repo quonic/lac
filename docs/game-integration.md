@@ -121,4 +121,17 @@ and so is the reply:
 | `activate <challenge>` | The TPM's answer to the challenge, on one line |
 
 Any of them can be answered with `error <reason>` instead. A nonce is 1 to 64
-lower-case hex digits.
+lower-case hex digits. The reasons, and what `lac_client` returns for each:
+
+| Reason | Returned | Means |
+|---|---|---|
+| `not registered` | `-EPERM` | The asking process is in no session |
+| `too many sessions` | `-EUSERS` | lacd already has as many as it allows |
+| `bad request`, `no such record` | `-EINVAL` | The request was malformed or asked past the end |
+| `busy` | `-EBUSY` | The TPM was asked less than a second ago, or is still busy with another request |
+| `no tpm` | `-ENODEV` | The machine has no usable TPM |
+| `tpm failed` | `-EIO` | The TPM did not do what it was asked |
+| `no event log` | `-ENOENT` | The machine has no TPM event log |
+| `unknown ek` | `-ENOKEY` | The challenge is for a kind of EK lacd does not make |
+| `refused` | `-EKEYREJECTED` | The TPM refused the challenge: it is for another TPM or another key |
+| `endorsement auth required` | `-EACCES` | The TPM wants its endorsement hierarchy's password, which the machine's owner set and did not give lacd; see [installing.md](installing.md#a-tpm-whose-endorsement-hierarchy-has-a-password) |

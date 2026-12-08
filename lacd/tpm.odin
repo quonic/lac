@@ -11,6 +11,8 @@ package main
 // keys, so only a worker thread speaks to it (see workers.odin). The client
 // that asked keeps its connection until the worker has answered.
 
+import "core:fmt"
+import "core:os"
 import "core:strings"
 
 import "../evidence"
@@ -27,6 +29,35 @@ Tpm :: struct {
 	next_allowed: i64, // in now_ns() time
 	// A client's request is with the worker.
 	busy:         bool,
+}
+
+// The endorsement hierarchy's password, which the TPM wants for making EKs
+// and for activation with a low-range one, if the machine's owner set one.
+// They give it to lacd as a systemd credential (LoadCredential= in the
+// unit), so it is read once, at start, from the directory systemd puts
+// credentials in. One newline at the end is not part of it. It is never
+// printed.
+CREDENTIAL_ENDORSEMENT_AUTH :: "endorsement-auth"
+
+// The longest password a TPM takes: the size of its largest digest.
+MAX_TPM_PASSWORD :: 64
+
+read_endorsement_auth :: proc() -> []u8 {
+	directory := os.get_env("CREDENTIALS_DIRECTORY", context.temp_allocator)
+	if directory == "" {
+		return nil
+	}
+	path := strings.concatenate({directory, "/", CREDENTIAL_ENDORSEMENT_AUTH}, context.temp_allocator)
+	data, err := os.read_entire_file(path, context.allocator)
+	if err != nil {
+		return nil
+	}
+	password := strings.trim_suffix(strings.trim_suffix(string(data), "\n"), "\r")
+	if len(password) > MAX_TPM_PASSWORD {
+		fmt.eprintln("lacd: the endorsement-auth credential is longer than a TPM password can be; not using it")
+		return nil
+	}
+	return transmute([]u8)password
 }
 
 Tpm_Request :: enum {
@@ -51,6 +82,9 @@ Tpm_Reply :: struct {
 }
 
 tpm_start :: proc(d: ^Daemon) {
+	// Read before the worker starts, which then has the device, the password
+	// with it, to itself.
+	d.tpm.device.endorsement_auth = read_endorsement_auth()
 	d.tpm.worker.run = run_tpm_job
 	d.tpm.worker.state = &d.tpm.device
 	worker_start(d, &d.tpm.worker, "lacd-tpm", TAG_TPM)
@@ -163,6 +197,8 @@ activate :: proc(device: ^tpm.Tpm, data: []u8) -> string {
 	case .None:
 	case .Unknown_Ek:
 		return "error unknown ek"
+	case .Auth_Required:
+		return "error endorsement auth required"
 	case .Refused:
 		return "error refused"
 	case .Failed:
