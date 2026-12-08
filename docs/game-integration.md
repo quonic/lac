@@ -69,6 +69,79 @@ then Wine, Wine's server, and the game, so all of them are in the session.
 - Process ids in a container can differ from the machine's. lacd is told who
   is calling by the kernel, and its records carry the machine's ids.
 
+## Steam as a Flatpak
+
+Steam installed from Flathub, `com.valvesoftware.Steam`, runs in a Flatpak
+sandbox, which has the Flatpak runtime's `/usr` and a `/run` of its own:
+neither `/usr/local/bin/lac` nor `/run/lac/lacd.sock` is in it. Both can be
+made visible, but that is not enough for most games; see
+[what it covers](#what-it-covers).
+
+### The socket
+
+Let the Steam Flatpak see lacd's socket, read-only:
+
+```sh
+flatpak override --user --filesystem=/run/lac:ro com.valvesoftware.Steam
+```
+
+Flatpak accepts this: of the paths under `/run`, it keeps only
+`/run/flatpak` and `/run/host` to itself. `/run/lac` has to exist when Steam
+starts, and lacd's unit makes it when lacd starts and removes it when lacd
+stops, so start lacd before Steam, and restart Steam whenever lacd has
+restarted.
+`flatpak override --user --nofilesystem=/run/lac com.valvesoftware.Steam`
+takes the permission away again.
+
+### lac
+
+Either copy `lac` into Steam's own directory, which the sandbox shows at the
+same path, and name it by its full path in the launch options:
+
+```sh
+cp /usr/local/bin/lac ~/.var/app/com.valvesoftware.Steam/lac
+```
+
+```
+/home/<you>/.var/app/com.valvesoftware.Steam/lac run %command%
+```
+
+The copy has to be made again after each update of `lac`. Or the game ships
+`lac`, as for the Steam Linux Runtime above, and the launch options name the
+game's copy by its full path in the Steam library.
+
+### A Flatpak extension
+
+An extension cannot do this. Flatpak mounts an extension's own files,
+read-only, at the place the app set aside for it, and takes the app's
+permissions from the app and from overrides, not from its extensions. A
+symbolic link in an extension would point into the sandbox's `/run`, where
+the socket is not. Only the override above, or the Steam Flatpak itself
+asking for `/run/lac`, shows the socket.
+
+### What it covers
+
+Under Flatpak, the Steam Linux Runtime does not start the game itself:
+pressure-vessel asks `flatpak-portal`, a service outside the sandbox, to
+start it in a new sandbox, and waits for it. The game is then a child of
+`flatpak-portal`, not of `lac`, and is not in the session `lac run`
+registered. `PRESSURE_VESSEL_FILESYSTEMS_RO` does nothing there either: the
+new sandbox shows what Flatpak lets Steam see, so with the override it shows
+the socket.
+
+- A game Steam starts directly, without the Steam Linux Runtime, is covered
+  by `lac run %command%`, as above.
+- A game in the Steam Linux Runtime, which includes every game under Proton,
+  is not. A native game there can register itself from inside: with the
+  client library, or by starting through its own copy of `lac run`. It
+  reaches lacd through the override.
+- A Windows game under Proton has no process of its own above Wine to do
+  that, so under the Steam Flatpak it is not covered.
+
+This comes from Flatpak's and pressure-vessel's source, and `make vm-test`
+acts it out with bwrap and a stand-in for `flatpak-portal`; it has not been
+tried with the Steam Flatpak itself.
+
 ## Fetching evidence
 
 Each call takes a buffer the size of `LAC_REPLY_MAX` and returns text for the
