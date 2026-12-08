@@ -37,7 +37,10 @@
 - A `mismatch` takes two heartbeats to be reported, so 20 seconds by default.
 - lacd's signing key is in its memory. Root on the machine can read it there;
   doing so is an access to session 1 and is reported, by a lacd that is still
-  honest.
+  honest. A copy of the key can sign records after the receiver's last
+  attestation, whose checkpoint ties the records before it to the TPM; root
+  that can ask the TPM for quotes itself can make checkpoints too, unless the
+  boot state the attestation shows rules that out.
 - Activation with an EK of the low range (`L-1`, `L-2`) uses the
   endorsement hierarchy's password, which is empty unless the machine's
   owner set one. If they did, lacd answers `error tpm failed`; a high-range

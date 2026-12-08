@@ -65,7 +65,9 @@ The VM tests only ever see a software TPM and the firmware QEMU boots with.
 `lac-hwcheck` tries the same TPM checks on a real machine's TPM and
 firmware. It loads no eBPF and needs no lacd: it reads the TPM's registers
 and event log, and has the TPM make keys it does not keep, sign with them
-and answer challenges made for them.
+and answer challenges made for them. It also times how long the TPM takes
+to sign (the `# TPM2_Sign` line), which is what signing every report in the
+TPM, rather than with the key in lacd's memory, would cost.
 Copy the project to the machine, then:
 
 ```sh

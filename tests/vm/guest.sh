@@ -385,6 +385,8 @@ in_report() { grep -q -- "$1" "$work/records"; }
 check "a game fetches its records and they verify" fetch_all
 check "the reports are signed with the key lacd announced" \
 	seen "\"type\":\"key\",\"alg\":\"ed25519\",\"key\":\"$key\""
+check "and it says the key is in lacd's memory, not the TPM's" \
+	seen "\"type\":\"key\",\"alg\":\"ed25519\",\"key\":\"$key\",\"in_tpm\":false}"
 check "a report starts with what lacd knows about the machine" \
 	[ "$(head -n 1 "$work/records" | cut -c1-18)" = '{"type":"platform"' ]
 check "a report holds what happened before the game registered" \
@@ -526,6 +528,26 @@ if [ -e /dev/tpmrm0 ]; then
 	check "the TPM's key is the same the next time" \
 		attested --nonce "$nonce" --key "$key" --ak "$ak" <"$work/attestation"
 
+	# --- The attestation's checkpoint of the session's log ---
+	check "the attestation's checkpoint is of the asking game's session" [ "$(verdict session)" = "$rsession" ]
+	checkpoint_last=$(verdict last) checkpoint_chain=$(verdict chain)
+	reported_against() { # reported_against <after> <lac-verify report options...>
+		local nonce
+		nonce=$(new_nonce)
+		ask report "$1" "$nonce" "$work/checkpoint.reply" || return 1
+		"$build/lac-verify" report --nonce "$nonce" --after "$1" --key "$key" "${@:2}" \
+			<"$work/checkpoint.reply" >"$work/verdict"
+	}
+	check "a report continues from the attested checkpoint" \
+		eval 'reported_against "$checkpoint_last" --chain "$checkpoint_chain" &&
+			[ "$(verdict continuous)" = true ]'
+	check "records up to the attested checkpoint agree with it" \
+		eval 'reported_against $((checkpoint_last - 1)) --checkpoint "$checkpoint_last:$checkpoint_chain" &&
+			[ "$(verdict checkpoint)" = true ]'
+	check "records that do not agree with the attested checkpoint are rejected" \
+		eval '! reported_against $((checkpoint_last - 1)) --checkpoint "$checkpoint_last:$(new_nonce)$(new_nonce)" &&
+			grep -q "records do not match the attested checkpoint" "$work/verdict"'
+
 	# --- The TPM's endorsement key and its maker's certificate for it ---
 	if [ -n "$ek_roots" ]; then
 		check "the EK certificate chains to the TPM maker's root" \
@@ -635,7 +657,8 @@ if [ -e /dev/tpmrm0 ]; then
 	"$build/lac-hwcheck" --save "$work/hwcheck" "${hwcheck_roots[@]}" >"$work/hwcheck.out" 2>&1
 	check "lac-hwcheck passes on this TPM" [ $? -eq 0 ]
 	check "and saves what it found" [ -s "$work/hwcheck/attestation.json" ]
-	sed -n '/^not ok/p; /^# registers/p; /^# event log/p; /^# EK/p; /^# TPM maker/p; /^# issued/p' "$work/hwcheck.out"
+	check "and times how long the TPM takes to sign" grep -q "^# TPM2_Sign (ECDSA P-256)" "$work/hwcheck.out"
+	sed -n '/^not ok/p; /^# registers/p; /^# event log/p; /^# EK/p; /^# TPM maker/p; /^# issued/p; /^# TPM2_Sign/p' "$work/hwcheck.out"
 	if [ -n "$ek_roots" ]; then
 		check "and the EK certificates" eval 'ls "$work"/hwcheck/ek-*.der >/dev/null 2>&1'
 		# The high-range ECC key is made from the right template too: the

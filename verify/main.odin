@@ -8,7 +8,7 @@ package main
 // value it printed, and hands them back the next time.
 //
 //   lac-verify report --nonce N [--after A] [--key K] [--chain C]
-//                     [--require R,...] < report
+//                     [--checkpoint L:C] [--require R,...] < report
 //   lac-verify attest --nonce N --key K [--ak A] [--event-log F]
 //                     [--ek-roots D] [--ek-cert C] < attestation
 //   lac-verify challenge --ak A --ek E
@@ -16,6 +16,14 @@ package main
 //
 // It prints one line of JSON saying whether the input is valid, followed for
 // a valid report by the records it carried. Exit status 0 means valid.
+//
+// A valid attestation's verdict says, as "session", "last" and "chain",
+// where the session's log stood when lacd asked the TPM: the TPM vouches
+// that record "last" had that chain value. --checkpoint passes them on to
+// "report" as <last>:<chain>; a report whose records reach that record then
+// has to agree with it, or is not valid, and its verdict says "checkpoint":
+// true. Until one reaches it, "checkpoint" is false and the receiver passes
+// it again.
 //
 // --require names what the machine must show besides a valid report; see
 // evidence/requirements.odin. The first line then also lists, as "unmet",
@@ -105,6 +113,16 @@ main :: proc() {
 		}
 		expected.key, _ = take_option(&options, "key")
 		expected.chain, _ = take_option(&options, "chain")
+		if checkpoint, given := take_option(&options, "checkpoint"); given {
+			last_text, _, chain := strings.partition(checkpoint, ":")
+			digest: evidence.Digest
+			ok: bool
+			expected.checkpoint_last, ok = parse_decimal(last_text)
+			if !ok || !evidence.from_hex(chain, digest[:]) {
+				usage()
+			}
+			expected.checkpoint_chain = chain
+		}
 		required: evidence.Requirements
 		require_text, has_require := take_option(&options, "require")
 		if has_require {
@@ -176,9 +194,9 @@ print_report :: proc(report: evidence.Report, unmet: Maybe(evidence.Requirements
 	b := strings.builder_make()
 	fmt.sbprintf(
 		&b,
-		`{{"valid":true,"session":%d,"first":%d,"last":%d,"latest":%d,"lost":%d,"continuous":%v,"key":"%s","chain":"%s"`,
+		`{{"valid":true,"session":%d,"first":%d,"last":%d,"latest":%d,"lost":%d,"continuous":%v,"checkpoint":%v,"key":"%s","chain":"%s"`,
 		report.session, report.first, report.last, report.latest, report.lost, report.continuous,
-		report.key, report.chain,
+		report.checkpoint, report.key, report.chain,
 	)
 	if unmet, required := unmet.?; required {
 		strings.write_string(&b, `,"unmet":[`)
@@ -237,8 +255,8 @@ print_attestation :: proc(result: evidence.Attestation, boot: Maybe(evidence.Boo
 	b := strings.builder_make()
 	fmt.sbprintf(
 		&b,
-		`{{"valid":true,"ak":"%s","reset_count":%d,"restart_count":%d,"firmware_version":"%016x","pcrs":{{`,
-		result.ak, result.reset_count, result.restart_count, result.firmware_version,
+		`{{"valid":true,"session":%d,"last":%d,"chain":"%s","ak":"%s","reset_count":%d,"restart_count":%d,"firmware_version":"%016x","pcrs":{{`,
+		result.session, result.last, result.chain, result.ak, result.reset_count, result.restart_count, result.firmware_version,
 	)
 	// Keyed by register number, since a TPM need not have all of them.
 	next := 0
@@ -328,7 +346,7 @@ check_activation :: proc(options: ^map[string]string) -> ! {
 
 usage :: proc() -> ! {
 	fmt.eprintln("usage: lac-verify report --nonce <nonce> [--after <number>] [--key <key>] [--chain <chain>]")
-	fmt.eprintln("                         [--require iommu] < report")
+	fmt.eprintln("                         [--checkpoint <last>:<chain>] [--require iommu] < report")
 	fmt.eprintln("       lac-verify attest --nonce <nonce> --key <key> [--ak <tpm key>] [--event-log <file>]")
 	fmt.eprintln("                         [--ek-roots <directory>] [--ek-cert <file>] < attestation")
 	fmt.eprintln("       lac-verify challenge --ak <tpm key> --ek <endorsement key>")

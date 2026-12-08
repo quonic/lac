@@ -11,7 +11,8 @@ package main
 // It loads no eBPF and needs no lacd, so it does nothing a machine you care
 // about would mind: it reads the TPM's registers, event log and EK
 // certificates, and has the TPM make keys it does not keep, sign quotes
-// with them and decrypt challenges made for them. It needs to be
+// with them and decrypt challenges made for them, and times how long it
+// takes to sign. It needs to be
 // root, or in the group that may use /dev/tpmrm0 and read the event log
 // ("tss" on most distributions).
 //
@@ -32,12 +33,14 @@ package main
 // identify the machine.
 
 import "core:crypto"
+import "core:crypto/ecdsa"
 import "core:crypto/hash"
 import "core:encoding/pem"
 import "core:fmt"
 import "core:os"
 import "core:slice"
 import "core:strings"
+import "core:time"
 
 import "../ekroots"
 import "../evidence"
@@ -117,13 +120,20 @@ check_tpm :: proc() {
 	nonce := strings.clone(evidence.to_hex(nonce_bytes[:]))
 	key_hex := strings.clone(evidence.to_hex(key[:]))
 
-	quote, signature, values, quoted := tpm.attest(&t, evidence.qualifying_data(key[:], nonce))
+	// And a stand-in for where a session's log stands.
+	checkpoint := evidence.Checkpoint {
+		session = 2,
+		last    = 1,
+	}
+	crypto.rand_bytes(checkpoint.chain[:])
+
+	quote, signature, values, quoted := tpm.attest(&t, evidence.qualifying_data(key[:], checkpoint, nonce))
 	if !check(quoted, "the TPM quotes its registers") {
 		return
 	}
 	b := strings.builder_make()
 	evidence.write_attestation(
-		&b, nonce, key[:], t.ak[:], quote, signature[:], values,
+		&b, nonce, key[:], checkpoint, t.ak[:], quote, signature[:], values,
 		t.endorsement.keys[:], t.endorsement.chain[:],
 	)
 	attestation := strings.to_string(b)
@@ -139,6 +149,45 @@ check_tpm :: proc() {
 	check_event_log(result)
 	check_endorsement(&t, result)
 	check_activation(&t, result)
+	check_signing_time(&t)
+}
+
+// How long the TPM takes to sign, which is what signing each report in the
+// TPM, instead of with the key in lacd's memory, would cost lacd's only
+// thread per report. Through /dev/tpmrm0 this includes the kernel saving and
+// loading the key around each command.
+check_signing_time :: proc(t: ^tpm.Tpm) {
+	handle, point, made := tpm.create_signing_key(t)
+	if !check(made, "the TPM makes a key that signs what it is given") {
+		return
+	}
+	defer tpm.flush(t, handle)
+	public_key: ecdsa.Public_Key
+	if !check(ecdsa.public_key_set_bytes(&public_key, .SECP256R1, point[:]), "its public key is a P-256 point") {
+		return
+	}
+
+	SIGNINGS :: 10
+	message := transmute([]u8)string("a report statement\n")
+	digest: evidence.Digest
+	hash.hash_bytes_to_buffer(.SHA256, message, digest[:])
+	times: [SIGNINGS]f64
+	verified := true
+	for &took in times {
+		start := time.tick_now()
+		signature, signed := tpm.sign(t, handle, digest)
+		took = time.duration_milliseconds(time.tick_since(start))
+		if !check(signed, "the TPM signs with it") {
+			return
+		}
+		verified &&= ecdsa.verify_raw(&public_key, .SHA256, message, signature[:])
+	}
+	check(verified, "the TPM's signatures with it verify")
+	slice.sort(times[:])
+	note(
+		"TPM2_Sign (ECDSA P-256), %d times: fastest %.1f ms, median %.1f ms, slowest %.1f ms",
+		SIGNINGS, times[0], times[SIGNINGS / 2], times[SIGNINGS - 1],
+	)
 }
 
 // Has the TPM answer a challenge made for each of its EKs, as a receiver
