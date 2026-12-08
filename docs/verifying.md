@@ -3,10 +3,12 @@
 This is for whoever receives what a game fetches from lacd, typically the
 game's server. The game's side is in [game-integration.md](game-integration.md).
 
-`lac-verify` checks one reply at a time and keeps nothing; remembering keys
-and chain values, issuing nonces and noticing that heartbeats stopped is up
-to the receiver. It checks signatures and that everything matches; it does
-not judge. What counts as cheating is the receiver's decision.
+`lac-verify` checks one reply at a time. What has to be remembered from one
+reply to the next, such as keys, chain values, the nonces handed out and
+when the last heartbeat came, it keeps in a file of its own if the receiver
+names one ([keeping state](#keeping-state)); otherwise that is up to the
+receiver. It checks signatures and that everything matches; it does not
+judge. What counts as cheating is the receiver's decision.
 
 ## Reports
 
@@ -48,7 +50,8 @@ then:
 ```
 
 The receiver keeps `last`, `key` and `chain` and passes them as `--after`,
-`--key` and `--chain` the next time. That is what makes a later reply have to
+`--key` and `--chain` the next time, or has lac-verify keep them with
+[`--state`](#keeping-state). That is what makes a later reply have to
 continue the earlier one. It asks again while `last` is below `latest`.
 
 - `lost` counts records lacd no longer had. A session's log holds the newest
@@ -85,6 +88,7 @@ status is 3 if there are any. The reply is still valid, and `last`, `key` and
 | Requirement | Met when |
 |---|---|
 | `iommu` | The machine has an IOMMU, every group of devices it has is translated (`DMA` or `DMA-FQ`), blocked or managed by a virtual machine, and none is in passthrough. |
+| `heartbeat` | lacd's heartbeats keep coming; needs [`--state`](#keeping-state), where it is described. |
 
 A requirement is unmet if any record in the reply says otherwise, which
 includes a `kernel_state` record from while the receiver was not asking, or if
@@ -364,6 +368,98 @@ kept in the TPM at the TCG's handles, which need no password to read, and
 otherwise none (`"problem":"no endorsement key"`). How the owner gives lacd
 the password is in
 [installing.md](installing.md#a-tpm-whose-endorsement-hierarchy-has-a-password).
+
+## Keeping state
+
+```sh
+lac-verify nonce --state <file>
+```
+
+```json
+{"nonce":"5e0b…","after":80}
+```
+
+hands out a nonce and says which record the receiver has up to. The receiver
+sends both to the game, which asks lacd for the records after `after` with
+that nonce, and checks the reply with:
+
+```sh
+lac-verify report --state <file> [--require iommu,heartbeat] < reply
+```
+
+The file holds what the flags would otherwise carry from one call to the
+next: lacd's key, the game's session, the last record and chain value, an
+attested [checkpoint](#the-checkpoint) not reached yet, what the records said about the IOMMU, the last heartbeat, what the last
+attestation said, and the nonces and challenges handed out. One file
+follows one game on one machine; a receiver that checks many players keeps
+one for each. lac-verify makes the file if there is none, readable by its
+owner only. A call holds an exclusive lock on it (`flock`), so calls on the
+same file take turns, and replaces it, by writing `<file>.tmp` and renaming
+it, only if the input was valid. A file that cannot be read, locked or
+replaced is exit status 2.
+
+With a state:
+
+- A report or attestation must answer a nonce that `nonce` handed out for
+  this file, not more than 10 minutes before, and not answered before.
+  Otherwise it is invalid: `nonce not issued`, `nonce expired` or `nonce
+  already used`. The file keeps the 64 newest. `--nonce` may still be given,
+  and the reply must then answer it.
+- `--after`, `--key` and `--chain` are not needed. If given, they must say
+  what the state says. A reply that does not continue the last one is
+  invalid, as without a state. `--checkpoint` is not taken: the state
+  keeps the checkpoint of the attestations checked with it.
+- A reply signed with another key is from a lacd that was restarted. The
+  game has had to register again, and asks from 0; that reply is valid, and
+  its verdict says so, with both keys:
+  `"restarted":{"previous_key":"e104…","key":"9a3c…"}`. A reply from the new
+  key that does not start at 0 is invalid with `lacd restarted, ask from 0`,
+  and names both keys as well. A new session with the same key (the game
+  registered again) is followed the same way and named `"new_session"`.
+- The verdict says what the heartbeats seen so far show:
+
+  ```json
+  "heartbeat":{"count":42,"interval_s":10,"gap":0,"longest_ms":10003,"seconds_since":4}
+  ```
+
+  | Field | Meaning |
+  |---|---|
+  | `count` | The last heartbeat seen from this run of lacd; `null` if none |
+  | `interval_s` | How often lacd says it sends one |
+  | `gap` | Heartbeats missing since the one seen before this reply, because their records were lost |
+  | `longest_ms` | The longest time between two heartbeats seen one after the other, on lacd's clock, per heartbeat between them; `null` with fewer than two |
+  | `seconds_since` | How long ago the last one was seen, on the receiver's clock |
+
+- `--require heartbeat`, which needs a state, is unmet if no heartbeat of
+  this run of lacd has been seen, lacd did not say its interval, the last
+  one was seen more than two intervals ago, or two came more than two
+  intervals apart. A lacd that was paused or held up shows here. One that
+  stopped answers nothing at all; the game then cannot fetch a report, which
+  the receiver notices by itself.
+- `--require iommu` remembers what the last record about the IOMMU said: a
+  later reply that says nothing new is unmet if that was.
+- `attest --state` takes the report key from the state, so a report must have
+  been checked first, and the TPM key from the first attestation. The verdict
+  adds `"activated"`, whether this TPM key has answered a challenge made with
+  this state, and, after the first, `"previous"`: the `reset_count`,
+  `restart_count` and EK `certificate` and `verified` of the attestation
+  before. `--event-log`, `--ek-roots`, `--ek-roots-add`, `--ek-cert` and
+  `--crl` are taken as without a state.
+- The attestation's verdict also says what became of its checkpoint, as
+  `"checkpoint"`. `"agreed"`: it is of the last record the state has, and
+  its chain value is the one the reports gave; if it is not, the
+  attestation is invalid with `records do not match the attested
+  checkpoint`. `"pending"`: it is of a later record, and the state keeps it;
+  the reports after are checked against it as `--checkpoint` would, and it
+  is forgotten once one reaches it (the report's `"checkpoint":true`).
+  `"unchecked"`: it is of another session, or of a record before the last
+  one the state has, whose chain value the state no longer keeps; ask for
+  the attestation after the reports are fetched, not before.
+- `challenge --state` makes the challenge for the state's TPM key and the EK
+  checked last, keeps the answer in the file and prints only
+  `{"challenge":"…"}`. `activation --state < reply` checks lacd's reply
+  against the challenges outstanding (the 8 newest, for 10 minutes) and
+  prints `{"valid":true,"ak":"04c4…"}`. An answer counts once.
 
 ## The event log
 

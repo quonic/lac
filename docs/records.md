@@ -208,7 +208,7 @@ programs as a matter of routine.
 ## Heartbeats
 
 ```json
-{"type":"heartbeat","count":6,"uptime_ns":5072843346,"last_seq":42,"dropped":0,
+{"type":"heartbeat","count":6,"uptime_ns":5072843346,"interval_s":10,"last_seq":42,"dropped":0,
  "hooks_checked":5,"hooks_silent":[],"links_checked":21,"links_lost":[],
  "processes_checked":true,"modules_checked":true,"mismatches":0}
 ```
@@ -216,6 +216,8 @@ programs as a matter of routine.
 | Field | Meaning |
 |---|---|
 | `count` | Goes up by one each time; a missing number means a missing record |
+| `uptime_ns` | Time since lacd started, on its clock |
+| `interval_s` | How often lacd sends a heartbeat, in seconds (`--heartbeat`) |
 | `last_seq` | `seq` of the last event lacd printed, so events cut off the end show |
 | `dropped` | Events the kernel side could not queue, since lacd started |
 | `hooks_silent` | Hooks that did not notice lacd setting them off |

@@ -567,18 +567,28 @@ ask() { # ask <request...>: true if the reporter stored a reply
 new_nonce() { head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
 verdict() { sed -n "1s/.*\"$1\":\"\{0,1\}\([^,\"}]*\).*/\1/p" "$work/verdict"; }
 
-# Fetches every record after number $after, in as many replies as it takes,
-# checking each reply and that it carries on where the one before stopped.
+# The receiver keeps what it knows in a state file, and lac-verify hands out
+# the nonces: request leaves one in $snonce, and the record to ask after in
+# $request_after.
+state=$work/receiver.state
+request() {
+	"$build/lac-verify" nonce --state "$state" >"$work/request" || return 1
+	snonce=$(sed -n 's/.*"nonce":"\([0-9a-f]*\)".*/\1/p' "$work/request")
+	request_after=$(sed -n 's/.*"after":\([0-9]*\)}$/\1/p' "$work/request")
+	[ -n "$snonce" ] && [ -n "$request_after" ]
+}
+stateful() { "$build/lac-verify" "$1" --state "$state" "${@:2}" >"$work/verdict"; }
+
+# Fetches every record the receiver does not have yet, in as many replies as
+# it takes, checking each reply and that it carries on where the one before
+# stopped. Leaves the last verdict's numbers in $after, $key and $chain.
 after=0 key= chain= replies=0
 fetch_all() {
-	local nonce options
 	while :; do
 		replies=$((replies + 1))
-		nonce=$(new_nonce)
-		ask report "$after" "$nonce" "$work/reply" || return 1
-		options=(--nonce "$nonce" --after "$after")
-		[ -n "$key" ] && options+=(--key "$key" --chain "$chain")
-		"$build/lac-verify" report "${options[@]}" <"$work/reply" >"$work/verdict" || return 1
+		request || return 1
+		ask report "$request_after" "$snonce" "$work/reply" || return 1
+		stateful report <"$work/reply" || return 1
 		[ "$(verdict continuous)" = true ] && [ "$(verdict lost)" = 0 ] || return 1
 		tail -n +2 "$work/verdict" >>"$work/records"
 		after=$(verdict last) key=$(verdict key) chain=$(verdict chain)
@@ -1604,6 +1614,117 @@ kill "$recheck_lacd" 2>/dev/null
 wait "$recheck_lacd" 2>/dev/null
 rmmod dummy
 wait "$lacd" 2>/dev/null
+
+# --- A receiver that keeps state, across a restart of lacd ---
+
+# lacd starts again, with a new key, and the reporter registers with it.
+"${as_service[@]}" "$build/lacd" --socket "$socket" --heartbeat 1 >"$work/restarted.jsonl" 2>"$work/restarted.err" &
+lacd=$!
+wait_for '"type":"ready"' "$work/restarted.jsonl" || not_ok "fixture: lacd started again"
+new_key=$(sed -n 's/.*"type":"key","alg":"ed25519","key":"\([0-9a-f]*\)".*/\1/p' "$work/restarted.jsonl")
+coproc REPORTER { "$build/reporter" "$socket" 2>"$work/reporter.err"; }
+read -r -t 4 line <&"${REPORTER[0]}" || not_ok "fixture: the reporter registers again"
+
+check "lacd states its heartbeat interval" \
+	wait_for '"type":"heartbeat","count":1,"uptime_ns":[0-9]*,"interval_s":1,' "$work/restarted.jsonl"
+# A game whose lacd restarted has to register again, and asks from the start.
+request || not_ok "fixture: lac-verify nonce"
+ask report 0 "$snonce" "$work/reply" || not_ok "fixture: report from lacd started again ($asked)"
+check "with --state, a reply from a restarted lacd is valid from its start and named a restart" \
+	eval 'stateful report <"$work/reply" &&
+		grep -q "^{\"valid\":true,.*\"restarted\":{\"previous_key\":\"$key\",\"key\":\"$new_key\"}" "$work/verdict"'
+replies=0
+check "with --state, later replies continue it" fetch_all
+check "and need no --after, --key or --chain" [ "$key" = "$new_key" ]
+
+ask report "$after" "$(new_nonce)" "$work/reply" || not_ok "fixture: report"
+check "with --state, a reply to a nonce lac-verify did not hand out is rejected" \
+	eval '! stateful report <"$work/reply" && grep -q "\"problem\":\"nonce not issued\"" "$work/verdict"'
+request && ask report "$request_after" "$snonce" "$work/reply" || not_ok "fixture: report"
+stateful report <"$work/reply" || not_ok "fixture: a stateful report"
+check "with --state, the same reply again is rejected" \
+	eval '! stateful report <"$work/reply" && grep -q "\"valid\":false" "$work/verdict"'
+
+# require_heartbeat <expected exit status>: fetches what is new and checks
+# it with --require heartbeat.
+require_heartbeat() {
+	request && ask report "$request_after" "$snonce" "$work/reply" || return 1
+	stateful report --require heartbeat <"$work/reply"
+	[ $? = "$1" ] && [ "$(verdict valid)" = true ]
+}
+# Not at once: lacd is slow to start its heartbeats while it has the TPM
+# make its keys.
+wait_for '"type":"heartbeat","count":3,' "$work/restarted.jsonl"
+check "heartbeats that keep coming meet --require heartbeat" require_heartbeat 0
+check "and the verdict says what they were" \
+	grep -q '"heartbeat":{"count":[3-9],"interval_s":1,"gap":0,"longest_ms":[0-9]*,"seconds_since":[0-2]}' "$work/verdict"
+# lacd held up for longer than two of its intervals, and let go again.
+kill -STOP "$lacd"
+sleep 3.5
+kill -CONT "$lacd"
+sleep 0.5
+check "heartbeats that stopped for a while do not meet --require heartbeat" require_heartbeat 3
+check "and the verdict names it, and says how far apart they came" \
+	grep -q '"heartbeat":{"count":[0-9]*,"interval_s":1,"gap":0,"longest_ms":[3-9][0-9][0-9][0-9],.*"unmet":\["heartbeat"\]}$' "$work/verdict"
+grep -o '"heartbeat":{[^}]*}' "$work/verdict"
+sleep 1.1
+check "and once they come again, it is met again" require_heartbeat 0
+
+if [ -e /dev/tpmrm0 ]; then
+	request || not_ok "fixture: lac-verify nonce"
+	ask attest "$snonce" "$work/state.attestation" || not_ok "fixture: attest ($asked)"
+	check "with --state, an attestation of the state's key and nonce verifies" \
+		eval 'stateful attest <"$work/state.attestation" &&
+			grep -q "\"activated\":false,\"checkpoint\":\"[a-z]*\"}$" "$work/verdict"'
+	attested_checkpoint=$(sed -n '1s/.*"checkpoint":"\([a-z]*\)"}$/\1/p' "$work/verdict")
+	check "the same attestation again is rejected: its nonce was used" \
+		eval '! stateful attest <"$work/state.attestation" && grep -q "\"problem\":\"nonce already used\"" "$work/verdict"'
+	# Its checkpoint is of the last record fetched, or of one after, which
+	# the state keeps for the reports to come.
+	reaches_checkpoint() {
+		for _ in 1 2 3 4 5; do
+			request && ask report "$request_after" "$snonce" "$work/reply" || return 1
+			stateful report <"$work/reply" || return 1
+			[ "$(verdict checkpoint)" = true ] && return 0
+		done
+		return 1
+	}
+	case $attested_checkpoint in
+	agreed) check "with --state, the attestation's checkpoint agrees with the reports" true ;;
+	pending) check "with --state, the reports after the attestation reach its checkpoint and agree with it" reaches_checkpoint ;;
+	*) not_ok "with --state, the attestation's checkpoint is agreed or kept (it is ${attested_checkpoint:-missing})" ;;
+	esac
+	stateful challenge || not_ok "fixture: lac-verify challenge --state"
+	check "with --state, the answer to a challenge stays with lac-verify" \
+		eval '! grep -q answer "$work/verdict"'
+	sleep 1.1
+	ask activate "$(sed -n 's/.*"challenge":"\([0-9a-f]*\)".*/\1/p' "$work/verdict")" "$work/state.activation" ||
+		not_ok "fixture: activate ($asked)"
+	check "with --state, lacd's answer to the state's challenge is accepted" \
+		stateful activation <"$work/state.activation"
+	check "and the same answer is not taken twice" \
+		eval '! stateful activation <"$work/state.activation"'
+	sleep 1.1
+	request && ask attest "$snonce" "$work/state.attestation" || not_ok "fixture: attest ($asked)"
+	check "and the next attestation says that its TPM key answered a challenge" \
+		eval 'stateful attest <"$work/state.attestation" &&
+			grep -q "\"activated\":true,\"previous\":{\"reset_count\":" "$work/verdict"'
+fi
+kill "$REPORTER_PID" "$lacd" 2>/dev/null
+wait "$lacd" 2>/dev/null
+
+# Calls at the same time on one state take turns: each nonce handed out is
+# in the state afterwards.
+pids=()
+for i in $(seq 20); do
+	"$build/lac-verify" nonce --state "$work/concurrent.state" >"$work/concurrent.$i" &
+	pids+=($!)
+done
+wait "${pids[@]}"
+handed_out=$(sed -n 's/.*"nonce":"\([0-9a-f]*\)".*/\1/p' "$work"/concurrent.[0-9]* | sort -u)
+kept=$(grep -o '"nonce":"[0-9a-f]*"' "$work/concurrent.state" | sed 's/.*:"\(.*\)"/\1/' | sort -u)
+check "twenty calls at once on one state lose nothing ($(echo "$kept" | grep -c .) of 20 kept)" \
+	eval '[ "$(echo "$handed_out" | grep -c .)" = 20 ] && [ "$handed_out" = "$kept" ]'
 
 # --- lacd in its SELinux domain ---
 

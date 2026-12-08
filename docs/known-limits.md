@@ -70,8 +70,9 @@
 - The checks lacd runs on itself and on the lists run on the machine being
   judged. They catch lists that were made to disagree and hooks that stopped
   working; whoever controls the kernel can make everything agree.
-  Heartbeats are in every report, so a receiver can see them stop, but only
-  if it looks.
+  Heartbeats are in every report; `lac-verify --state` notices them stop
+  (`--require heartbeat`), and a receiver that keeps no state has to look
+  itself.
 - The lists are compared at each heartbeat, and again a second after one
   finds something new. A disagreement is reported up to one interval and a
   second after it starts, 11 seconds by default, and one that lasts less
@@ -124,9 +125,6 @@
   again. Until then a maker's new authority is unknown, and a receiver adds
   it with `--ek-roots-add`. The job only proposes a refresh; a person merges
   it.
-- lac-verify checks one reply at a time and keeps nothing; remembering keys
-  and chain values, issuing nonces and noticing that heartbeats stopped is up
-  to the receiver.
 - Records about the machine go to every registered game, so a game learns
   which modules and eBPF programs were loaded and which programs did that,
   opened a way into kernel memory or watched a whole CPU, with their paths.
