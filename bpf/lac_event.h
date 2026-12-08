@@ -9,7 +9,8 @@
 #define LAC_COMM_LEN 16
 #define LAC_MODULE_NAME_LEN 56
 #define LAC_PROG_NAME_LEN 16
-#define LAC_PATH_LEN 256
+/* PATH_MAX */
+#define LAC_PATH_LEN 4096
 
 /* The single entry of the `lac_config` map, written by lacd before it attaches. */
 struct lac_config {
@@ -312,7 +313,7 @@ _Static_assert(sizeof(struct lac_task) == 24, "lac_task layout changed; update l
 _Static_assert(sizeof(struct lac_event_header) == 24, "lac_event_header layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_file_id) == 32, "lac_file_id layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_actor) == 80, "lac_actor layout changed; update lacd/kernel.odin");
-_Static_assert(sizeof(struct lac_module_event) == 464, "lac_module_event layout changed; update lacd/kernel.odin");
+_Static_assert(sizeof(struct lac_module_event) == 4304, "lac_module_event layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_bpf_prog_event) == 128, "lac_bpf_prog_event layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_kernel_access_event) == 112, "lac_kernel_access_event layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_perf_event) == 144, "lac_perf_event layout changed; update lacd/kernel.odin");

@@ -147,7 +147,8 @@ Nothing below reads the memory of a process.
 - **Not hashed:** files that only ever existed in memory (`memfd`, shared
   anonymous memory) and modules loaded from memory, since reading them would
   be reading memory; anything that is not an ordinary file; files over 4 GiB;
-  files that change while they are being read. The record then has
+  files that change while they are being read; module files whose path is
+  longer than 4095 bytes (`path-too-long`). The record then has
   `"sha256":null` and a `hash_error` saying which.
 
 The kernel side records the program of an `actor` too: its path, as the

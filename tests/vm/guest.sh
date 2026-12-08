@@ -330,6 +330,33 @@ check "a module file rewritten in place after loading is not hashed" \
 	wait_for "$(module dummy "\"$work/rewritten.ko\"" '"sha256":null,"hash_error":"changed"')"
 rmmod dummy
 
+# From a path longer than 255 bytes.
+long=$work/$(printf 'a%.0s' {1..100})/$(printf 'b%.0s' {1..100})/$(printf 'c%.0s' {1..100})
+mkdir -p "$long"
+cp "$work/dummy.ko" "$long/dummy.ko"
+insmod "$long/dummy.ko" || not_ok "fixture: insmod from a long path"
+check "a module from a path longer than 255 bytes is reported with its path" \
+	wait_for "$(module_load dummy 0 true "\"$long/dummy.ko\"" insmod)"
+check "a module file at a path longer than 255 bytes is hashed" \
+	wait_for "$(module dummy "\"$long/dummy.ko\"" "\"sha256\":\"$(sha256 "$work/dummy.ko")\"")"
+rmmod dummy
+
+# From a path longer than PATH_MAX, which is reached one directory at a time.
+poke=$(realpath "$build/poke")
+(
+	mkdir "$work/deep" && cd "$work/deep" || exit 1
+	for _ in $(seq 17); do
+		mkdir "$(printf 'd%.0s' {1..250})" && cd "$(printf 'd%.0s' {1..250})" || exit 1
+	done
+	cp "$work/dummy.ko" dummy.ko && "$poke" finitmod dummy.ko
+) || not_ok "fixture: poke finitmod from a path longer than PATH_MAX"
+check "a module from a path longer than PATH_MAX is reported without it" \
+	wait_for "$(module_load dummy 0 true null poke)"
+check "a module file whose path is too long says so" \
+	wait_for "$(module dummy null '"sha256":null,"hash_error":"path-too-long"')"
+rmmod dummy
+rm -rf "$work/deep"
+
 # From memory, after offering the kernel a file that is not the module.
 "$build/poke" initmod "$work/nlmon.ko" "$work/decoy" || not_ok "fixture: poke initmod"
 check "a module loaded from memory is not attributed to a file" \
