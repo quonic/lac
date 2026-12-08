@@ -161,7 +161,7 @@ Connect_Event :: struct {
 	target_session: u64,
 	actor_session:  u64,
 	listener_tgid:  u32,
-	_:              u32,
+	socket_type:    u32,
 }
 
 Module_Free_Event :: struct {

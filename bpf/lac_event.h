@@ -216,16 +216,21 @@ struct lac_perf_event {
 
 /*
  * A process outside a session connected to a unix socket that a process of
- * the session listens on.
+ * the session listens on, or sent a datagram to a unix socket that a process
+ * of the session made.
  */
 struct lac_connect_event {
 	struct lac_event_header header;
 	struct lac_actor actor;
 	__u64 target_session;
 	__u64 actor_session;
-	/* The process that started listening on the socket. */
+	/*
+	 * The process that started listening on the socket, or that made the
+	 * datagram socket.
+	 */
 	__u32 listener_tgid;
-	__u32 pad;
+	/* SOCK_STREAM, SOCK_DGRAM or SOCK_SEQPACKET. */
+	__u32 socket_type;
 };
 
 /* A kernel module was removed, or its loading failed after it was reported. */

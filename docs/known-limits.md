@@ -5,10 +5,11 @@
   game inside it, and a stand-in for Wine's server. Steam installed as a
   Flatpak has not been tried at all; there, `lac` and lacd's socket both
   have to be made visible to the sandbox first.
-- A `connect` is reported for sockets that started listening when their
-  process was already in a session, which under `lac run` is all of them. It
-  covers stream and sequenced-packet unix sockets, not datagram sockets, and
-  no other way processes have of asking things of each other.
+- A `connect` covers unix sockets only, and no other way processes have of
+  asking things of each other, such as signals, shared memory, or TCP and
+  UDP on the loopback address. A datagram socket counts as a game's only if
+  the game made it after it registered; one made before, which under
+  `lac run` none is, is not covered.
 - A Wine server that was already running when the game was started through
   `lac run` is not part of the session. What it does to the game is then
   reported as access from outside, and connections to it are not reported.

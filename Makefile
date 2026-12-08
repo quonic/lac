@@ -82,9 +82,9 @@ $(BUILD)/reporter: tests/fixtures/reporter.c client/lac_client.c client/lac_clie
 	@mkdir -p $(BUILD)
 	$(CC) -O2 -Wall -Werror -Iclient -o $@ tests/fixtures/reporter.c client/lac_client.c
 
-$(BUILD)/server: tests/fixtures/server.c
+$(BUILD)/server: tests/fixtures/server.c client/lac_client.c client/lac_client.h
 	@mkdir -p $(BUILD)
-	$(CC) -O2 -Wall -Werror -o $@ $<
+	$(CC) -O2 -Wall -Werror -Iclient -o $@ tests/fixtures/server.c client/lac_client.c
 
 $(BUILD)/libinject.so: tests/fixtures/inject.c
 	@mkdir -p $(BUILD)
