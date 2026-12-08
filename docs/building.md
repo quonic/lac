@@ -9,10 +9,15 @@
 - To test: `virtme-ng`, QEMU, and access to `/dev/kvm`. No root on the host.
   With `swtpm` installed the guest gets a software TPM and the attestation
   tests run; without it they are skipped. Those tests also use `openssl` and
-  `xxd`. Three more groups of tests run only if what they need is there:
+  `xxd`. Four more groups of tests run only if what they need is there:
   games in containers (`bwrap`), games in the Steam Linux Runtime (Steam's
-  "sniper" runtime, installed for the current user), and lacd in its SELinux
-  domain (`checkpolicy`, `policycoreutils`, and a machine that uses SELinux).
+  "sniper" runtime, installed for the current user), games under Wine (a
+  64-bit `wine`, and a MinGW cross compiler, `x86_64-w64-mingw32-gcc`, for
+  `make` to build the Windows program with: `wine`, `mingw64-gcc` and
+  `mingw64-winpthreads-static` on Fedora, `wine64` and
+  `gcc-mingw-w64-x86-64` on Debian and Ubuntu), and lacd in its SELinux
+  domain (`checkpolicy`, `policycoreutils`, and a machine that uses
+  SELinux).
   `make vm-test-selinux` needs `genisoimage`, `curl` and `gpgv` as well, and
   downloads a Fedora Cloud image.
 
@@ -132,6 +137,9 @@ sudo build/lac-hwcheck --ek-cert ek.der
 `tpm2_getekcertificate` asks the TPM who made it, so it needs the same
 access as lac-hwcheck. On an AMD processor's TPM, the certificate this
 fetches chains to the AMD roots built in.
+
+A real game under Proton needs a desktop with Steam, and is tried by hand
+with the installed service, following [real-game.md](real-game.md).
 
 ## Refreshing the EK roots
 

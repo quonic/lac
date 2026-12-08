@@ -1312,6 +1312,73 @@ check "unless told that the command needs lacd" [ $? -eq 125 ]
 check "the launcher gets a process outside a session no report" \
 	[ $? -eq 1 -a ! -s "$work/stranger" -a "$(cat "$work/stranger.err")" = "lac: not registered" ]
 
+# --- Games under Wine ---
+
+# A Windows program started through the launcher by the machine's own Wine,
+# as Steam starts a game through Proton, without the container. It fetches
+# its report by running the Linux lac, as a game under Wine can.
+if ! command -v wine >/dev/null || ! command -v wineserver >/dev/null; then
+	echo "skipped - games under Wine (Wine is not installed)"
+elif [ ! -e "$build/wingame.exe" ]; then
+	echo "skipped - games under Wine (no Windows program; install a MinGW cross compiler and run make)"
+else
+	wine_env=(env WINEPREFIX="$work/wine" WINEDEBUG=-all WINEDLLOVERRIDES=mscoree,mshtml=)
+	windows_path() { echo "Z:$(realpath "$1" | tr / '\\')"; }
+	# hashed <session> <regular expression>: waits for a mapping record of
+	# the session whose path matches, and that has the file's hash.
+	hashed() {
+		local record path
+		for _ in $(seq 40); do
+			while read -r record; do
+				path=$(sed 's/.*"path":"\([^"]*\)".*/\1/' <<<"$record")
+				[[ $path =~ $2 ]] || continue
+				[[ $record == *"\"sha256\":\"$(sha256 "$path")\""* ]] && return 0
+			done < <(grep "\"type\":\"mapping\",\"session\":$1," "$events")
+			sleep 0.1
+		done
+		return 1
+	}
+
+	# Wine sets up its prefix first, and its server has exited before the
+	# launcher starts: setting up is not part of starting a game, and a
+	# server that is already running is not part of the session. The
+	# prefix holds copies of Wine's DLLs, more than the guest's /tmp has
+	# room for, so it gets a file system of its own.
+	mkdir "$work/wine"
+	mount -t tmpfs -o size=3G lac-wine "$work/wine"
+	"${wine_env[@]}" wine wineboot --init >"$work/wineboot.out" 2>&1
+	"${wine_env[@]}" wineserver --wait
+
+	nonce=$(new_nonce)
+	"$lac" run -- "${wine_env[@]}" wine "$build/wingame.exe" "$(windows_path "$build/lac")" \
+		"$nonce" "$(windows_path "$work/wine.report")" >"$work/wine.out" 2>"$work/wine.err" &
+	wine_launcher=$!
+	for _ in $(seq 600); do
+		grep -q '^fetched' "$work/wine.out" 2>/dev/null && break
+		sleep 0.1
+	done
+	wsession=$(session_of "$wine_launcher")
+	"$build/lac-verify" report --nonce "$nonce" <"$work/wine.report" >"$work/verdict" 2>/dev/null
+	check "a Windows program under Wine fetches a report of the launcher's session" \
+		[ $? -eq 0 -a -n "$wsession" -a "$(verdict session)" = "$wsession" ]
+	[ -s "$work/wine.report" ] || { cat "$work/wine.err"; tail -n 20 "$work/wineboot.out"; }
+
+	check "the Windows program is reported with its hash" hashed "$wsession" '/wingame\.exe$'
+	wingame=$(sed -n "s/.*\"type\":\"mapping\",\"session\":$wsession,\"tgid\":\([0-9]*\),\"path\":\"[^\"]*\/wingame\.exe\".*/\1/p" "$events" | head -n 1)
+	reported "the Windows program's process is in the session" "$wsession" "${wingame:-0}" vmread
+	wineserver=$(pgrep -x 'wineserver(64)?' | head -n 1)
+	reported "Wine's server is in the session" "$wsession" "${wineserver:-0}" vmread
+	check "Wine's server is reported with its hash" hashed "$wsession" '/wineserver(64)?$'
+	check "Wine's loader is reported with its hash" hashed "$wsession" '/wine(64)?(-preloader)?$'
+	check "Wine's Linux libraries are reported with their hashes" hashed "$wsession" '/ntdll\.so$'
+	check "Wine's Windows libraries are reported with their hashes" hashed "$wsession" '/kernelbase\.dll$'
+
+	"${wine_env[@]}" wineserver --kill
+	wait "$wine_launcher" 2>/dev/null
+	"${wine_env[@]}" wineserver --wait
+	umount "$work/wine"
+fi
+
 # --- Games in containers ---
 
 # A container as the Steam Linux Runtime makes them, but with process ids

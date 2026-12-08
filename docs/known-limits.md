@@ -1,8 +1,9 @@
 # Known limits
 
-- None of this has been tried with a real game under Proton or Wine. What the
-  tests run is the Steam Linux Runtime container, with a stand-in for the
-  game inside it, and a stand-in for Wine's server.
+- No real game has been run under Proton yet; [real-game.md](real-game.md)
+  is how to. The tests run a Windows program of their own under the
+  machine's Wine, where Wine is installed, and a stand-in for a game in the
+  Steam Linux Runtime container.
 - Under the Steam Flatpak, `lac run %command%` does not cover a game in the
   Steam Linux Runtime, which includes every game under Proton: the runtime
   has `flatpak-portal` start the game, outside the session. A native game
@@ -10,6 +11,10 @@
   also have to be made visible to the sandbox first, and none of this has
   been tried with the Steam Flatpak itself. See
   [game-integration.md](game-integration.md#steam-as-a-flatpak).
+- Wine maps a Windows program or DLL from its file only if the file has its
+  sections at whole pages. Most games' files have them at 512 bytes, the
+  linkers' default; Wine copies those into memory, and they appear as
+  `anon_exec`, without a `mapping` record or a hash.
 - A `connect` covers unix sockets only, and no other way processes have of
   asking things of each other, such as signals, shared memory, or TCP and
   UDP on the loopback address. A datagram socket counts as a game's only if

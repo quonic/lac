@@ -92,6 +92,32 @@ then Wine, Wine's server, and the game, so all of them are in the session.
 - Process ids in a container can differ from the machine's. lacd is told who
   is calling by the kernel, and its records carry the machine's ids.
 
+## Under Wine and Proton
+
+Where Wine and a MinGW cross compiler are installed, `make vm-test` starts a
+Windows program, `tests/fixtures/wingame.c`, under Wine through `lac run`.
+It checks that Wine's loader, Wine's server and the program are in the
+session; that the program's `.exe` and Wine's libraries have `mapping`
+records with hashes; and that the program, by running the Linux `lac`, gets
+a report that verifies. What that shows about a game under Wine:
+
+- A Windows program starts `lac` with `CreateProcess`, by its path on the
+  drive Wine maps to the machine's files, such as `Z:\opt\game\lac`, with
+  standard output going to a file it opened. Wine runs `lac` as a Linux
+  process, with Wine's Linux environment, not the program's Windows one.
+- Wine returns no process handle for a Linux process, so the program cannot
+  wait for `lac` to exit. It can read the file until the report's last line,
+  the `signature` record, is there.
+- Wine maps a program or DLL from its file only if the file has its sections
+  at whole pages (4096 bytes), as Wine's own DLLs do. Most games' files have
+  them at 512 bytes, the linkers' default, and Wine copies those into memory
+  instead: they appear as `anon_exec`, without a `mapping` record or a hash.
+  A game that wants its files hashed links them with
+  `-Wl,--file-alignment,4096` (MinGW) or `/FILEALIGN:4096` (MSVC).
+
+No real game has been run under Proton yet; [real-game.md](real-game.md) is
+the checklist for doing so.
+
 ## Steam as a Flatpak
 
 Steam installed from Flathub, `com.valvesoftware.Steam`, runs in a Flatpak

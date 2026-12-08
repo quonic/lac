@@ -143,6 +143,10 @@ elif [ -z "$mode" ]; then
 		run+=(--memory 4G)
 	else
 		steam=
+		# So is a Wine prefix: Wine copies its DLLs into it, about 1.7 GB.
+		if [ -e build/wingame.exe ] && command -v wine >/dev/null; then
+			run+=(--memory 4G)
+		fi
 	fi
 	script="tests/vm/guest.sh build $(printf %q "$steam") $(printf %q "$ek_roots")"
 else
