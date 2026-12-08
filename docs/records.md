@@ -194,6 +194,13 @@ Root can switch a group whose devices have no driver to passthrough while the
 machine runs, so a change shows up as a `kernel_state` record. So does a
 device plugged in later, since it gets a group of its own.
 
+`mok` is read from `/sys/firmware/efi/mok-variables/MokListRT`, where the
+kernel shows shim's whole list (shim 15.3 and later); that file is readable
+by root only, so `lacd --platform` run by another user, or an older shim,
+reads shim's run-time copy in efivarfs instead: `MokListRT`, then
+`MokListRT1`, `MokListRT2` and so on, which shim splits a long list into,
+joined up.
+
 A field is `null` when the machine does not expose it. Each key is
 `x509:<SHA-256 of the certificate>`, or `sha256:<hash>` for one specific
 allowed binary.

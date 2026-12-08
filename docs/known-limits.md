@@ -79,8 +79,6 @@
 - `iommu` says what the kernel set up. A device can claim to be something
   else, and firmware can let a device reach memory before the kernel sets up
   the IOMMU; neither shows here.
-- Only the first `MokListRT` variable is read; shim splits very long lists
-  across several.
 - The event log is the firmware's. What systemd measures after boot, into
   registers 11 to 15 on machines that use it, is not in it, so those
   registers show as `unexplained`; so does register 10 where the kernel
