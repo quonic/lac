@@ -11,6 +11,8 @@ service. A game's [reports](verifying.md#reports) carry the same records.
 | `existing_bpf_progs` | At startup, after those | `listed`, `count` |
 | `existing_module` | At startup, once for each module already loaded | `name`, `taint`, `build_id`, `path`, `sha256`, `build_id_matches`; see [modules loaded before lacd](#modules-loaded-before-lacd) |
 | `existing_modules` | At startup, after those | `listed`, `count` |
+| `existing_perf` | A game registered, once for each kind of performance event already open on a whole CPU that can see into user space, per process | `session`, `pmu`, `cpu`, `sample_type`, `actor_*` |
+| `existing_perf_events` | After those | `session`, `listed`, `count` |
 | `ready` | Hooks attached and socket open | `programs`, `socket` |
 | `session` | lacd started, or a game registered | `session`, `tgid`, `uid`, `role` (`lacd` or `game`) |
 | `event` | The kernel side saw something | `seq`, `kind`, and the fields of that kind |
@@ -31,7 +33,7 @@ dropped. Their `kind` is one of:
 | `access_check` | A process asked for access to a game process | `session`, `target_tgid`, `access` (`attach` or `read`), `actor_*` |
 | `exec_map` | A game process is gaining executable memory, or making executable memory writable | `via` (`mmap` or `mprotect`), `anonymous`, `writable`, `suppressed` |
 | `process` | A process joined the session, switched programs, or ended | `change` (`fork`, `exec` or `exit`), `tgid`, `parent_tgid` |
-| `perf` | A performance event was opened on a game process, or a user-space probe was placed anywhere | `session`, `target_tgid`, `pmu`, `config`, `bp_type`, `actor_*` |
+| `perf` | A performance event was opened on a game process, or on a whole CPU in a way that sees into user space, or a user-space probe was placed anywhere | `session`, `target_tgid`, `pmu`, `config`, `bp_type`, `cpu`, `sample_type`, `exclude_user`, `aux`, `actor_*` |
 | `module_load` | A kernel module was loaded | `name`, `taints`, `from_file`, `path`, `actor_*` |
 | `module_free` | A kernel module was removed | `name`, `actor_*` |
 | `bpf_prog` | An eBPF program was loaded | `prog_type`, `attach_type`, `name`, `actor_*` |
@@ -101,10 +103,11 @@ own session and the records about the machine:
 |---|---|
 | `platform`, `key`, `existing_bpf_prog(s)`, `existing_module(s)`, `ready`, `kernel_state`, `heartbeat`, `mismatch` | Every game |
 | `module_load`, `module_free`, `bpf_prog`, `kernel_access` events, and `module` | Every game |
-| A `perf` event for a probe placed anywhere | Every game |
+| A `perf` event for a probe placed anywhere, or for an event opened on a whole CPU | Every game |
 | `access_check`, `connect`, `connect_out`, `perf` on a process, `exec_map`, `process`, `mapping`, `anon_exec` | The session they are about |
 | `mapped_file_write` | Each session that mapped the file, in a record of its own |
 | `uprobe` | Each session that maps the file, in a record of its own; every game if none does |
+| `existing_perf`, `existing_perf_events` | The session that registered |
 | `session` | That session, except lacd's, which goes to every game |
 | What is done to lacd itself | Every game |
 
@@ -158,6 +161,20 @@ programs as a matter of routine.
   sum of those. A user-space probe is placed on a file and fires in every
   process that runs it, so these are reported with `session` 0 whatever they
   were aimed at. Such a probe also gives a `uprobe` event.
+
+  An event opened on a whole CPU rather than on one process observes every
+  process that runs on that CPU, games included. It is reported, with
+  `session` and `target_tgid` 0, if it can see into user space: if it does
+  not exclude user space (`exclude_user`) and either samples with
+  `sample_type` holding user registers (4096), the user stack (8192), data
+  addresses (8 or 524288) or branches (2048), or is of a kind that traces in
+  hardware (`aux`, such as `intel_pt`), or is a breakpoint. An event that
+  only counts is not reported. A profiler opens one such event on each CPU,
+  so these are reported once per process and kind; `cpu` is the CPU of the
+  first, and -1 in other `perf` events for an event that follows its target.
+  They are reported whether or not a game is running, and when a game
+  registers, those already open are listed for it as `existing_perf`
+  records, followed by `existing_perf_events` with their `count`.
 - **`uprobe`.** A user-space probe was placed, through tracefs, a perf event
   or an eBPF `uprobe_multi` link. A probe on a file fires in every process
   that runs the code it is on, and an eBPF program attached there can read

@@ -99,12 +99,13 @@
   and chain values, issuing nonces and noticing that heartbeats stopped is up
   to the receiver.
 - Records about the machine go to every registered game, so a game learns
-  which modules and eBPF programs were loaded and which programs did that or
-  opened a way into kernel memory, with their paths. It learns nothing about
-  other games' sessions. The journal holds all of it, so the user can see
-  what was sent.
-- A performance event opened on a whole CPU instead of on a process observes
-  the game too, and is not reported.
+  which modules and eBPF programs were loaded and which programs did that,
+  opened a way into kernel memory or watched a whole CPU, with their paths.
+  It learns nothing about other games' sessions. The journal holds all of
+  it, so the user can see what was sent.
+- A performance event opened on a whole CPU is reported only if it can see
+  into user space; one that only counts is not. Those already open when a
+  game registers are listed for it then, and not again.
 - A user-space probe names a session only if that session had the file
   mapped when the probe was placed. One placed before the game maps the file
   is reported with session 0, and is not reported again when the game maps

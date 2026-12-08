@@ -163,6 +163,12 @@ Kernel_Access_Event :: struct {
 	refused:      u32,
 }
 
+Perf_Flag :: enum u32 {
+	Exclude_User,
+	Aux,
+}
+Perf_Flags :: bit_set[Perf_Flag;u32]
+
 Perf_Event :: struct {
 	using header:   Event_Header,
 	actor:          Actor,
@@ -172,6 +178,9 @@ Perf_Event :: struct {
 	target_tgid:    u32,
 	type:           u32,
 	bp_type:        u32,
+	cpu:            i32,
+	sample_type:    u64,
+	flags:          Perf_Flags,
 	_:              u32,
 }
 
@@ -248,6 +257,18 @@ Listed_Task :: struct {
 	_:        u32,
 }
 
+// struct lac_open_perf_record: one open performance event, from the
+// lac_dump_perf_events iterator.
+Open_Perf_Record :: struct {
+	holder:      Actor,
+	config:      u64,
+	sample_type: u64,
+	type:        u32,
+	bp_type:     u32,
+	cpu:         i32,
+	flags:       Perf_Flags,
+}
+
 // struct lac_prog_record: one program, from the lac_dump_bpf_progs iterator.
 Listed_Prog :: struct {
 	load_time_ns: u64,
@@ -284,13 +305,14 @@ Vma_Record :: struct {
 #assert(size_of(Module_Event) == 4304)
 #assert(size_of(Bpf_Prog_Event) == 128)
 #assert(size_of(Kernel_Access_Event) == 112)
-#assert(size_of(Perf_Event) == 144)
+#assert(size_of(Perf_Event) == 160)
 #assert(size_of(Connect_Event) == 128)
 #assert(size_of(Connect_Out_Event) == 208)
 #assert(size_of(Uprobe_Event) == 136)
 #assert(size_of(Module_Free_Event) == 160)
 #assert(size_of(Mapped_File_Write_Event) == 216)
 #assert(size_of(Listed_Task) == 24)
+#assert(size_of(Open_Perf_Record) == 112)
 #assert(size_of(Listed_Prog) == 40)
 #assert(size_of(Vma_Record) == 32)
 
