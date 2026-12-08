@@ -5,11 +5,13 @@
 # domain the system gives any service it knows nothing about, which on
 # Fedora is an unconfined one, and works.
 #
-# The domain is PERMISSIVE: what the rules below do not allow is logged and
-# allowed all the same. They have been checked against Fedora's policy, and
-# lacd has been run in this domain, but not where the files carry the labels
-# of a real installation. Look at what "ausearch -m avc -c lacd" shows
-# before removing that line.
+# The domain enforces: what the rules below do not allow, lacd is refused.
+# "make vm-test-selinux" runs lacd from its unit with this module on a
+# Fedora system where SELinux enforces, and checks that nothing is refused.
+# On a policy it has not been tried with, the domain can be made permissive
+# again without rebuilding the module:
+#
+#   semanage permissive -a lacd_t       (and -d to undo it)
 #
 # Written without the reference policy's macros, so that building it needs
 # only checkmodule and semodule_package:
@@ -20,7 +22,7 @@
 # does not see, and lacd tests its hooks by doing things itself that have to
 # get that far; the rules marked "self-test" are there for that.
 
-module lac 1.0;
+module lac 1.1;
 
 require {
 	attribute daemon;
@@ -36,6 +38,7 @@ require {
 	role system_r;
 	type efivarfs_t;
 	type init_t;
+	type kernel_t;
 	type proc_t;
 	type security_t;
 	type sysctl_kernel_t;
@@ -54,13 +57,13 @@ require {
 	class process { getattr rlimitinh siginh noatsecure transition };
 	class process2 { nnp_transition nosuid_transition };
 	class sock_file { create getattr setattr unlink write };
-	class unix_stream_socket { accept bind create getattr getopt listen read setopt write };
+	class unix_dgram_socket { create sendto write };
+	class unix_stream_socket { accept bind connectto create getattr getopt listen read setopt write };
 }
 
 type lacd_t;
 typeattribute lacd_t domain, daemon;
 role system_r types lacd_t;
-permissive lacd_t;
 
 type lacd_exec_t;
 typeattribute lacd_exec_t direct_init_entry, entry_type, exec_type, file_type, non_auth_file_type, non_security_file_type;
@@ -75,6 +78,10 @@ allow init_t lacd_exec_t:file { execute getattr map open read };
 allow init_t lacd_t:process { transition siginh rlimitinh noatsecure };
 allow init_t lacd_t:process2 { nnp_transition nosuid_transition };
 allow lacd_t lacd_exec_t:file { entrypoint execute getattr map open read };
+# Telling systemd it is ready (Type=notify), on the datagram socket systemd
+# names; the kernel labels it as its own on Fedora 44.
+allow lacd_t self:unix_dgram_socket { create write };
+allow lacd_t { init_t kernel_t }:unix_dgram_socket sendto;
 
 # The kernel side: eBPF programs and their maps, and the performance event
 # the self-test opens on lacd itself.
@@ -88,6 +95,11 @@ allow lacd_t var_run_t:dir { add_name remove_name search write };
 allow lacd_t lacd_var_run_t:dir { add_name getattr open read remove_name search write };
 allow lacd_t lacd_var_run_t:sock_file { create getattr setattr unlink write };
 allow lacd_t self:unix_stream_socket { accept bind create getattr getopt listen read setopt write };
+# Any process may register, as the socket's mode allows: SELinux adds no
+# limit of its own on who may.
+allow domain lacd_var_run_t:dir { getattr search };
+allow domain lacd_var_run_t:sock_file { getattr write };
+allow domain lacd_t:unix_stream_socket connectto;
 
 # Which program a process runs and which files it has mapped: lacd reads
 # that for every process that does something to a game, whatever its domain.

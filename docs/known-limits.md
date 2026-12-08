@@ -12,8 +12,6 @@
 - A Wine server that was already running when the game was started through
   `lac run` is not part of the session. What it does to the game is then
   reported as access from outside, and connections to it are not reported.
-- The SELinux module has not been used where SELinux refuses things; see
-  [installing.md](installing.md#selinux).
 - There is no distribution package. One would need the Odin compiler to be
   packaged first.
 - A new child process can be looked up by id for an instant before it is

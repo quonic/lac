@@ -1,0 +1,135 @@
+#!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# Runs lacd as a service with the SELinux module where SELinux enforces and
+# the files carry the labels of a real installation: boots a Fedora Cloud
+# image in a throwaway VM, installs what "make install" staged into it, loads
+# the module, and runs tests/vm/selinux.sh there as root. The other VM tests
+# boot through virtme-ng, whose guests see this machine's files without their
+# labels, so they cannot do this.
+#
+# The image is downloaded once into build/fedora, after its checksum, signed
+# by Fedora, is checked. The VM writes nothing back to it. What the guest is
+# given goes in on a CD-ROM that cloud-init reads, and its output comes back
+# on the second serial port; the first is the guest's console. No root on the host is needed, only access to /dev/kvm,
+# and qemu-system-x86_64, genisoimage, curl and gpgv. With swtpm installed
+# the guest gets a software TPM, and the attestation tests run.
+#
+#   LAC_FEDORA      the Fedora release to boot (default: this machine's, if
+#                   it runs Fedora, otherwise 44)
+#   LAC_VM_TIMEOUT  seconds before the guest is killed (default 600)
+#
+# Exit status 0 means every test passed. The guest's output is kept in
+# build/vm-test-selinux.log.
+#
+# usage: tools/vmtest-selinux <staged install directory>
+set -uo pipefail
+
+cd "$(dirname "$0")/.."
+stage=${1:?usage: tools/vmtest-selinux <staged install directory>}
+log=build/vm-test-selinux.log
+cache=build/fedora
+mkdir -p "$cache"
+
+die() {
+	echo "vmtest-selinux: $*" >&2
+	exit 1
+}
+
+release=${LAC_FEDORA:-}
+if [ -z "$release" ]; then
+	release=44
+	if [ -r /etc/os-release ] && [ "$(. /etc/os-release && echo "$ID")" = fedora ]; then
+		release=$(. /etc/os-release && echo "$VERSION_ID")
+	fi
+fi
+
+# The release's generic cloud image, as named in the release's directory.
+image=$(ls "$cache"/Fedora-Cloud-Base-Generic-"$release"-*.x86_64.qcow2 2>/dev/null | tail -n 1)
+if [ -z "$image" ]; then
+	url=https://dl.fedoraproject.org/pub/fedora/linux/releases/$release/Cloud/x86_64/images
+	listing=$(curl -sfL "$url/") || die "cannot list $url"
+	name=$(grep -o "Fedora-Cloud-Base-Generic-$release-[0-9.]*\.x86_64\.qcow2" <<<"$listing" | head -n 1)
+	sums=$(grep -o "Fedora-Cloud-$release-[0-9.]*-x86_64-CHECKSUM" <<<"$listing" | head -n 1)
+	[ -n "$name" ] && [ -n "$sums" ] || die "no cloud image for Fedora $release at $url"
+	curl -sfL -o "$cache/$sums" "$url/$sums" || die "cannot fetch $sums"
+	# Only what the signature covers counts.
+	key=/etc/pki/rpm-gpg/RPM-GPG-KEY-fedora-$release-primary
+	if [ -r "$key" ]; then
+		gpg --dearmor <"$key" >"$cache/fedora-$release.gpg" || die "cannot read $key"
+		gpgv --keyring "$PWD/$cache/fedora-$release.gpg" --output "$cache/$sums.signed" "$cache/$sums" 2>/dev/null ||
+			die "$sums is not signed by Fedora $release's key"
+	else
+		echo "vmtest-selinux: no key for Fedora $release in /etc/pki/rpm-gpg; trusting the checksums as fetched" >&2
+		cp "$cache/$sums" "$cache/$sums.signed"
+	fi
+	expected=$(sed -n "s/^SHA256 ($name) = \([0-9a-f]*\)$/\1/p" "$cache/$sums.signed")
+	[ -n "$expected" ] || die "$sums has no checksum for $name"
+	echo "vmtest-selinux: downloading $name" >&2
+	curl -fL --progress-bar -o "$cache/$name.part" "$url/$name" || die "cannot fetch $name"
+	[ "$(sha256sum "$cache/$name.part" | cut -d' ' -f1)" = "$expected" ] || die "$name does not match its checksum"
+	mv "$cache/$name.part" "$cache/$name"
+	image=$cache/$name
+fi
+
+work=$(mktemp -d)
+swtpm_pid=
+cleanup() {
+	[ -n "$swtpm_pid" ] && kill "$swtpm_pid" 2>/dev/null
+	rm -rf "$work"
+}
+trap cleanup EXIT
+
+# What the guest is given: cloud-init's instructions, the staged install,
+# the test script and a fixture. cloud-init finds the disc by its label.
+seed=$work/seed
+mkdir -p "$seed/lac"
+cat >"$seed/meta-data" <<-EOF
+	instance-id: lac-selinux-test
+	local-hostname: lac-selinux-test
+EOF
+cat >"$seed/user-data" <<-'EOF'
+	#cloud-config
+	runcmd:
+	  - [sh, -c, 'mkdir -p /run/lac-test && mount -o ro /dev/disk/by-label/cidata /run/lac-test && bash /run/lac-test/lac/selinux.sh /run/lac-test >/dev/ttyS1 2>&1; poweroff']
+EOF
+tar -C "$stage" -cf "$seed/lac/stage.tar" . || die "cannot pack $stage"
+cp tests/vm/selinux.sh build/poke "$seed/lac/" || die "cannot copy the test script"
+genisoimage -quiet -output "$work/seed.iso" -volid cidata -joliet -rock "$seed" || die "genisoimage failed"
+
+qemu=(qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 2 -m 2048
+	-display none -no-reboot
+	-serial "file:$work/console.log" -serial stdio
+	-drive "file=$image,if=virtio,snapshot=on"
+	-drive "file=$work/seed.iso,media=cdrom,readonly=on"
+	-nic user,model=virtio-net-pci)
+
+# A TPM made anew each time, with no certificates for its keys.
+if command -v swtpm >/dev/null; then
+	mkdir "$work/tpm"
+	swtpm socket --tpm2 --tpmstate "dir=$work/tpm" --ctrl "type=unixio,path=$work/tpm.ctrl" \
+		--terminate >"$work/swtpm.log" 2>&1 &
+	swtpm_pid=$!
+	for _ in $(seq 50); do
+		[ -S "$work/tpm.ctrl" ] && break
+		sleep 0.1
+	done
+	if [ -S "$work/tpm.ctrl" ]; then
+		qemu+=(-chardev "socket,id=chrtpm,path=$work/tpm.ctrl" -tpmdev emulator,id=tpm0,chardev=chrtpm
+			-device tpm-tis,tpmdev=tpm0)
+	else
+		echo "vmtest-selinux: swtpm did not start; running without a TPM" >&2
+	fi
+fi
+
+timeout "${LAC_VM_TIMEOUT:-600}" "${qemu[@]}" </dev/null 2>&1 | tr -d '\r' | tee "$log"
+if ! grep -q '^LAC_VM_RESULT=' "$log"; then
+	echo "--- the guest's console ---" >>"$log"
+	tail -n 60 "$work/console.log" >>"$log"
+fi
+
+if grep -q '^LAC_VM_RESULT=pass' "$log"; then
+	exit 0
+fi
+echo "vmtest-selinux: FAILED (see $log)" >&2
+exit 1
