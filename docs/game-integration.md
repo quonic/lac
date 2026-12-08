@@ -76,9 +76,10 @@ then Wine, Wine's server, and the game, so all of them are in the session.
   command; the game's connection to it is reported as `connect_out`.
 - `lac report <after> <nonce>`, `lac attest <nonce>`, `lac eventlog` and
   `lac activate <challenge>` print exactly what `lac_report()`,
-  `lac_attest()`, `lac_event_log()` and `lac_activate()` return
-  (`lac eventlog` every piece, one per line), for a process of the
-  session to run and pass on. Wine starts Linux programs as well as Windows
+  `lac_attest()`, `lac_event_log_of()` and `lac_activate()` return
+  (`lac eventlog` every piece of every event log lacd hands out, one per
+  line, or of one with `lac eventlog firmware|systemd|ima`), for a process
+  of the session to run and pass on. Wine starts Linux programs as well as Windows
   ones, so a game under Wine can run `lac` itself.
 - `lac` is one file with no libraries to find, so that it runs inside a
   container, where the libraries are other ones. The Steam Linux Runtime
@@ -101,7 +102,8 @@ game to pass on unchanged. The receiver supplies the nonce or challenge.
 | `lac_report(NULL, after, nonce, reply, size)` | The records about this session and the machine, signed by lacd | [Reports](verifying.md#reports) |
 | `lac_attest(NULL, nonce, reply, size)` | The TPM vouching for lacd's signing key | [Attestation](verifying.md#attestation) |
 | `lac_activate(NULL, challenge, reply, size)` | Proof the signing TPM is the one its maker certified | [Activation](verifying.md#activation) |
-| `lac_event_log(NULL, offset, reply, size)` | A piece of the TPM event log, to learn what the machine booted | [The event log](verifying.md#the-event-log) |
+| `lac_event_log(NULL, offset, reply, size)` | A piece of the firmware's TPM event log, to learn what the machine booted | [The event log](verifying.md#the-event-log) |
+| `lac_event_log_of(NULL, log, offset, reply, size)` | The same for `log`: `"firmware"`, or `"systemd"` or `"ima"`, the logs of what was measured after boot | [The event log](verifying.md#the-event-log) |
 
 Only reports are needed; the rest are for a receiver that wants to know the
 machine's TPM and boot.
@@ -117,7 +119,7 @@ and so is the reply:
 | `register` | `ok <session id>` |
 | `report <after> <nonce>` | The records, statement and signature, one per line |
 | `attest <nonce>` | An attestation record on one line |
-| `eventlog <offset>` | A piece of the TPM event log on one line |
+| `eventlog [<log>] <offset>` | A piece of an event log on one line: `firmware` (if not named), `systemd` or `ima` |
 | `activate <challenge>` | The TPM's answer to the challenge, on one line |
 
 Any of them can be answered with `error <reason>` instead. A nonce is 1 to 64
@@ -131,7 +133,9 @@ lower-case hex digits. The reasons, and what `lac_client` returns for each:
 | `busy` | `-EBUSY` | The TPM was asked less than a second ago, or is still busy with another request |
 | `no tpm` | `-ENODEV` | The machine has no usable TPM |
 | `tpm failed` | `-EIO` | The TPM did not do what it was asked |
-| `no event log` | `-ENOENT` | The machine has no TPM event log |
+| `no event log` | `-ENOENT` | The machine has no such event log, or lacd has not read it yet |
+| `withheld` | `-EACCES` | The machine's owner did not let lacd hand out IMA's log (`--ima-log`) |
+| `too large` | `-EFBIG` | The log grew larger than lacd keeps |
 | `unknown ek` | `-ENOKEY` | The challenge is for a kind of EK lacd does not make |
 | `refused` | `-EKEYREJECTED` | The TPM refused the challenge: it is for another TPM or another key |
 | `endorsement auth required` | `-EACCES` | The TPM wants its endorsement hierarchy's password, which the machine's owner set and did not give lacd; see [installing.md](installing.md#a-tpm-whose-endorsement-hierarchy-has-a-password) |

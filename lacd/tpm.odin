@@ -35,6 +35,9 @@ Tpm :: struct {
 	// checks it against that. Read once, before the worker starts, and not
 	// changed after, so the worker reads it too.
 	cmdline:      []u8,
+	// systemd's and IMA's logs, which only the worker reads.
+	systemd_log:  Runtime_Log,
+	ima_log:      Runtime_Log,
 }
 
 // The endorsement hierarchy's password, which the TPM wants for making EKs
@@ -84,24 +87,33 @@ Tpm_Job :: struct {
 	// kernel command line (Tpm.cmdline, not the worker's to free).
 	checkpoint: evidence.Checkpoint,
 	cmdline:    []u8,
+	// The size of the firmware's event log, 0 if there is none.
+	firmware_log_size: int,
 }
 
 Tpm_Reply :: struct {
 	slot:  int,
 	reply: string, // the caller frees it
+	// What the worker read of systemd's and IMA's logs, for the event loop
+	// to serve.
+	logs:  Log_Updates,
 }
 
-tpm_start :: proc(d: ^Daemon) {
+tpm_start :: proc(d: ^Daemon, serve_ima: bool) {
 	// Read before the worker starts, which then has the device, the password
 	// with it, to itself.
 	d.tpm.device.endorsement_auth = read_endorsement_auth()
 	d.tpm.cmdline = tpm.read_kernel_cmdline()
+	make_runtime_logs(&d.tpm, serve_ima)
 	d.tpm.worker.run = run_tpm_job
-	d.tpm.worker.state = &d.tpm.device
+	// The worker uses the device and the runtime logs; the event loop the
+	// rest.
+	d.tpm.worker.state = &d.tpm
 	worker_start(d, &d.tpm.worker, "lacd-tpm", TAG_TPM)
 	// Making the TPM's keys can take seconds on a real TPM, an RSA EK most
 	// of all. Better now, while no game is waiting, than at the first
-	// request for an attestation.
+	// request for an attestation. systemd's and IMA's logs are read then
+	// too, IMA's possibly large.
 	worker_submit(&d.tpm.worker, Tpm_Job{request = .Open, slot = -1})
 }
 
@@ -114,6 +126,7 @@ ask_tpm :: proc(
 	request: Tpm_Request,
 	argument: string,
 	checkpoint := evidence.Checkpoint{},
+	firmware_log_size := 0,
 ) -> string {
 	t := &d.tpm
 	if t.busy || now_ns(d) < t.next_allowed {
@@ -130,6 +143,7 @@ ask_tpm :: proc(
 			public_key = d.reports.public_key,
 			checkpoint = checkpoint,
 			cmdline = t.cmdline,
+			firmware_log_size = firmware_log_size,
 		},
 	)
 	return ""
@@ -152,7 +166,10 @@ attestation_reply :: proc(d: ^Daemon, slot: int, session: u64, nonce: string) ->
 		last    = log.next - 1,
 		chain   = log.chain,
 	}
-	return ask_tpm(d, slot, .Attest, nonce, checkpoint)
+	// The attestation states whether there is a firmware log, which the
+	// machine may have only once its TPM driver is loaded.
+	find_firmware_log(d)
+	return ask_tpm(d, slot, .Attest, nonce, checkpoint, len(d.event_log.data))
 }
 
 // The longest challenge lacd takes, in bytes: enough for an RSA EK of 4096
@@ -180,6 +197,9 @@ activation_reply :: proc(d: ^Daemon, slot: int, argument: string) -> string {
 // Sends what the worker answered to the clients waiting for it.
 take_tpm_replies :: proc(d: ^Daemon) {
 	for result in worker_take(&d.tpm.worker) {
+		// Before the attestation is sent, so that the logs are served at
+		// least as far as it says they are.
+		take_log_updates(d, result.logs)
 		if result.slot >= 0 {
 			d.tpm.busy = false
 			reply_to_client(d, result.slot, result.reply)
@@ -190,42 +210,43 @@ take_tpm_replies :: proc(d: ^Daemon) {
 
 // Runs on the TPM worker.
 run_tpm_job :: proc(state: rawptr, job: ^Tpm_Job) -> Tpm_Reply {
-	device := (^tpm.Tpm)(state)
+	t := (^Tpm)(state)
+	device := &t.device
 	defer delete(job.argument)
 	reply := ""
+	logs: Log_Updates
 	switch job.request {
 	case .Open:
 		tpm.open(device)
+		_, logs = update_runtime_logs(t, 0)
 	case .Attest:
-		reply = attest(device, job.argument, job.public_key[:], job.checkpoint, job.cmdline)
+		reply, logs = attest(t, job)
 	case .Activate:
 		reply = activate(device, transmute([]u8)job.argument)
 	}
-	return {job.slot, strings.clone(reply)}
+	return {job.slot, strings.clone(reply), logs}
 }
 
 @(private = "file")
-attest :: proc(
-	device: ^tpm.Tpm,
-	nonce: string,
-	public_key: []u8,
-	checkpoint: evidence.Checkpoint,
-	cmdline: []u8,
-) -> string {
+attest :: proc(t: ^Tpm, job: ^Tpm_Job) -> (reply: string, logs: Log_Updates) {
+	device := &t.device
 	if !tpm.open(device) {
-		return "error no tpm"
+		return "error no tpm", {}
 	}
-	qualifying := evidence.qualifying_data(public_key, checkpoint, nonce)
+	qualifying := evidence.qualifying_data(job.public_key[:], job.checkpoint, job.argument)
 	quote, signature, values, ok := tpm.attest(device, qualifying)
 	if !ok {
-		return "error tpm failed"
+		return "error tpm failed", {}
 	}
+	// After the quote, so that what is read holds all it covers.
+	states: [evidence.Measurement_Log]evidence.Log_State
+	states, logs = update_runtime_logs(t, job.firmware_log_size)
 	b := strings.builder_make(context.temp_allocator)
 	evidence.write_attestation(
-		&b, nonce, public_key, checkpoint, device.ak[:], quote, signature[:], values,
-		device.endorsement.keys[:], device.endorsement.chain[:], cmdline,
+		&b, job.argument, job.public_key[:], job.checkpoint, device.ak[:], quote, signature[:], values,
+		device.endorsement.keys[:], device.endorsement.chain[:], job.cmdline, states,
 	)
-	return strings.to_string(b)
+	return strings.to_string(b), logs
 }
 
 @(private = "file")

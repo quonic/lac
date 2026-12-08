@@ -12,8 +12,9 @@
  *   -> "attest <nonce>"
  *   <- an attestation record, on one line
  *
- *   -> "eventlog <byte offset in decimal>"
- *   <- a piece of the TPM event log, on one line
+ *   -> "eventlog [<log>] <byte offset in decimal>"
+ *   <- a piece of an event log, on one line; the log is "firmware",
+ *      "systemd" or "ima", and "firmware" if not named
  *
  * or, in reply to any of them, "error <reason>". lacd identifies the caller
  * from the socket itself, so no request carries a process id.
@@ -45,6 +46,8 @@ static const struct {
 	{ "no tpm", ENODEV },
 	{ "tpm failed", EIO },
 	{ "no event log", ENOENT },
+	{ "withheld", EACCES },
+	{ "too large", EFBIG },
 	{ "unknown ek", ENOKEY },
 	{ "refused", EKEYREJECTED },
 	{ "endorsement auth required", EACCES },
@@ -150,10 +153,19 @@ long lac_attest(const char *socket_path, const char *nonce, char *reply,
 long lac_event_log(const char *socket_path, uint64_t offset, char *reply,
 		   size_t size)
 {
+	return lac_event_log_of(socket_path, "firmware", offset, reply, size);
+}
+
+long lac_event_log_of(const char *socket_path, const char *log,
+		      uint64_t offset, char *reply, size_t size)
+{
 	char request[128];
 
-	if (snprintf(request, sizeof(request), "eventlog %" PRIu64, offset) >=
-	    (int)sizeof(request))
+	if (strcmp(log, "firmware") != 0 && strcmp(log, "systemd") != 0 &&
+	    strcmp(log, "ima") != 0)
+		return -EINVAL;
+	if (snprintf(request, sizeof(request), "eventlog %s %" PRIu64, log,
+		     offset) >= (int)sizeof(request))
 		return -EINVAL;
 	return transact(socket_path, request, reply, size, 2);
 }

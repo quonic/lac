@@ -129,6 +129,12 @@ exercise() { # exercise <as what> [<domain>]
 			check "$as: lacd reads the TPM event log ($(cat "$work/eventlog.err"))" \
 				eval 'verified attest "$work/attestation" --nonce "$nonce" --key "$key" --event-log "$work/eventlog" &&
 					grep -q "\"replayed\":\[0," "$work/verdict"'
+			if [ -s /run/log/systemd/tpm2-measure.log ]; then
+				check "$as: lacd reads systemd's log" grep -q '"systemd":{"records":[1-9]' "$work/verdict"
+			fi
+			if [ -e /sys/kernel/security/ima/binary_runtime_measurements ]; then
+				check "$as: lacd reads IMA's log" grep -q '"ima":{"entries":[1-9]' "$work/verdict"
+			fi
 		fi
 	else
 		echo "skipped - $as: TPM attestation (the guest has no TPM; install swtpm)"
@@ -147,6 +153,15 @@ exercise() { # exercise <as what> [<domain>]
 
 tar -C "$build/stage" -c . | tar -C / -x --no-same-owner --no-overwrite-dir ||
 	not_ok "test setup: install"
+# systemd's log of what it measured after boot, which it starts on its own
+# only on a boot from a unified kernel image; and IMA's (ima_policy=tcb),
+# which lacd hands out as the machine's owner would allow it.
+if [ -e /dev/tpmrm0 ] && [ -x /usr/lib/systemd/systemd-pcrextend ]; then
+	SYSTEMD_FORCE_MEASURE=1 /usr/lib/systemd/systemd-pcrextend enter-initrd ||
+		not_ok "test setup: systemd-pcrextend"
+fi
+mkdir -p /etc/systemd/system/lacd.service.d
+printf '[Service]\nExecStart=\nExecStart=/usr/bin/lacd --ima-log\n' >/etc/systemd/system/lacd.service.d/ima.conf
 systemctl daemon-reload
 exercise "as a service"
 systemd-analyze security lacd --no-pager 2>/dev/null | tail -n 1

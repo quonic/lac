@@ -123,7 +123,7 @@ Without the service, the daemon is started by hand, as root. It listens on
 `/run/lac/lacd.sock` unless told otherwise:
 
 ```sh
-lacd [--socket <path>] [--heartbeat <seconds>]
+lacd [--socket <path>] [--heartbeat <seconds>] [--ima-log]
 ```
 
 `--heartbeat` sets how often lacd checks on itself and prints a heartbeat;
@@ -131,6 +131,31 @@ the default is 10 seconds. The endorsement hierarchy's password, where there
 is one, is read from the file `endorsement-auth` in the directory the
 environment variable `CREDENTIALS_DIRECTORY` names, as under systemd. `lacd --platform` prints only the
 [platform record](records.md#the-platform-record) and needs no privileges.
+
+## Handing out IMA's log
+
+Where the kernel's IMA measures files, which it does only with a policy
+(`ima_policy=tcb` on the kernel command line, or one loaded at boot), it
+extends TPM register 10 with each and lists them. A receiver can replay that
+register only with the list, and the list names the path and hash of every
+file the policy measured, for every user of the machine: more than lacd
+otherwise tells a game. lacd hands it to games only if the machine's owner
+says so, with `--ima-log`; otherwise an attestation says it is withheld, and
+register 10 stays unexplained. For the service, with a drop-in:
+
+```sh
+sudo systemctl edit lacd
+```
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/local/bin/lacd --ima-log
+```
+
+systemd's log of what it measures after boot (boot phases, the machine ID,
+file systems) is handed out always; see
+[the event log](verifying.md#the-event-log).
 
 ## SELinux
 

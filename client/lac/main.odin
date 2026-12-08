@@ -8,7 +8,7 @@ package main
 //   lac run [--require] [--] <command> [<argument>...]
 //   lac report <after> <nonce>
 //   lac attest <nonce>
-//   lac eventlog
+//   lac eventlog [firmware|systemd|ima]
 //   lac activate <challenge>
 //
 // "run" registers and then turns into the command, after waiting a few
@@ -22,8 +22,9 @@ package main
 //
 // "report" and "attest" print what lac_report() and lac_attest() return, and
 // are for a process of the session to run; under Wine, the game itself can.
-// "eventlog" prints every piece lac_event_log() returns, one per line, and
-// "activate" what lac_activate() returns.
+// "eventlog" prints every piece of the named event log that
+// lac_event_log_of() returns, one per line, or of every log lacd hands out
+// if none is named; "activate" prints what lac_activate() returns.
 //
 // lacd is looked for at $LAC_SOCKET, or at /run/lac/lacd.sock.
 //
@@ -79,10 +80,17 @@ main :: proc() {
 		// A slow TPM takes its time.
 		fetch(10, "attest ", string(args[2]))
 	case "eventlog":
-		if len(args) != 2 {
-			usage()
+		switch {
+		case len(args) == 2:
+			fetch_event_logs()
+		case len(args) == 3 && (args[2] == "firmware" || args[2] == "systemd" || args[2] == "ima"):
+			if problem := fetch_event_log(string(args[2])); problem != "" {
+				complain("lac: ", problem, "\n")
+				linux.exit(1)
+			}
+			linux.exit(0)
 		}
-		fetch_event_log()
+		usage()
 	case "activate":
 		if len(args) != 3 {
 			usage()
@@ -97,7 +105,7 @@ usage :: proc() -> ! {
 	complain("usage: lac run [--require] [--] <command> [<argument>...]\n")
 	complain("       lac report <after> <nonce>\n")
 	complain("       lac attest <nonce>\n")
-	complain("       lac eventlog\n")
+	complain("       lac eventlog [firmware|systemd|ima]\n")
 	complain("       lac activate <challenge>\n")
 	linux.exit(2)
 }
@@ -212,26 +220,42 @@ fetch :: proc(timeout_seconds: int, parts: ..string) -> ! {
 	linux.exit(0)
 }
 
-// Prints every piece of the event log, in order, each as lacd sent it.
-fetch_event_log :: proc() -> ! {
+// Prints every piece of every event log lacd hands out. A log the machine
+// does not have, or that lacd does not hand out, is left out; it fails only
+// if the firmware's log cannot be had.
+fetch_event_logs :: proc() -> ! {
+	for log in ([]string{"firmware", "systemd", "ima"}) {
+		problem := fetch_event_log(log)
+		if problem == "" {
+			continue
+		}
+		complain("lac: ", log, " log: ", problem, "\n")
+		if log == "firmware" || (problem != "no event log" && problem != "withheld" && problem != "too large") {
+			linux.exit(1)
+		}
+	}
+	linux.exit(0)
+}
+
+// Prints every piece of one event log, in order, each as lacd sent it.
+fetch_event_log :: proc(log: string) -> (problem: string) {
 	offset := 0
 	for {
 		digits: [20]u8
-		reply, problem := transact(2, "eventlog ", format_decimal(digits[:], offset))
+		reply: string
+		reply, problem = transact(2, "eventlog ", log, " ", format_decimal(digits[:], offset))
 		if problem != "" {
-			complain("lac: ", problem, "\n")
-			linux.exit(1)
+			return
 		}
 		size, has_size := number_field(reply, `"size":`)
 		hex_length := string_field_length(reply, `"data":"`)
 		if !has_size || hex_length <= 0 || hex_length % 2 != 0 {
-			complain("lac: lacd gave no usable answer\n")
-			linux.exit(1)
+			return "lacd gave no usable answer"
 		}
 		print_reply(reply)
 		offset += hex_length / 2
 		if offset >= size {
-			linux.exit(0)
+			return ""
 		}
 	}
 }

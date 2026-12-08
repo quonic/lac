@@ -27,9 +27,11 @@ import "core:fmt"
 import "core:strings"
 import "core:unicode/utf16"
 
-EVENT_LOG_VERSION :: 1
+// Version 2 names the log a piece is of.
+EVENT_LOG_VERSION :: 2
 
-// The most lacd hands out, and the most a receiver reads.
+// The most lacd hands out of the firmware's log, and the most a receiver
+// reads; see MAX_LOG_SIZE for the others.
 MAX_EVENT_LOG :: 1 << 20
 
 // How much of the log one reply carries: in hex, with the rest of the reply,
@@ -173,14 +175,21 @@ replay_event_log :: proc(events: []Event) -> (replay: Replay, problem: string) {
 		if !event.has_sha256 {
 			return {}, "an event has no SHA-256 digest"
 		}
-		ctx: hash.Context
-		hash.init(&ctx, .SHA256)
-		hash.update(&ctx, replay.values[event.pcr][:])
-		hash.update(&ctx, event.sha256[:])
-		hash.final(&ctx, replay.values[event.pcr][:])
+		extend_register(&replay.values[event.pcr], event.sha256)
 		replay.touched |= 1 << event.pcr
 	}
 	return replay, ""
+}
+
+// What a register holding `value` holds once extended with `digest`.
+@(private)
+extend_register :: proc(value: ^Digest, digest: Digest) {
+	digest := digest
+	ctx: hash.Context
+	hash.init(&ctx, .SHA256)
+	hash.update(&ctx, value[:])
+	hash.update(&ctx, digest[:])
+	hash.final(&ctx, value[:])
 }
 
 // A key that vouched for something loaded at boot, and the variable it was
@@ -240,6 +249,9 @@ Boot :: struct {
 	// From register 14: the digests of the variables shim measures there,
 	// MokList among them, by name.
 	shim_variables:    map[string]string,
+	// From the logs of what was measured after boot, if they were given.
+	systemd:           Maybe(Systemd_Log),
+	ima:               Maybe(Ima_Log),
 }
 
 // Replays `log` against the quoted register values and reads what it says
@@ -247,12 +259,21 @@ Boot :: struct {
 // register covered, and their values, lowest register first. `cmdline` is
 // the kernel command line as the machine says it is (/proc/cmdline); it is
 // believed only where an event's digest is a digest of it.
+//
+// `systemd` and `ima` are the logs of what was measured after boot, if
+// given; see runtime_logs.odin. Each register is extended with the
+// firmware's events, then with systemd's records for it, then with IMA's,
+// and replays if it comes out as quoted at any point after the firmware's:
+// those logs grow, and may hold measurements made after the quote. What
+// comes after that point is left out.
 read_boot :: proc(
 	log: []u8,
 	mask: u32,
 	values: []Digest,
 	allocator := context.allocator,
 	cmdline := "",
+	systemd: Maybe(Runtime_Log) = nil,
+	ima: Maybe(Runtime_Log) = nil,
 ) -> (
 	boot: Boot,
 ) {
@@ -270,12 +291,51 @@ read_boot :: proc(
 	}
 	boot.events = len(events)
 
+	// The measurements made after boot, in the order they extend each
+	// register.
+	later := make([dynamic]Runtime_Event, context.temp_allocator)
+	systemd_records: []Systemd_Record
+	if given, is_given := systemd.?; is_given {
+		systemd_log := Systemd_Log {
+			problem = given.problem,
+		}
+		if systemd_log.problem == "" {
+			systemd_records, systemd_log.problem = parse_systemd_log(given.data)
+		}
+		for record in systemd_records {
+			append(&later, record.event)
+		}
+		systemd_log.records = len(systemd_records)
+		boot.systemd = systemd_log
+	}
+	ima_entries: []Ima_Entry
+	if given, is_given := ima.?; is_given {
+		ima_log := Ima_Log {
+			problem = given.problem,
+		}
+		if ima_log.problem == "" {
+			ima_entries, ima_log.problem = parse_ima_log(given.data)
+		}
+		for entry in ima_entries {
+			append(&later, entry.event)
+		}
+		ima_log.entries = len(ima_entries)
+		boot.ima = ima_log
+	}
+	touched := replay.touched
+	for event in later {
+		touched |= 1 << event.pcr
+	}
+
+	// How many of the later measurements of each register the quote
+	// covers.
+	used: [PCR_COUNT]int
 	next := 0
 	for index in 0 ..< u32(PCR_COUNT) {
 		bit := u32(1) << index
 		if mask & bit == 0 {
 			// Not quoted, so nothing it says can be checked.
-			if replay.touched & bit != 0 {
+			if touched & bit != 0 {
 				boot.unexplained |= bit
 			}
 			continue
@@ -283,13 +343,28 @@ read_boot :: proc(
 		if next >= len(values) {
 			break
 		}
-		if replay.values[index] != values[next] {
+		quoted := values[next]
+		next += 1
+		value := replay.values[index]
+		covered := 0 if value == quoted else -1
+		for i := 0; covered < 0 && i < len(later); i += 1 {
+			if later[i].pcr != index {
+				continue
+			}
+			extend_register(&value, later[i].sha256)
+			used[index] += 1
+			if value == quoted {
+				covered = used[index]
+			}
+		}
+		used[index] = max(covered, 0)
+		if covered < 0 {
 			boot.unexplained |= bit
-		} else if replay.touched & bit != 0 {
+		} else if replay.touched & bit != 0 || covered > 0 {
 			boot.replayed |= bit
 		}
-		next += 1
 	}
+	read_runtime_logs(&boot, systemd_records, ima_entries, used)
 
 	authorities := make([dynamic]Authority)
 	applications := make([dynamic]Boot_Application)
@@ -586,7 +661,11 @@ write_boot :: proc(b: ^strings.Builder, boot: Boot) {
 		write_json_string(b, transmute([]u8)name)
 		fmt.sbprintf(b, `:"%s"`, boot.shim_variables[name])
 	}
-	strings.write_string(b, "}}")
+	strings.write_string(b, "},")
+	write_systemd_log(b, boot.systemd)
+	strings.write_byte(b, ',')
+	write_ima_log(b, boot.ima)
+	strings.write_byte(b, '}')
 }
 
 @(private = "file")
@@ -735,19 +814,23 @@ take_le :: proc(r: ^Little_Reader, size: int) -> (value: u64) {
 	return
 }
 
-// One piece of the log, as lacd sends it.
+// One piece of a log, as lacd sends it.
 @(private = "file")
 Event_Log_Piece :: struct {
 	type:    string,
 	version: int,
+	log:     string,
 	offset:  int,
 	size:    int,
 	sha256:  string,
 	data:    string,
 }
 
-// Writes the reply carrying the piece of `log` that starts at `offset`.
-write_event_log_piece :: proc(b: ^strings.Builder, log: []u8, digest: Digest, offset: int) -> bool {
+// Writes the reply carrying the piece of `log`, named `which`, that starts
+// at `offset`. `size` and `sha256` are those of the log as lacd has it now;
+// a log that grows only ever grows at its end, so a later piece's size is
+// never smaller and the log as it was is the start of the log as it is.
+write_event_log_piece :: proc(b: ^strings.Builder, which: Measurement_Log, log: []u8, digest: Digest, offset: int) -> bool {
 	if offset < 0 || offset > len(log) {
 		return false
 	}
@@ -755,21 +838,29 @@ write_event_log_piece :: proc(b: ^strings.Builder, log: []u8, digest: Digest, of
 	end := min(offset + EVENT_LOG_PIECE, len(log))
 	fmt.sbprintf(
 		b,
-		`{{"type":"event_log","version":%d,"offset":%d,"size":%d,"sha256":"%s","data":"%s"}}`,
-		EVENT_LOG_VERSION, offset, len(log), to_hex(digest[:]), to_hex(log[offset:end]),
+		`{{"type":"event_log","version":%d,"log":"%s","offset":%d,"size":%d,"sha256":"%s","data":"%s"}}`,
+		EVENT_LOG_VERSION, LOG_NAMES[which], offset, len(log), to_hex(digest[:]), to_hex(log[offset:end]),
 	)
 	strings.write_byte(b, '\n')
 	return true
 }
 
-// Puts the log back together from the pieces lacd sent, one per line, in
-// order. The pieces must cover the whole log, which must hash to what they
-// say it does.
-assemble_event_log :: proc(text: string, allocator := context.allocator) -> (log: []u8, problem: string) {
+// Puts the logs back together from the pieces lacd sent, one per line, each
+// log's in order; the pieces of different logs may be mixed. A log's pieces
+// must cover it up to the size the last of them names, and it must hash to
+// what that piece says it does. A log with no pieces is nil, and its problem
+// "". `problem` is set if a piece cannot be read at all.
+assemble_event_logs :: proc(
+	text: string,
+	allocator := context.allocator,
+) -> (
+	logs: [Measurement_Log][]u8,
+	problems: [Measurement_Log]string,
+	problem: string,
+) {
 	text := text
-	buffer: []u8
-	expected: string
-	filled := 0
+	buffers: [Measurement_Log][dynamic]u8
+	last: [Measurement_Log]Event_Log_Piece
 	for line in strings.split_lines_iterator(&text) {
 		if line == "" {
 			continue
@@ -777,35 +868,64 @@ assemble_event_log :: proc(text: string, allocator := context.allocator) -> (log
 		piece: Event_Log_Piece
 		if json.unmarshal_string(line, &piece, allocator = context.temp_allocator) != nil ||
 		   piece.type != "event_log" {
-			return nil, "malformed"
+			problem = "malformed"
+			return
 		}
 		if piece.version != EVENT_LOG_VERSION {
-			return nil, "unsupported version"
+			problem = "unsupported version"
+			return
 		}
-		if buffer == nil {
-			if piece.size <= 0 || piece.size > MAX_EVENT_LOG {
-				return nil, "malformed"
-			}
-			buffer = make([]u8, piece.size, allocator)
-			expected = piece.sha256
+		which, known := log_by_name(piece.log)
+		if !known {
+			problem = "malformed"
+			return
 		}
-		if piece.size != len(buffer) || piece.sha256 != expected {
-			return nil, "pieces of different logs"
+		if problems[which] != "" {
+			continue
 		}
+		buffer := &buffers[which]
+		first := buffer^ == nil
 		length := len(piece.data) / 2
-		if piece.offset != filled || length > len(buffer) - filled ||
-		   !from_hex(piece.data, buffer[filled:filled + length]) {
-			return nil, "pieces missing or out of order"
+		switch {
+		case piece.size <= 0 || piece.size > MAX_LOG_SIZE[which]:
+			problems[which] = "too large" if piece.size > 0 else "malformed"
+		case !first && piece.size < last[which].size:
+			problems[which] = "pieces of different logs"
+		case piece.offset != len(buffer) || length > piece.size - len(buffer):
+			problems[which] = "pieces missing or out of order"
 		}
-		filled += length
+		if problems[which] != "" {
+			continue
+		}
+		if first {
+			buffer^ = make([dynamic]u8, 0, piece.size, allocator)
+		}
+		start := len(buffer)
+		resize(buffer, start + length)
+		if !from_hex(piece.data, buffer[start:]) {
+			problems[which] = "malformed"
+			continue
+		}
+		last[which] = piece
 	}
-	if buffer == nil || filled != len(buffer) {
-		return nil, "pieces missing or out of order"
+	for which in Measurement_Log {
+		if buffers[which] == nil || problems[which] != "" {
+			delete(buffers[which])
+			continue
+		}
+		if len(buffers[which]) != last[which].size {
+			problems[which] = "pieces missing or out of order"
+			delete(buffers[which])
+			continue
+		}
+		digest: Digest
+		hash.hash_bytes_to_buffer(.SHA256, buffers[which][:], digest[:])
+		if to_hex(digest[:]) != last[which].sha256 {
+			problems[which] = "does not match its digest"
+			delete(buffers[which])
+			continue
+		}
+		logs[which] = buffers[which][:]
 	}
-	digest: Digest
-	hash.hash_bytes_to_buffer(.SHA256, buffer, digest[:])
-	if to_hex(digest[:]) != expected {
-		return nil, "does not match its digest"
-	}
-	return buffer, ""
+	return
 }

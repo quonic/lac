@@ -113,6 +113,7 @@ Daemon :: struct {
 main :: proc() {
 	socket_path := DEFAULT_SOCKET
 	heartbeat_seconds: i64 = DEFAULT_HEARTBEAT_SECONDS
+	serve_ima := false
 
 	args := os.args[1:]
 	for i := 0; i < len(args); i += 1 {
@@ -126,6 +127,10 @@ main :: proc() {
 				usage()
 			}
 			socket_path = args[i]
+		case "--ima-log":
+			// The machine's owner allows games to have IMA's log; see
+			// eventlog.odin.
+			serve_ima = true
 		case "--heartbeat":
 			i += 1
 			if i >= len(args) {
@@ -228,9 +233,8 @@ main :: proc() {
 	d.hash_worker.run = run_hash_job
 	d.hash_worker.state = &d.hasher
 	worker_start(&d, &d.hash_worker, "lacd-hash", TAG_HASHES)
-	tpm_start(&d)
-
-	d.event_log = read_event_log()
+	d.event_log = read_event_log(serve_ima)
+	tpm_start(&d, serve_ima)
 
 	// The platform record states the taint flags and lockdown mode as they
 	// are now; later changes are printed as kernel_state records.
@@ -550,7 +554,7 @@ peer_option :: proc(sock: linux.Fd, option: int, value: ^$T) -> linux.Errno {
 }
 
 usage :: proc() -> ! {
-	fmt.eprintln("usage: lacd [--socket <path>] [--heartbeat <seconds>]")
+	fmt.eprintln("usage: lacd [--socket <path>] [--heartbeat <seconds>] [--ima-log]")
 	fmt.eprintln("       lacd --platform")
 	os.exit(2)
 }
