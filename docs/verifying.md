@@ -137,12 +137,13 @@ attestation. lac-verify checks that a certificate is for one of those keys
 and chains to a TPM maker's root:
 
 ```sh
-lac-verify attest … [--ek-roots <directory>] [--ek-cert <file>] [--crl <file or directory>] < attestation
+lac-verify attest … [--ek-roots <directory>] [--ek-roots-add <directory>] [--ek-cert <file>]
+                   [--crl <file or directory>] < attestation
 ```
 
 ```json
 "ek":{"verified":true,"template":"L-1","certificate":"x509:9f2c…","manufacturer":"id:49465800","model":"…","version":"…",
-      "issuer":"CN=Infineon OPTIGA(TM) RSA Manufacturing CA …","root":"CN=Infineon OPTIGA(TM) RSA Root CA,…",
+      "issuer":"CN=Infineon OPTIGA(TM) RSA Manufacturing CA …","root":"CN=Infineon OPTIGA(TM) RSA Root CA,…","roots_as_of":"2026-11-17",
       "revocation":"good","not_before":"…","not_after":"…","public":"0001000b…"}
 ```
 
@@ -154,6 +155,7 @@ lac-verify attest … [--ek-roots <directory>] [--ek-cert <file>] [--crl <file o
 | `certificate` | `x509:` and the SHA-256 of the certificate |
 | `manufacturer`, `model`, `version` | What the certificate says the TPM is, as the TCG's attributes write it |
 | `issuer`, `root` | The authority that issued the certificate, and the root it chains to |
+| `roots_as_of` | The date of the collection the built-in roots come from; absent with `--ek-roots` |
 | `weak` | `sha1` if the chain verified only by accepting a signature made with SHA-1, or a revocation list signed with SHA-1 was relied on; absent otherwise |
 | `revocation` | Where the chain verified: `revoked`, `good` or `unknown`; see below |
 | `not_before`, `not_after` | The certificate's validity |
@@ -206,10 +208,17 @@ for Windows (`TrustedTpm.cab`), plus AMD's, built into lac-verify from
 `ekroots/`. `tools/update-ek-roots` fetches them again; `ekroots/MANIFEST`
 lists each certificate and where it came from, the intermediates that do not
 chain to a root and why, and the certificates of the collection that are
-left out and why. `--ek-roots` checks against the
-certificates in a directory instead. Some firmware TPMs keep no certificate;
-their makers hand it out online, and `--ek-cert` passes one in. lac-verify
-fetches nothing itself.
+left out and why. A job run once a month proposes a refresh when Microsoft's
+collection changed, and one is made before each release
+([building.md](building.md#refreshing-the-ek-roots)); a receiver has the new
+roots once it builds lac-verify again, and `roots_as_of` says how old the
+ones it has are. A TPM whose authority is newer than them fails with
+`unknown issuer`, and the receiver can add that authority meanwhile:
+`--ek-roots-add` checks against the certificates in a directory as well as
+the built-in ones, and `--ek-roots` against those in a directory instead.
+Both read DER or PEM, and take those that issued themselves as roots. Some
+firmware TPMs keep no certificate; their makers hand it out online, and
+`--ek-cert` passes one in. lac-verify fetches nothing itself.
 
 A verified EK says that a TPM maker made a TPM with this key. That the TPM
 that signed the quote is that TPM takes one more round trip.

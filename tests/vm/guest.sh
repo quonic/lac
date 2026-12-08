@@ -532,6 +532,9 @@ if [ -e /dev/tpmrm0 ]; then
 			eval 'attested --nonce "$nonce" --key "$key" --ek-roots "$ek_roots" <"$work/attestation" &&
 				grep -q "\"ek\":{\"verified\":true," "$work/verdict"'
 		grep -o '"ek":{[^}]*}' "$work/verdict" | cut -c1-300
+		check "with its authority added to the bundled roots, it verifies, and the bundle is still used" \
+			eval 'attested --nonce "$nonce" --key "$key" --ek-roots-add "$ek_roots" <"$work/attestation" &&
+				grep -q "\"ek\":{\"verified\":true,.*\"roots_as_of\":\"[0-9-]*\"" "$work/verdict"'
 		check "with only the bundled roots, its issuer is unknown, and the attestation stays valid" \
 			eval 'attested --nonce "$nonce" --key "$key" <"$work/attestation" &&
 				grep -q "\"ek\":{\"verified\":false,\"problem\":\"unknown issuer\"" "$work/verdict"'
@@ -593,6 +596,15 @@ if [ -e /dev/tpmrm0 ]; then
 		grep -o '"ek":{[^}]*}' "$work/verdict" | cut -c1-300
 		check "lac-verify refuses a revocation list it cannot read" \
 			eval '! attested_ek --crl "$crl/ek.pem" 2>/dev/null'
+		# The same authority added to the bundled roots, not replacing them.
+		check "an authority added to the bundled roots verifies the EK certificate, and the bundle is still used" \
+			eval 'attested --nonce "$nonce" --key "$key" --ek-roots-add "$crl/roots" --ek-cert "$crl/ek.der" <"$work/attestation" &&
+				grep -q "\"ek\":{\"verified\":true,.*\"roots_as_of\":\"[0-9]\{4\}-[0-9][0-9]-[0-9][0-9]\"" "$work/verdict"'
+		check "with --ek-roots instead, the bundle is not used" \
+			eval 'attested_ek && grep -q "\"ek\":{\"verified\":true," "$work/verdict" && ! grep -q "roots_as_of" "$work/verdict"'
+		check "without the authority, the EK certificate's issuer is unknown" \
+			eval 'attested --nonce "$nonce" --key "$key" --ek-cert "$crl/ek.der" <"$work/attestation" &&
+				grep -q "\"ek\":{\"verified\":false,\"problem\":\"unknown issuer\"" "$work/verdict"'
 	else
 		echo "skipped - revocation of the EK certificate (install tpm2-tools)"
 	fi

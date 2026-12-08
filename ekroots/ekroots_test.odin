@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package ekroots
 
+import "core:crypto/x509"
 import "core:log"
 import "core:slice"
 import "core:strings"
 import "core:testing"
 
-MANIFEST :: #load("MANIFEST", string)
+import "../evidence"
 
 // The lines of MANIFEST whose first or second word is `word`.
 @(private = "file")
@@ -23,6 +24,21 @@ manifest_lines :: proc(word: string, position: int) -> [][]string {
 		}
 	}
 	return lines[:]
+}
+
+@(test)
+the_bundle_says_how_old_it_is :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	date := as_of()
+	testing.expect_value(t, len(date), len("2026-11-17"))
+	// The date MANIFEST's second line gives, in the cab's own words.
+	text := MANIFEST
+	_, _ = strings.split_lines_iterator(&text)
+	line, _ := strings.split_lines_iterator(&text)
+	testing.expectf(t, date != "" && strings.has_prefix(line, "# TrustedTpm.cab of "), "%q from %q", date, line)
+	if strings.contains(line, "17-November-2026") {
+		testing.expect_value(t, date, "2026-11-17")
+	}
 }
 
 @(test)
@@ -63,4 +79,35 @@ most_bundled_intermediates_chain_to_a_bundled_root :: proc(t: ^testing.T) {
 	slice.sort(computed[:])
 	slice.sort(listed[:])
 	testing.expectf(t, slice.equal(computed[:], listed[:]), "MANIFEST lists as not chaining %v; they are %v", listed, computed)
+}
+
+// A directory added to the bundle: an EK certificate from its authority
+// verifies, and the bundled authorities are still there and still chain.
+@(test)
+an_authority_can_be_added_to_the_bundle :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	DIRECTORY :: #directory + "/../evidence/testdata/swtpm"
+	EK :: #load("../evidence/testdata/swtpm/ek-rsa2048.der")
+
+	bundle := bundled()
+	store := bundled()
+	testing.expect_value(t, add_directory(&store, DIRECTORY), "")
+	testing.expect_value(t, len(store.roots), len(bundle.roots) + 1)
+
+	ek, err := x509.parse(EK)
+	testing.expect_value(t, err, x509.Error.None)
+	chain, _, chain_err := evidence.verify_certificate_chain(&ek, store.roots[:], store.intermediates[:], ek.not_before)
+	testing.expect_value(t, chain_err, x509.Error.None)
+	if chain_err == .None {
+		root, _ := x509.parse_dn(chain[len(chain) - 1].raw_subject)
+		testing.expect_value(t, x509.dn_string(root), "CN=swtpm-localca-rootca")
+	}
+	// Not with the bundle alone.
+	_, _, chain_err = evidence.verify_certificate_chain(&ek, bundle.roots[:], bundle.intermediates[:], ek.not_before)
+	testing.expect_value(t, chain_err, x509.Error.Unknown_Authority)
+
+	// The bundled ones still chain as before.
+	testing.expect_value(t, len(unchained(&store)), len(unchained(&bundle)))
+
+	testing.expect(t, add_directory(&store, DIRECTORY + "/none") != "")
 }

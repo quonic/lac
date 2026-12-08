@@ -225,6 +225,10 @@ check_endorsement :: proc(t: ^tpm.Tpm, result: evidence.Attestation) {
 		}
 	}
 	ek := evidence.check_ek(result.ek, result.ek_chain, extra, &store)
+	if roots_directory == "" {
+		ek.roots_as_of = ekroots.as_of()
+		note("EK roots built in as of %s", ek.roots_as_of)
+	}
 	b := strings.builder_make()
 	strings.write_byte(&b, '{')
 	evidence.write_ek_check(&b, ek)

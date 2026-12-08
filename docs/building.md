@@ -100,3 +100,37 @@ sudo build/lac-hwcheck --ek-cert ek.der
 `tpm2_getekcertificate` asks the TPM who made it, so it needs the same
 access as lac-hwcheck. On an AMD processor's TPM, the certificate this
 fetches chains to the AMD roots built in.
+
+## Refreshing the EK roots
+
+The TPM makers' authorities that EK certificates are checked against are
+built into lac-verify and lac-hwcheck from `ekroots/`
+([verifying.md](verifying.md#the-tpms-maker)). Each refresh changes what
+receivers trust, so a person looks at it before it is merged, whichever way
+it is made.
+
+- `.forgejo/workflows/update-ek-roots.yml` runs on the 2nd of each month (and
+  by hand). It runs `tools/update-ek-roots`, which stops if
+  `TrustedTpm.cab`'s Authenticode signature does not check out against
+  `tools/microsoft-root-ca-2011.pem` or AMD's roots are not the ones pinned
+  in it, then the tests of `ekroots` and `evidence`, and if `ekroots/`
+  changed, pushes a branch and opens a pull request. It needs Forgejo
+  Actions with a runner labelled `docker` that can reach the network.
+- Before each release, and whenever the job has not run, do the same by
+  hand:
+
+  ```sh
+  tools/update-ek-roots     # needs curl, cabextract, openssl, odin; and osslsigncode
+  git diff ekroots/MANIFEST
+  make
+  ```
+
+  Then check, in the `MANIFEST` diff: that line 3 says the cab's signature
+  was checked (install osslsigncode if it was not, and run it again); that
+  new and removed authorities are ones the makers would add or drop; that
+  no maker's roots changed without a reason; and that the `unchained` and
+  `left-out` lines at the end, which say what does not chain and what was
+  left out, did not grow unexplained. `make` runs the `ekroots` tests, which
+  check every certificate can be read, that at least as many intermediates
+  chain as before, and that the `unchained` lines match. Commit `ekroots/`
+  with the cab's date in the message.

@@ -9,7 +9,8 @@
 | `verify/` | `lac-verify`, which runs those checks for a receiver | AGPL-3.0-or-later |
 | `tpm/` | Speaks to the TPM; used by lacd and lac-hwcheck | AGPL-3.0-or-later |
 | `hwcheck/` | `lac-hwcheck`, which tries the TPM checks on a real machine | AGPL-3.0-or-later |
-| `ekroots/`, `tools/update-ek-roots`, `tools/ekroots-unchained` | The TPM makers' certificate authorities that EK certificates are checked against, built into lac-verify and lac-hwcheck, the script that fetches them, and the program it lists those that do not chain with | AGPL-3.0-or-later |
+| `ekroots/`, `tools/update-ek-roots`, `tools/ekroots-unchained`, `tools/microsoft-root-ca-2011.pem` | The TPM makers' certificate authorities that EK certificates are checked against, built into lac-verify and lac-hwcheck, the script that fetches them, the program it lists those that do not chain with, and Microsoft's code-signing root it checks their collection's signature against | AGPL-3.0-or-later |
+| `.forgejo/workflows/update-ek-roots.yml` | The monthly job that proposes a refresh of `ekroots/` | AGPL-3.0-or-later |
 | `client/` | Library a game builds in to register itself and fetch its reports (C) | MPL-2.0 |
 | `client/lac/` | `lac`, the same as a program, for games that cannot build the library in (Odin) | MPL-2.0 |
 | `packaging/` | The systemd unit and an SELinux policy module | AGPL-3.0-or-later |
