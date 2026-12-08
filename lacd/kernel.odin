@@ -159,7 +159,7 @@ Kernel_Access_Event :: struct {
 	using header: Event_Header,
 	actor:        Actor,
 	access:       Kernel_Access,
-	_:            u32,
+	refused:      u32,
 }
 
 Perf_Event :: struct {

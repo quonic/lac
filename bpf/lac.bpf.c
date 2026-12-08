@@ -110,10 +110,27 @@ struct {
 	__type(value, struct module_actor);
 } module_actors SEC(".maps");
 
-/* Which process has already been reported for which kernel interface. */
+/*
+ * The program of a thread that is using a way into kernel memory, noted by
+ * lac_note_locked_down for lac_locked_down, which cannot ask for it itself.
+ * Only there if the LSMs before the BPF one let the operation through.
+ */
+struct {
+	__uint(type, BPF_MAP_TYPE_TASK_STORAGE);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, int);
+	__type(value, struct module_actor);
+} kernel_access_actors SEC(".maps");
+
+/*
+ * Which process has already been reported for which kernel interface, and
+ * with which verdict: a refused attempt and a later allowed one are both
+ * reported.
+ */
 struct kernel_access_key {
 	__u32 tgid;
 	__u32 access;
+	__u32 refused;
 };
 
 struct {
@@ -1377,21 +1394,26 @@ static __always_inline __u32 kernel_access_of(enum lockdown_reason what)
 }
 
 /*
- * The kernel asks this before every operation that kernel lockdown can
- * forbid, whether or not lockdown is on. The lockdown module is asked first,
- * so this only runs for operations it let through. It is the kernel's own
+ * The kernel asks security_locked_down() before every operation that kernel
+ * lockdown can forbid, whether or not lockdown is on. It is the kernel's own
  * list of ways to reach kernel or physical memory, which makes it one place
  * to see /dev/mem, /proc/kcore, MSR writes, raw port and PCI access, and
  * kexec. The rest of that list (debugfs, tracefs and so on) is ignored.
+ *
+ * lac_locked_down runs when the function returns, after every LSM has
+ * answered, so it sees attempts that lockdown refuses as well as the ones it
+ * allows. An lsm/locked_down program runs only if the LSMs before it in the
+ * boot's order let the operation through, and lockdown usually comes first;
+ * this one only notes the program of the process for lac_locked_down, which,
+ * not being an LSM program, cannot read its path.
  */
 SEC("lsm/locked_down")
-int BPF_PROG(lac_locked_down, enum lockdown_reason what, int ret)
+int BPF_PROG(lac_note_locked_down, enum lockdown_reason what, int ret)
 {
-	struct lac_kernel_access_event *ev;
 	struct kernel_access_key key = {};
-	struct path_event_space *space;
+	struct module_actor *noted;
 	struct task_struct *task;
-	__u64 start_ns;
+	struct file *exe;
 	__u64 *seen;
 
 	key.access = kernel_access_of(what);
@@ -1400,22 +1422,96 @@ int BPF_PROG(lac_locked_down, enum lockdown_reason what, int ret)
 	key.tgid = bpf_get_current_pid_tgid() >> 32;
 	if (is_lacd(key.tgid))
 		return ret;
+	/* Most likely to be allowed, then; no need if that was reported. */
+	task = bpf_get_current_task_btf();
+	seen = bpf_map_lookup_elem(&kernel_access_seen, &key);
+	if (seen && *seen == task->group_leader->start_boottime)
+		return ret;
+
+	noted = bpf_task_storage_get(&kernel_access_actors, task, 0,
+				     BPF_LOCAL_STORAGE_GET_F_CREATE);
+	if (!noted)
+		return ret;
+	noted->path_len = -ENOENT;
+	__builtin_memset(&noted->exe, 0, sizeof(noted->exe));
+	exe = bpf_get_task_exe_file(task);
+	if (!exe)
+		return ret;
+	fill_file_id(&noted->exe, exe->f_inode);
+	noted->path_len = bpf_path_d_path(&exe->f_path, noted->path, sizeof(noted->path));
+	bpf_put_file(exe);
+	return ret;
+}
+
+/*
+ * fill_actor for lac_locked_down: the program lac_note_locked_down noted, or
+ * if it did not run, because the operation was refused before it, the
+ * program's file without its path (-EOPNOTSUPP).
+ */
+static __always_inline void fill_kernel_access_actor(struct lac_actor *actor,
+						     struct module_actor *noted,
+						     char *path)
+{
+	struct task_struct *task = bpf_get_current_task_btf();
+	struct mm_struct *mm;
+	struct file *exe;
+
+	fill_actor_task(actor);
+	if (noted) {
+		actor->exe = noted->exe;
+		actor->exe_path_len = noted->path_len;
+		bpf_probe_read_kernel(path, LAC_PATH_LEN, noted->path);
+		return;
+	}
+	mm = task->mm;
+	if (!mm)
+		return;
+	exe = mm->exe_file;
+	if (!exe)
+		return;
+	fill_file_id(&actor->exe, exe->f_inode);
+	actor->exe_path_len = -EOPNOTSUPP;
+}
+
+SEC("fexit/security_locked_down")
+int BPF_PROG(lac_locked_down, enum lockdown_reason what, int ret)
+{
+	struct lac_kernel_access_event *ev;
+	struct kernel_access_key key = {};
+	struct path_event_space *space;
+	struct module_actor *noted;
+	struct task_struct *task;
+	__u64 start_ns;
+	__u64 *seen;
+
+	key.access = kernel_access_of(what);
+	if (!key.access)
+		return 0;
+	key.tgid = bpf_get_current_pid_tgid() >> 32;
+	if (is_lacd(key.tgid))
+		return 0;
+	key.refused = ret != 0;
 
 	task = bpf_get_current_task_btf();
+	/* Noted for this call only; it must not be taken for a later one. */
+	noted = bpf_task_storage_get(&kernel_access_actors, task, 0, 0);
 	start_ns = task->group_leader->start_boottime;
 	seen = bpf_map_lookup_elem(&kernel_access_seen, &key);
 	if (seen && *seen == start_ns)
-		return ret;
+		goto out;
 	bpf_map_update_elem(&kernel_access_seen, &key, &start_ns, BPF_ANY);
 
 	ev = reserve_path_event(LAC_EVENT_KERNEL_ACCESS, sizeof(*ev), &space);
 	if (!ev)
-		return ret;
-	fill_actor(&ev->actor, (char *)(ev + 1));
+		goto out;
+	fill_kernel_access_actor(&ev->actor, noted, (char *)(ev + 1));
 	ev->access = key.access;
-	ev->pad = 0;
+	ev->refused = key.refused;
 	submit_path_event(ev, sizeof(*ev), ev->actor.exe_path_len, space);
-	return ret;
+out:
+	if (noted)
+		bpf_task_storage_delete(&kernel_access_actors, task);
+	return 0;
 }
 
 /*

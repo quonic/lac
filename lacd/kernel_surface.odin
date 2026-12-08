@@ -167,7 +167,7 @@ on_kernel_access_event :: proc(d: ^Daemon, ev: ^Kernel_Access_Event, exe: string
 
 	b := strings.builder_make(context.temp_allocator)
 	begin_event(&b, &ev.header, "kernel_access")
-	fmt.sbprintf(&b, `"access":"%s",`, access)
+	fmt.sbprintf(&b, `"access":"%s","allowed":%v,`, access, ev.refused == 0)
 	finish_with_actor(d, 0, &b, &ev.actor)
 
 	report_actor(d, &ev.actor, 0, exe)

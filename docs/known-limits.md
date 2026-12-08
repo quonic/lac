@@ -24,6 +24,9 @@
   at it is found by the path the kernel side recorded. If that file was
   deleted or replaced in the meantime, the `actor` record names it but has
   no hash.
+- For a `kernel_access` that the kernel refused, the kernel side has no path
+  for the actor's program, so an actor that has exited before lacd looks
+  has no program and no hash in its `actor` record.
 - lacd reads files to hash them one at a time. While it reads a large one,
   the records naming other files wait, and if 512 files are waiting, the next
   one is not hashed (`"hash_error":"busy"`). Events and heartbeats do not
@@ -104,9 +107,6 @@
   the game too, and is not reported.
 - User-space probes created through tracefs are not reported. Probes attached
   as an eBPF link show up only as the `bpf_prog` event of their program.
-- `kernel_access` covers what the kernel allowed. With lockdown on, the
-  kernel refuses most of these operations before LAC is asked, and a refused
-  attempt is not reported.
 - A module whose path is longer than 4095 bytes is reported without its path
   and is not hashed (`"hash_error":"path-too-long"`). So is the program of
   an `actor` that has exited, if its path is that long.

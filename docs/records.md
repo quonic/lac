@@ -35,7 +35,7 @@ dropped. Their `kind` is one of:
 | `module_load` | A kernel module was loaded | `name`, `taints`, `from_file`, `path`, `actor_*` |
 | `module_free` | A kernel module was removed | `name`, `actor_*` |
 | `bpf_prog` | An eBPF program was loaded | `prog_type`, `attach_type`, `name`, `actor_*` |
-| `kernel_access` | A process opened a way into kernel or physical memory | `access`, `actor_*` |
+| `kernel_access` | A process opened a way into kernel or physical memory, or tried to | `access`, `allowed`, `actor_*` |
 | `connect` | A process from outside a session connected to a unix socket that a process of the session listens on, or sent a datagram to a unix socket that a process of the session made | `session`, `listener_tgid`, `actor_session`, `socket_type`, `actor_*` |
 | `connect_out` | A process of a session connected to a unix socket that a process outside the session listens on | `session`, `listener_tgid`, `listener_session`, `listener_comm`, `socket_type`, `actor_*` |
 | `mapped_file_write` | A file that a process of the session mapped executable is being changed | `session`, `change`, `dev`, `ino`, `size`, `actor_session`, `actor_*` |
@@ -166,9 +166,14 @@ programs as a matter of routine.
   `ioport`, `pci_access`, `kexec`, `unsigned_module`, `kprobes`,
   `bpf_read_kernel`, `bpf_write_user`, `debugger_read`, `debugger_write`,
   `acpi_tables` or `mmiotrace`. These are the operations kernel lockdown
-  exists to forbid; one event is sent per process per kind.
-  `unsigned_module` means the kernel accepted a module without a valid
-  signature.
+  exists to forbid. `allowed` is false when the kernel refused, which
+  lockdown does for most of them; the attempt is still a fact about what
+  ran on the machine. One event is sent per process, kind and verdict, so a
+  process that is refused and later let through has two. Under lockdown,
+  ordinary tools that try and fall back, such as `dmidecode` reading
+  `/dev/mem`, show up as refused. `unsigned_module` means a module without
+  a valid signature was offered to the kernel; with `allowed` true, the
+  kernel accepted it.
 
 ## Heartbeats
 
@@ -190,7 +195,7 @@ programs as a matter of routine.
 
 Before each heartbeat lacd does something harmless that must reach a hook,
 such as mapping a page nothing can use, and asks the kernel side whether its
-program ran. Five of the twenty-three hooks can be set off this way:
+program ran. Five of the twenty-four hooks can be set off this way:
 `ptrace_access_check`, `mmap_file`, `file_mprotect`, `perf_event_alloc` and
 `bpf_prog_load`. The rest would need a process to be started or a module to
 be loaded, and are only covered by `links_lost`.
@@ -257,6 +262,12 @@ only if it is still the same one, unchanged, as for module files; `exe` is
 then that path, and the record has `"hash_error":"gone"` or `"changed"` if
 the file was deleted or replaced. The kernel side recorded the actor's parent
 as well, so `ancestors` is still filled in.
+
+The one exception is a `kernel_access` with `allowed` false. The kernel
+usually refuses before the part of the kernel side that can read a path is
+asked, so only which file the program was is recorded. If that process has
+exited by the time lacd looks, its `actor` record has `"exe":null` and
+`"hash_error":"gone"`.
 
 ## Modules loaded before lacd
 

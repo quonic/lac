@@ -214,14 +214,15 @@ enum lac_kernel_access {
 };
 
 /*
- * A process used one of those interfaces and lockdown did not stop it.
- * Sent once per process and interface.
+ * A process used one of those interfaces, or tried to and was refused.
+ * Sent once per process, interface and verdict.
  */
 struct lac_kernel_access_event {
 	struct lac_event_header header;
 	struct lac_actor actor;
 	__u32 access;
-	__u32 pad;
+	/* 1 if the kernel refused, lockdown or another security module. */
+	__u32 refused;
 };
 
 /*

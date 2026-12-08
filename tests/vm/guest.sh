@@ -369,7 +369,7 @@ check "an unsigned module is reported as tainting" \
 check "a module file that changed after loading is not hashed" \
 	wait_for "$(module dummy "\"$work/unsigned.ko\"" '"sha256":null,"hash_error":"changed"')"
 check "the kernel allowing an unsigned module is reported" \
-	wait_for '"kind":"kernel_access","access":"unsigned_module",.*"actor_comm":"insmod"}'
+	wait_for '"kind":"kernel_access","access":"unsigned_module","allowed":true,.*"actor_comm":"insmod"}'
 wait_for '"type":"kernel_state","tainted":[0-9]'
 tainted=$(grep '"type":"kernel_state"' "$events" | tail -n 1 | sed 's/.*"tainted":\([0-9]*\).*/\1/')
 if [ -n "$tainted" ] && [ $((tainted & unsigned_taint)) -ne 0 ]; then
@@ -428,7 +428,9 @@ rmmod nlmon
 
 # --- Kernel memory and other eBPF programs ---
 
-kernel_access() { echo "\"kind\":\"kernel_access\",\"access\":\"$1\",\"actor_tgid\":$2,"; }
+kernel_access() { # kernel_access <access> <actor> [<allowed>]
+	echo "\"kind\":\"kernel_access\",\"access\":\"$1\",\"allowed\":${3:-true},\"actor_tgid\":$2,"
+}
 (
 	exec 3</dev/mem
 	exec 4</dev/mem
@@ -446,6 +448,16 @@ check "a process opening /dev/mem repeatedly is reported once" \
 	sleep 1
 ) &
 check "opening /proc/kcore is reported" wait_for "$(kernel_access kcore "$!")"
+# The program of one that is gone before lacd can look comes from the kernel
+# side, which notes it before the operation is let through.
+kill -STOP "$lacd"
+head -c 1 /dev/mem >/dev/null 2>&1 &
+briefly=$!
+wait "$briefly"
+kill -CONT "$lacd"
+head_exe=$(realpath "$(command -v head)")
+check "a process that opened /dev/mem and exited is named and hashed" \
+	wait_for "\"type\":\"actor\",\"tgid\":$briefly,.*\"exe\":\"$head_exe\",\"sha256\":\"$(sha256 "$head_exe")\""
 
 # A second lacd stands in for some other loader of eBPF programs.
 "${as_service[@]}" "$build/lacd" --socket "$work/second.sock" >"$work/second.out" 2>&1 &
@@ -1289,6 +1301,42 @@ else
 fi
 [ -n "$hidden_lacd" ] && kill "$hidden_lacd"
 umount /sys/module/ipvlan /proc/modules 2>/dev/null
+
+# --- Lockdown refusing a way into kernel memory ---
+
+# Raising lockdown cannot be undone, so this comes last, after everything
+# that needs it off, with a lacd of its own. A process opens /dev/mem while
+# it is allowed, then twice more once it is not.
+if [ -w /sys/kernel/security/lockdown ]; then
+	locked=$work/lockdown.jsonl
+	"${as_service[@]}" "$build/lacd" --socket "$(dirname "$socket")/lockdown.sock" \
+		>"$locked" 2>"$work/lockdown.err" &
+	lockdown_lacd=$!
+	wait_for '"type":"ready"' "$locked" || not_ok "fixture: lacd for lockdown"
+	(
+		exec 3</dev/mem
+		exec 3<&-
+		until [ -e "$work/locked" ]; do sleep 0.05; done
+		{ : 3</dev/mem; : 3</dev/mem; } 2>/dev/null
+		sleep 1
+	) &
+	locker=$!
+	wait_for "$(kernel_access dev_mem "$locker" true)" "$locked" ||
+		not_ok "fixture: open /dev/mem before lockdown"
+	echo integrity >/sys/kernel/security/lockdown || not_ok "fixture: raise lockdown"
+	touch "$work/locked"
+	check "an attempt that lockdown refuses is reported as refused" \
+		wait_for "$(kernel_access dev_mem "$locker" false)" "$locked"
+	wait "$locker"
+	check "a process refused again is reported once" \
+		[ "$(grep -c -- "$(kernel_access dev_mem "$locker" false)" "$locked")" -eq 1 ]
+	check "an allowed and a refused attempt by one process are two records" \
+		[ "$(grep -c -- "$(kernel_access dev_mem "$locker" '[a-z]*')" "$locked")" -eq 2 ]
+	kill "$lockdown_lacd" 2>/dev/null
+	wait "$lockdown_lacd" 2>/dev/null
+else
+	echo "skipped - lockdown refusing (the kernel has no lockdown LSM)"
+fi
 
 if [ "$failed" -ne 0 ]; then
 	echo "--- lacd stderr ---"
