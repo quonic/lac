@@ -74,7 +74,7 @@ reported() {
 
 # Three copies of one library, so that each way of loading it is a file of
 # its own with the same known hash.
-for name in libpreload.so libplugin.so libvanishing.so; do
+for name in libpreload.so libplugin.so libvanishing.so libbrief.so libbriefdeleted.so libbriefchanged.so; do
 	cp "$build/libinject.so" "$work/$name"
 done
 inject_hash=$(sha256 "$build/libinject.so")
@@ -109,6 +109,7 @@ fi
 
 LD_PRELOAD=$work/libpreload.so "$build/game" "$socket" \
 	"$work/libplugin.so" "$work/libvanishing.so" "$work/device" \
+	"$work/libbrief.so" "$work/libbriefdeleted.so" "$work/libbriefchanged.so" \
 	>"$work/game.out" 2>"$work/game.err" &
 game=$!
 sleep 300 &
@@ -214,6 +215,14 @@ check "a file that exists only in memory is reported and not read" \
 	wait_for "$(mapping "$pid" memfd:lac-test "\"memory_backed\":true,.*\"sha256\":null,\"hash_error\":\"memory-backed\"")"
 check "a mapped device is reported and not opened" \
 	wait_for "$(mapping "$pid" /device "\"sha256\":null,\"hash_error\":\"not a regular file\"")"
+check "a file mapped and unmapped before lacd looks is reported with its hash" \
+	wait_for "$(mapping "$pid" /libbrief.so "\"unmapped\":true,\"sha256\":\"$inject_hash\"")"
+check "a file still mapped when lacd looks is reported once" \
+	[ "$(count "$(mapping "$pid" /libplugin.so "")")" -eq 1 ]
+check "a briefly mapped file that was deleted afterwards is not hashed" \
+	wait_for "$(mapping "$pid" /libbriefdeleted.so "\"unmapped\":true,\"sha256\":null,\"hash_error\":\"gone\"")"
+check "a briefly mapped file that changed afterwards is not hashed" \
+	wait_for "$(mapping "$pid" /libbriefchanged.so "\"unmapped\":true,\"sha256\":null,\"hash_error\":\"changed\"")"
 check "memory made executable after writing is reported" \
 	wait_for "\"kind\":\"exec_map\",\"session\":$session,\"tgid\":$pid,.*\"via\":\"mprotect\",\"anonymous\":true,\"writable\":false"
 check "executable memory without a file is counted" \

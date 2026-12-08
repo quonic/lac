@@ -20,10 +20,12 @@ char LICENSE[] SEC("license") = "GPL";
 extern struct file *bpf_get_task_exe_file(struct task_struct *task) __ksym;
 extern void bpf_put_file(struct file *file) __ksym;
 extern int bpf_path_d_path(const struct path *path, char *buf, size_t buf__sz) __ksym;
+extern void *bpf_rdonly_cast(const void *obj__ign, __u32 btf_id__k) __ksym;
 
 /* Not in vmlinux.h: these are macros in the kernel headers. */
 #define AF_UNIX    1
 #define ENOENT     2
+#define EOPNOTSUPP 95
 #define CAP_SYS_MODULE 16
 /* From include/linux/ptrace.h. */
 #define PTRACE_MODE_ATTACH 0x02
@@ -495,6 +497,17 @@ int BPF_PROG(lac_ptrace_access_check, struct task_struct *child,
 }
 
 /*
+ * memfd and shared anonymous memory live on a tmpfs the kernel mounts for
+ * itself. A file in /tmp or /dev/shm does not, and counts as a file even
+ * after it is deleted.
+ */
+static __always_inline bool is_memory_backed(struct super_block *sb)
+{
+	return (sb->s_flags & SB_KERNMOUNT) &&
+	       (sb->s_magic == TMPFS_MAGIC || sb->s_magic == HUGETLBFS_MAGIC);
+}
+
+/*
  * Tells lacd that the calling process, if it is part of a game, is changing
  * what it can execute.
  *
@@ -503,12 +516,20 @@ int BPF_PROG(lac_ptrace_access_check, struct task_struct *child,
  * looks at the address space again after the interval has passed, so what a
  * suppressed event would have pointed at is still found.
  */
-static __always_inline void exec_map_event(__u32 flags)
+/*
+ * `with_path` only where `file` is a trusted pointer: in file_mprotect,
+ * vma->vm_file is not one on 6.12, and neither bpf_path_d_path nor bpf_d_path
+ * is allowed there.
+ */
+static __always_inline void exec_map_event(__u32 flags, struct file *file,
+					   bool with_path)
 {
 	struct task_struct *task = bpf_get_current_task_btf();
 	struct lac_task *record = record_of(task);
+	struct path_event_space *space;
 	struct lac_map_event *ev;
 	__u32 suppressed = 0;
+	struct inode *inode;
 	__u64 pid_tgid;
 	__u64 now;
 
@@ -526,16 +547,35 @@ static __always_inline void exec_map_event(__u32 flags)
 		record->suppressed_map_events = 0;
 	}
 
-	ev = reserve_event(LAC_EVENT_EXEC_MAP, sizeof(*ev));
+	ev = reserve_path_event(LAC_EVENT_EXEC_MAP, sizeof(*ev), &space);
 	if (!ev)
 		return;
 	pid_tgid = bpf_get_current_pid_tgid();
 	ev->session = record->session;
 	ev->tgid = pid_tgid >> 32;
 	ev->pid = (__u32)pid_tgid;
-	ev->flags = flags;
 	ev->suppressed = suppressed;
-	bpf_ringbuf_submit(ev, 0);
+	__builtin_memset(&ev->file, 0, sizeof(ev->file));
+	ev->path_len = 0;
+	ev->pad = 0;
+	/*
+	 * Which file, so that lacd can report it even if the mapping is gone
+	 * by the time lacd looks.
+	 */
+	if (file) {
+		inode = file->f_inode;
+		fill_file_id(&ev->file, inode);
+		if (inode->i_nlink == 0)
+			flags |= LAC_MAP_DELETED;
+		if (is_memory_backed(inode->i_sb))
+			flags |= LAC_MAP_MEMORY;
+		ev->path_len = -EOPNOTSUPP;
+		if (with_path)
+			ev->path_len = bpf_path_d_path(&file->f_path, (char *)(ev + 1),
+						       LAC_PATH_LEN);
+	}
+	ev->flags = flags;
+	submit_path_event(ev, sizeof(*ev), ev->path_len, space);
 }
 
 /* A new executable mapping: a library being loaded, or memory for new code. */
@@ -547,13 +587,21 @@ int BPF_PROG(lac_mmap_file, struct file *file, unsigned long reqprot,
 
 	if (is_lacd(bpf_get_current_pid_tgid() >> 32))
 		count(LAC_COUNTER_MMAP_FILE);
+	/*
+	 * `file` is NULL for anonymous memory, but 6.12 treats the arguments of
+	 * LSM hooks as never NULL and drops checks like `if (file)` when it
+	 * loads the program. A copy cast to an untrusted pointer is checked as
+	 * written; from here on `file` is NULL or a real file.
+	 */
+	if (!bpf_rdonly_cast(file, bpf_core_type_id_kernel(struct file)))
+		file = NULL;
 	if (!(prot & PROT_EXEC))
 		return ret;
 	if (!file)
 		map_flags |= LAC_MAP_ANONYMOUS;
 	if (prot & PROT_WRITE)
 		map_flags |= LAC_MAP_WRITABLE;
-	exec_map_event(map_flags);
+	exec_map_event(map_flags, file, true);
 	return ret;
 }
 
@@ -579,7 +627,7 @@ int BPF_PROG(lac_file_mprotect, struct vm_area_struct *vma,
 		map_flags |= LAC_MAP_ANONYMOUS;
 	if (prot & PROT_WRITE)
 		map_flags |= LAC_MAP_WRITABLE;
-	exec_map_event(map_flags);
+	exec_map_event(map_flags, vma->vm_file, false);
 	return ret;
 }
 
@@ -1005,13 +1053,7 @@ int lac_dump_exec_vmas(struct bpf_iter__task_vma *ctx)
 		record.dev = sb->s_dev;
 		if (inode->i_nlink == 0)
 			record.flags |= LAC_VMA_DELETED;
-		/*
-		 * memfd and shared anonymous memory live on a tmpfs the kernel
-		 * mounts for itself. A file in /tmp or /dev/shm does not, and
-		 * counts as a file even after it is deleted.
-		 */
-		if ((sb->s_flags & SB_KERNMOUNT) &&
-		    (sb->s_magic == TMPFS_MAGIC || sb->s_magic == HUGETLBFS_MAGIC))
+		if (is_memory_backed(sb))
 			record.flags |= LAC_VMA_MEMORY;
 	}
 

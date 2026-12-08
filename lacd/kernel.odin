@@ -75,9 +75,12 @@ Map_Flag :: enum u32 {
 	Anonymous,
 	Writable,
 	Mprotect,
+	Deleted,
+	Memory,
 }
 Map_Flags :: bit_set[Map_Flag;u32]
 
+// For a file, its path follows, path_len bytes long including its NUL.
 Map_Event :: struct {
 	using header: Event_Header,
 	session:      u64,
@@ -85,6 +88,9 @@ Map_Event :: struct {
 	pid:          u32,
 	flags:        Map_Flags,
 	suppressed:   u32,
+	file:         File_Identity,
+	path_len:     i32,
+	_:            u32,
 }
 
 Process_Change :: enum u32 {
@@ -230,7 +236,7 @@ Vma_Record :: struct {
 #assert(size_of(File_Identity) == 32)
 #assert(size_of(Actor) == 80)
 #assert(size_of(Access_Event) == 128)
-#assert(size_of(Map_Event) == 48)
+#assert(size_of(Map_Event) == 88)
 #assert(size_of(Process_Event) == 48)
 #assert(size_of(Module_Event) == 4304)
 #assert(size_of(Bpf_Prog_Event) == 128)

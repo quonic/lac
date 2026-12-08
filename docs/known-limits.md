@@ -23,8 +23,14 @@
 - Hashing runs on lacd's only thread. While it hashes a large file, events
   wait in a 1 MiB buffer; if that fills up, events are dropped, which shows as
   a gap in `seq`.
-- A mapping that is removed again within 50 ms produces an `exec_map` event
-  but no `mapping` record.
+- A file that was mapped and unmapped again within 50 ms is hashed by the
+  path it was mapped from. If it was deleted or replaced in that time, its
+  `mapping` record has no hash. An `mprotect` that makes a file mapping
+  executable is limited like the others to one event per process per
+  second, and one left out of those is only found if it is still mapped
+  when lacd looks. Its event names the file but not its path, which Linux
+  6.12 does not let that hook read, so if the mapping is gone by then, its
+  `mapping` record has no path and no hash.
 - Changing the pages of a file that is already mapped is not detected.
 - Events about the kernel start when lacd does. Modules loaded earlier appear
   only in `tainted_modules`, and only if they carry a taint flag, and are
