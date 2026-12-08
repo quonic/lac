@@ -10,6 +10,7 @@ package main
 // what its event said.
 
 import "core:fmt"
+import "core:slice"
 import "core:strings"
 import "core:sys/linux"
 
@@ -46,8 +47,11 @@ MAX_RECORDED_MAPPINGS :: 1024
 
 Process :: struct {
 	session:          u64,
-	// Files already reported as mapped executable in this process.
-	files:            map[File_Id]struct{},
+	// Files already reported as mapped executable in this process, with
+	// the digest reported, owned here.
+	files:            map[File_Id]string,
+	// Files to hash again at the next snapshot, as they were changed.
+	recheck:          map[File_Id]struct{},
 	// The same files by inode number and path, with the path owned here.
 	seen:             map[Seen_File]struct{},
 	// Files that events said were mapped since the last snapshot.
@@ -88,7 +92,9 @@ forget_process :: proc(d: ^Daemon, tgid: u32) {
 		delete(p.recorded)
 		clear_seen(p)
 		delete(p.seen)
+		clear_files(p)
 		delete(p.files)
+		delete(p.recheck)
 		free(p)
 		delete_key(&d.processes, tgid)
 	}
@@ -143,8 +149,10 @@ on_process_event :: proc(d: ^Daemon, ev: ^Process_Event) {
 		// already reported.
 		child := track_process(d, ev.tgid, ev.session)
 		if parent, ok := d.processes[ev.parent_tgid]; ok && parent != child {
-			for id in parent.files {
-				child.files[id] = {}
+			for id, digest in parent.files {
+				if id not_in child.files {
+					child.files[id] = strings.clone(digest)
+				}
 			}
 			for f in parent.seen {
 				child.seen[{f.ino, strings.clone(f.path)}] = {}
@@ -156,7 +164,7 @@ on_process_event :: proc(d: ^Daemon, ev: ^Process_Event) {
 		// for the next snapshot: the new program is mapped before this
 		// event, and the next snapshot lists it.
 		p := track_process(d, ev.tgid, ev.session)
-		clear(&p.files)
+		clear_files(p)
 		clear_seen(p)
 		p.anon = {}
 		schedule_snapshot(d, p, false)
@@ -179,6 +187,7 @@ snapshot :: proc(d: ^Daemon, tgid: u32, p: ^Process) {
 	// What the kernel lists is reported from there; what events said was
 	// mapped and is no longer listed, after it.
 	defer report_unlisted(d, tgid, p)
+	defer clear(&p.recheck)
 	// A live process has at least its own program mapped; nothing at all
 	// means it is gone.
 	if len(data) < size_of(Vma_Record) {
@@ -197,14 +206,27 @@ snapshot :: proc(d: ^Daemon, tgid: u32, p: ^Process) {
 			continue
 		}
 		id := File_Id{record.dev, record.ino}
-		if id in p.files {
+		known, reported := p.files[id]
+		if reported && id not_in p.recheck {
 			continue
 		}
-		p.files[id] = {}
-		path := report_mapping(d, tgid, p.session, record)
-		if path != "" {
+		path, digest, problem := inspect_mapping(d, tgid, record)
+		if reported {
+			// Hashed again because the file was changed; reported again
+			// only if the hash did change.
+			if digest == known {
+				continue
+			}
+			delete(known)
+		} else if path != "" {
 			p.seen[{record.ino, strings.clone(path)}] = {}
 		}
+		p.files[id] = strings.clone(digest)
+		emit_mapping(
+			d, tgid, p.session, path, id,
+			.Deleted in record.flags, .Memory in record.flags, .Writable in record.flags, false,
+			digest, problem,
+		)
 	}
 
 	if anon != p.anon {
@@ -217,30 +239,23 @@ snapshot :: proc(d: ^Daemon, tgid: u32, p: ^Process) {
 	}
 }
 
-// Returns the path it reported, which lasts until the temporary allocator is
-// next emptied.
-report_mapping :: proc(d: ^Daemon, tgid: u32, session: u64, record: ^Vma_Record) -> string {
+// The path and hash of a listed mapping. The path lasts until the temporary
+// allocator is next emptied.
+inspect_mapping :: proc(d: ^Daemon, tgid: u32, record: ^Vma_Record) -> (path: string, digest: string, problem: string) {
 	// The kernel resolves this link to the mapped file itself, whatever has
 	// happened to its name since, and names it as the process sees it.
 	link := fmt.ctprintf("/proc/%d/map_files/%x-%x", tgid, record.start, record.end)
 
-	path := read_link(link)
+	path = read_link(link)
 	if .Deleted in record.flags {
 		path = strings.trim_suffix(path, " (deleted)")
 	}
-
-	digest, problem: string
 	if .Memory in record.flags {
 		problem = HASH_MEMORY_BACKED
 	} else {
 		digest, problem = hash_file(d, link)
 	}
-	emit_mapping(
-		d, tgid, session, path, File_Id{record.dev, record.ino},
-		.Deleted in record.flags, .Memory in record.flags, .Writable in record.flags, false,
-		digest, problem,
-	)
-	return path
+	return
 }
 
 emit_mapping :: proc(
@@ -269,6 +284,13 @@ record_mapped_file :: proc(p: ^Process, ev: ^Map_Event, path: string) {
 		return
 	}
 	append(&p.recorded, Recorded_Mapping{file = ev.file, path = strings.clone(path), flags = ev.flags})
+}
+
+clear_files :: proc(p: ^Process) {
+	for _, digest in p.files {
+		delete(digest)
+	}
+	clear(&p.files)
 }
 
 clear_seen :: proc(p: ^Process) {
@@ -300,13 +322,13 @@ report_unlisted :: proc(d: ^Daemon, tgid: u32, p: ^Process) {
 		if id in p.files || seen in p.seen {
 			continue
 		}
-		p.files[id] = {}
 		digest, problem: string
 		if memory {
 			problem = HASH_MEMORY_BACKED
 		} else {
 			digest, problem = hash_recorded_file(d, tgid, r.path, &r.file)
 		}
+		p.files[id] = strings.clone(digest)
 		emit_mapping(
 			d, tgid, p.session, path, id,
 			deleted, memory, .Writable in r.flags, true,
@@ -354,4 +376,61 @@ read_iterator :: proc(prog: ^Bpf_Program, task: ^Bpf_Iter_Task_Info = nil) -> (d
 		append(&buffer, ..chunk[:n])
 	}
 	return buffer[:], true
+}
+
+on_mapped_file_write_event :: proc(d: ^Daemon, ev: ^Mapped_File_Write_Event, exe: string) {
+	change := "unknown"
+	switch ev.change {
+	case .Open:
+		change = "open"
+	case .Write:
+		change = "write"
+	case .Truncate:
+		change = "truncate"
+	case .Shared_Mapping:
+		change = "shared_mapping"
+	case .Shared_Mapping_Before:
+		change = "shared_mapping_before"
+	}
+
+	// The sessions that mapped the file, as the kernel side marked it. If
+	// more did than it has room for, the rest are found among the
+	// processes lacd knows of. The inode number is enough there: on
+	// overlayfs the device differs between what the processes list and
+	// what was written to.
+	sessions := make([dynamic]u64, context.temp_allocator)
+	for session in ev.sessions {
+		if session != 0 && !slice.contains(sessions[:], session) {
+			append(&sessions, session)
+		}
+	}
+	for _, p in d.processes {
+		if ev.overflow == 0 && !slice.contains(sessions[:], p.session) {
+			continue
+		}
+		for id in p.files {
+			if id.ino != ev.file.ino {
+				continue
+			}
+			if !slice.contains(sessions[:], p.session) {
+				append(&sessions, p.session)
+			}
+			// Hash it again once the change is likely done.
+			p.recheck[id] = {}
+			schedule_snapshot(d, p, false)
+		}
+	}
+
+	for session in sessions {
+		b := strings.builder_make(context.temp_allocator)
+		begin_event(&b, &ev.header, "mapped_file_write")
+		fmt.sbprintf(
+			&b, `"session":%d,"change":"%s","dev":%d,"ino":%d,"size":%d,"actor_session":%d,`,
+			session, change, ev.file.dev, ev.file.ino, ev.file.size, ev.actor_session,
+		)
+		finish_with_actor(d, session, &b, &ev.actor)
+	}
+	if len(sessions) > 0 {
+		report_actor(d, &ev.actor, exe)
+	}
 }

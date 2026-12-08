@@ -30,6 +30,7 @@ Event_Kind :: enum u32 {
 	Perf          = 7,
 	Module_Free   = 8,
 	Connect       = 9,
+	Mapped_File_Write = 10,
 }
 
 Event_Header :: struct {
@@ -187,6 +188,26 @@ Module_Free_Event :: struct {
 	name:         [MODULE_NAME_LEN]u8,
 }
 
+FILE_SESSIONS :: 8
+
+File_Change :: enum u32 {
+	Open                  = 1,
+	Write                 = 2,
+	Truncate              = 3,
+	Shared_Mapping        = 4,
+	Shared_Mapping_Before = 5,
+}
+
+Mapped_File_Write_Event :: struct {
+	using header:  Event_Header,
+	file:          File_Identity,
+	sessions:      [FILE_SESSIONS]u64,
+	overflow:      u32,
+	change:        File_Change,
+	actor_session: u64,
+	actor:         Actor,
+}
+
 // Indexes into the `counters` map.
 Counter :: enum u32 {
 	Dropped             = 0,
@@ -244,6 +265,7 @@ Vma_Record :: struct {
 #assert(size_of(Perf_Event) == 144)
 #assert(size_of(Connect_Event) == 128)
 #assert(size_of(Module_Free_Event) == 160)
+#assert(size_of(Mapped_File_Write_Event) == 216)
 #assert(size_of(Listed_Task) == 24)
 #assert(size_of(Listed_Prog) == 40)
 #assert(size_of(Vma_Record) == 32)

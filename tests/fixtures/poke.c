@@ -35,6 +35,11 @@
  *
  *   poke connect <socket>
  *
+ * Changing a file through a writable shared mapping, which needs no
+ * system call for the write itself:
+ *
+ *   poke mapwrite <file>
+ *
  * It can also stand in for a process trying to keep games from registering:
  *
  *   poke idle <socket>   hold 200 connections to lacd open without sending
@@ -48,6 +53,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/ptrace.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -205,6 +211,27 @@ static int do_initmod(const char *module, const char *decoy)
 	return 0;
 }
 
+static int do_mapwrite(const char *path)
+{
+	char *page;
+	int fd = open(path, O_RDWR | O_CLOEXEC);
+
+	if (fd < 0) {
+		perror(path);
+		return 1;
+	}
+	page = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (page == MAP_FAILED) {
+		perror("mmap");
+		return 1;
+	}
+	page[16] ^= 0xff;
+	msync(page, 4096, MS_SYNC);
+	munmap(page, 4096);
+	close(fd);
+	return 0;
+}
+
 static int do_finitmod(const char *module)
 {
 	int fd = open(module, O_RDONLY | O_CLOEXEC);
@@ -262,6 +289,8 @@ int main(int argc, char **argv)
 		return do_connect(argv[2]);
 	if (argc == 3 && !strcmp(argv[1], "idle"))
 		return do_idle(argv[2]);
+	if (argc == 3 && !strcmp(argv[1], "mapwrite"))
+		return do_mapwrite(argv[2]);
 	if (argc == 3 && !strcmp(argv[1], "uprobe"))
 		return do_uprobe(argv[2]);
 	if ((argc == 3 || argc == 4) && !strcmp(argv[1], "initmod"))
@@ -272,6 +301,7 @@ int main(int argc, char **argv)
 	if ((argc != 3 && !linger) || (pid = atoi(argv[2])) <= 0) {
 		fprintf(stderr, "usage: poke vmread|procmem|ptrace|perf|watch <pid> [linger]\n"
 				"       poke uprobe <file>\n"
+				"       poke mapwrite <file>\n"
 				"       poke initmod <module> [<decoy>]\n"
 				"       poke finitmod <module>\n"
 				"       poke connect <socket>\n"

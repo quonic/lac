@@ -61,6 +61,11 @@ handle_event :: proc "c" (ctx: rawptr, data: rawptr, size: c.size_t) -> c.int {
 			ev := (^Kernel_Access_Event)(data)
 			on_kernel_access_event(d, ev, event_path(data, size, size_of(ev^), ev.actor.exe_path_len))
 		}
+	case .Mapped_File_Write:
+		if size >= size_of(Mapped_File_Write_Event) {
+			ev := (^Mapped_File_Write_Event)(data)
+			on_mapped_file_write_event(d, ev, event_path(data, size, size_of(ev^), ev.actor.exe_path_len))
+		}
 	case .Perf:
 		if size >= size_of(Perf_Event) {
 			ev := (^Perf_Event)(data)

@@ -21,9 +21,11 @@
  *   - maps <brief> as executable and unmaps it at once
  *   - the same with <brief-deleted>, then deletes it
  *   - the same with <brief-changed>, then appends to it
+ *   - maps <kept> as executable and leaves it mapped, without running it,
+ *     for others to write to
  *
  * usage: game <socket-path> [<plugin> <vanishing-plugin> <device>
- *                            <brief> <brief-deleted> <brief-changed>]
+ *                            <brief> <brief-deleted> <brief-changed> <kept>]
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -70,6 +72,19 @@ static int map_briefly(const char *path)
 		return -1;
 	}
 	munmap(code, PAGE);
+	return 0;
+}
+
+static int map_and_keep(const char *path)
+{
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+
+	if (fd < 0 ||
+	    mmap(NULL, PAGE, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0) == MAP_FAILED) {
+		perror(path);
+		return -1;
+	}
+	close(fd);
 	return 0;
 }
 
@@ -147,9 +162,9 @@ int main(int argc, char **argv)
 	pid_t forked, execed;
 	int err;
 
-	if (argc != 2 && argc != 8) {
+	if (argc != 2 && argc != 9) {
 		fprintf(stderr, "usage: game <socket-path> [<plugin> <vanishing-plugin> <device> "
-			"<brief> <brief-deleted> <brief-changed>]\n");
+			"<brief> <brief-deleted> <brief-changed> <kept>]\n");
 		return 2;
 	}
 
@@ -195,8 +210,9 @@ int main(int argc, char **argv)
 	       (unsigned long long)session, getpid(), early_tid, forked, execed);
 	fflush(stdout);
 
-	if (argc == 8 && (gain_executable_memory(argv[2], argv[3], argv[4]) < 0 ||
-			  map_briefly_and_change(argv[5], argv[6], argv[7]) < 0))
+	if (argc == 9 && (gain_executable_memory(argv[2], argv[3], argv[4]) < 0 ||
+			  map_briefly_and_change(argv[5], argv[6], argv[7]) < 0 ||
+			  map_and_keep(argv[8]) < 0))
 		return 1;
 
 	pause();

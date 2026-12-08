@@ -48,6 +48,7 @@ enum lac_event_kind {
 	LAC_EVENT_PERF = 7,
 	LAC_EVENT_MODULE_FREE = 8,
 	LAC_EVENT_CONNECT = 9,
+	LAC_EVENT_MAPPED_FILE_WRITE = 10,
 };
 
 /* Starts every record in the ring buffer. */
@@ -267,6 +268,42 @@ struct lac_module_free_event {
 	char name[LAC_MODULE_NAME_LEN];
 };
 
+/* How many sessions a file mapped executable remembers. */
+#define LAC_FILE_SESSIONS 8
+
+enum lac_file_change {
+	/* Opened for writing. */
+	LAC_FILE_OPEN = 1,
+	/* Written to: write, pwrite, io_uring, splice, copy_file_range, fallocate. */
+	LAC_FILE_WRITE = 2,
+	LAC_FILE_TRUNCATE = 3,
+	/* Mapped writable and shared, which writes without system calls. */
+	LAC_FILE_SHARED_MAPPING = 4,
+	/*
+	 * A writable shared mapping of the file already existed when a session
+	 * mapped it executable. The actor is the process of the session.
+	 */
+	LAC_FILE_SHARED_MAPPING_BEFORE = 5,
+};
+
+/*
+ * A file that a session has mapped executable is being changed. Sent once
+ * per file, actor and kind of change, and again a second after the last one
+ * if it goes on. Followed by the actor's path.
+ */
+struct lac_file_write_event {
+	struct lac_event_header header;
+	/* The file before the change. */
+	struct lac_file_id file;
+	/* The sessions that mapped it executable; 0 for an unused place. */
+	__u64 sessions[LAC_FILE_SESSIONS];
+	/* Not 0 if more sessions mapped it than there are places for. */
+	__u32 overflow;
+	__u32 change;
+	__u64 actor_session;
+	struct lac_actor actor;
+};
+
 /*
  * Indexes into the `counters` map, which lacd reads to check on the kernel
  * side. The hook counters only count calls made by lacd itself: lacd does
@@ -335,6 +372,7 @@ _Static_assert(sizeof(struct lac_map_event) == 88, "lac_map_event layout changed
 _Static_assert(sizeof(struct lac_process_event) == 48, "lac_process_event layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_connect_event) == 128, "lac_connect_event layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_module_free_event) == 160, "lac_module_free_event layout changed; update lacd/kernel.odin");
+_Static_assert(sizeof(struct lac_file_write_event) == 216, "lac_file_write_event layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_task_record) == 24, "lac_task_record layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_prog_record) == 40, "lac_prog_record layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_vma_record) == 32, "lac_vma_record layout changed; update lacd/kernel.odin");

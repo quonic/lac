@@ -74,7 +74,7 @@ reported() {
 
 # Three copies of one library, so that each way of loading it is a file of
 # its own with the same known hash.
-for name in libpreload.so libplugin.so libvanishing.so libbrief.so libbriefdeleted.so libbriefchanged.so; do
+for name in libpreload.so libplugin.so libvanishing.so libbrief.so libbriefdeleted.so libbriefchanged.so libkept.so; do
 	cp "$build/libinject.so" "$work/$name"
 done
 inject_hash=$(sha256 "$build/libinject.so")
@@ -109,7 +109,7 @@ fi
 
 LD_PRELOAD=$work/libpreload.so "$build/game" "$socket" \
 	"$work/libplugin.so" "$work/libvanishing.so" "$work/device" \
-	"$work/libbrief.so" "$work/libbriefdeleted.so" "$work/libbriefchanged.so" \
+	"$work/libbrief.so" "$work/libbriefdeleted.so" "$work/libbriefchanged.so" "$work/libkept.so" \
 	>"$work/game.out" 2>"$work/game.err" &
 game=$!
 sleep 300 &
@@ -135,7 +135,7 @@ check "lacd's own program is reported with its hash" \
 	wait_for "\"type\":\"mapping\",\"session\":1,\"tgid\":$lacd,\"path\":\"[^\"]*/lacd\",.*\"sha256\":\"$(sha256 "$build/lacd")\""
 check "lacd prints heartbeats" wait_for '"type":"heartbeat","count":3,'
 check "a heartbeat says that the hooks and the lists were checked" \
-	seen '"type":"heartbeat",.*"hooks_checked":5,"hooks_silent":\[\],"links_checked":1[0-9],"links_lost":\[\],"processes_checked":true,"modules_checked":true,"mismatches":0}'
+	seen '"type":"heartbeat",.*"hooks_checked":5,"hooks_silent":\[\],"links_checked":2[0-9],"links_lost":\[\],"processes_checked":true,"modules_checked":true,"mismatches":0}'
 
 # --- Access from other processes ---
 
@@ -231,6 +231,40 @@ check "a change hidden by the rate limit is found afterwards" \
 	wait_for "\"type\":\"anon_exec\",\"session\":$session,\"tgid\":$pid,\"regions\":2,\"bytes\":8192,\"writable_regions\":1"
 check "the program a child switched to is reported" \
 	wait_for "$(mapping "$execed" "" "\"sha256\":\"$(sha256 "$(command -v sleep)")\"")"
+
+# --- Changes to a file the game has mapped executable ---
+
+kept=$work/libkept.so
+check "a library kept mapped is reported" \
+	wait_for "$(mapping "$pid" /libkept.so "\"unmapped\":false,\"sha256\":\"$inject_hash\"")"
+kept_ino=$(stat -c %i "$kept")
+file_write() { # file_write <change> <writer's name>
+	echo "\"kind\":\"mapped_file_write\",\"session\":$session,\"change\":\"$1\",\"dev\":[0-9]*,\"ino\":$kept_ino,.*\"actor_comm\":\"$2\"}"
+}
+rehashed() { wait_for "$(mapping "$pid" /libkept.so "\"sha256\":\"$(sha256 "$kept")\"")"; }
+
+printf 'x' | dd of="$kept" oflag=append conv=notrunc status=none
+check "opening a mapped library for writing is reported" wait_for "$(file_write open dd)"
+check "writing to a mapped library is reported with the writer" wait_for "$(file_write write dd)"
+check "lacd hashes a mapped library again after a write" rehashed
+fallocate -l 65536 "$kept"
+check "fallocate on a mapped library is reported" wait_for "$(file_write write fallocate)"
+check "lacd hashes it again after fallocate" rehashed
+truncate -s 32768 "$kept"
+check "truncating a mapped library is reported" wait_for "$(file_write truncate truncate)"
+"$build/poke" mapwrite "$kept" || not_ok "fixture: poke mapwrite"
+check "a writable shared mapping of a mapped library is reported" \
+	wait_for "$(file_write shared_mapping poke)"
+check "lacd hashes it again after a write through a mapping" rehashed
+# What a package manager does: write a new file and rename it over the old.
+cp "$build/libinject.so" "$work/libkept.new"
+mv "$work/libkept.new" "$kept"
+sleep 0.3
+if seen "\"kind\":\"mapped_file_write\",.*\"actor_comm\":\"\(cp\|mv\)\"}"; then
+	not_ok "replacing a mapped library by rename is not reported"
+else
+	ok "replacing a mapped library by rename is not reported"
+fi
 
 if seen '"kind":"access_check".*"actor_comm":"lacd"'; then
 	not_ok "lacd's own inspection of the game is not reported"
