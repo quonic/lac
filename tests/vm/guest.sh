@@ -243,6 +243,44 @@ else
 	ok "a performance counter on an unregistered process is not reported"
 fi
 
+# Events on whole CPUs, which see every process that runs there.
+cpu_wide() { # cpu_wide <actor pid>
+	echo "\"kind\":\"perf\",\"session\":0,\"target_tgid\":0,.*\"cpu\":[0-9]*,\"sample_type\":12289,\"exclude_user\":false,.*\"actor_tgid\":$1,"
+}
+"$build/poke" perf-cpu regs &
+sampler=$!
+wait "$sampler" || not_ok "fixture: poke perf-cpu regs"
+check "a sampling event on a whole CPU that takes user registers and stack is reported" \
+	wait_for "$(cpu_wide "$sampler")"
+check "one on each of the $(nproc) CPUs is reported once" [ "$(count "$(cpu_wide "$sampler")")" -eq 1 ]
+"$build/poke" perf-cpu count &
+counter=$!
+wait "$counter" || not_ok "fixture: poke perf-cpu count"
+sleep 0.3
+if seen "\"kind\":\"perf\",.*\"actor_tgid\":$counter,"; then
+	not_ok "an event on a whole CPU that only counts is not reported"
+else
+	ok "an event on a whole CPU that only counts is not reported"
+fi
+# One opened before a game starts.
+"$build/poke" perf-cpu regs hold >"$work/holding.out" &
+holder=$!
+wait_for '^holding' "$work/holding.out" || not_ok "fixture: poke perf-cpu regs hold"
+LAC_SOCKET=$socket "$build/lac" run -- sh -c 'echo $$ >"$1"' observed "$work/observed.pid"
+observed=$(sed -n 's/.*"type":"session","session":\([0-9]*\),"tgid":'"$(cat "$work/observed.pid")"',.*/\1/p' "$events")
+[ -n "$observed" ] || not_ok "fixture: lac run to see an event opened earlier"
+existing_perf="\"type\":\"existing_perf\",\"session\":$observed,.*\"sample_type\":12289,\"exclude_user\":false,.*\"actor_tgid\":$holder,"
+check "an event on a whole CPU opened before a game started is listed for it" seen "$existing_perf"
+check "and listed once although it is open on every CPU" [ "$(count "$existing_perf")" -eq 1 ]
+check "the listing says it was made" \
+	seen "\"type\":\"existing_perf_events\",\"session\":$observed,\"listed\":true,\"count\":1}"
+kill "$holder"
+if seen '"kind":"perf",.*"actor_comm":"lacd"}'; then
+	not_ok "lacd's own performance events are not reported"
+else
+	ok "lacd's own performance events are not reported"
+fi
+
 # --- Kernel modules ---
 
 modules=$(realpath "/lib/modules/$(uname -r)/kernel/drivers/net")

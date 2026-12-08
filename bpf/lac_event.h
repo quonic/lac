@@ -190,10 +190,16 @@ struct lac_kernel_access_event {
 	__u32 pad;
 };
 
+/* The event leaves out what happens in user space. */
+#define LAC_PERF_EXCLUDE_USER 0x1
+/* Its kind writes a hardware trace, such as intel_pt (an AUX buffer). */
+#define LAC_PERF_AUX          0x2
+
 /*
  * A performance-monitoring event was created on a registered process, which
- * covers sampling it and hardware breakpoints on its memory, or a user-space
- * probe was created on any program.
+ * covers sampling it and hardware breakpoints on its memory; or a user-space
+ * probe was created on any program; or an event was opened on a whole CPU
+ * and can see into whatever user space runs there.
  */
 struct lac_perf_event {
 	struct lac_event_header header;
@@ -211,6 +217,12 @@ struct lac_perf_event {
 	__u32 type;
 	/* HW_BREAKPOINT_* for breakpoints, else 0. */
 	__u32 bp_type;
+	/* The CPU it is bound to, or -1 if it follows its target from CPU to CPU. */
+	__s32 cpu;
+	/* PERF_SAMPLE_* bits: what each sample records, if it samples. */
+	__u64 sample_type;
+	/* LAC_PERF_* */
+	__u32 flags;
 	__u32 pad;
 };
 
@@ -260,6 +272,21 @@ struct lac_task_record {
 	__u32 pad;
 };
 
+/*
+ * One performance event open on a whole CPU that can see into user space,
+ * as written by the lac_dump_perf_events iterator. `holder` is the process
+ * that has it open.
+ */
+struct lac_open_perf_record {
+	struct lac_actor holder;
+	__u64 config;
+	__u64 sample_type;
+	__u32 type;
+	__u32 bp_type;
+	__s32 cpu;
+	__u32 flags;
+};
+
 /* One loaded eBPF program, as written by the lac_dump_bpf_progs iterator. */
 struct lac_prog_record {
 	__u64 load_time_ns;
@@ -296,13 +323,14 @@ _Static_assert(sizeof(struct lac_actor) == 56, "lac_actor layout changed; update
 _Static_assert(sizeof(struct lac_module_event) == 440, "lac_module_event layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_bpf_prog_event) == 104, "lac_bpf_prog_event layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_kernel_access_event) == 88, "lac_kernel_access_event layout changed; update lacd/kernel.odin");
-_Static_assert(sizeof(struct lac_perf_event) == 120, "lac_perf_event layout changed; update lacd/kernel.odin");
+_Static_assert(sizeof(struct lac_perf_event) == 136, "lac_perf_event layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_access_event) == 104, "lac_access_event layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_map_event) == 48, "lac_map_event layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_process_event) == 48, "lac_process_event layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_connect_event) == 104, "lac_connect_event layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_module_free_event) == 136, "lac_module_free_event layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_task_record) == 24, "lac_task_record layout changed; update lacd/kernel.odin");
+_Static_assert(sizeof(struct lac_open_perf_record) == 88, "lac_open_perf_record layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_prog_record) == 40, "lac_prog_record layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_vma_record) == 32, "lac_vma_record layout changed; update lacd/kernel.odin");
 

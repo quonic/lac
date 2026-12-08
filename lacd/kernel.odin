@@ -143,6 +143,12 @@ Kernel_Access_Event :: struct {
 	_:            u32,
 }
 
+Perf_Flag :: enum u32 {
+	Exclude_User,
+	Aux,
+}
+Perf_Flags :: bit_set[Perf_Flag;u32]
+
 Perf_Event :: struct {
 	using header:   Event_Header,
 	actor:          Actor,
@@ -152,6 +158,9 @@ Perf_Event :: struct {
 	target_tgid:    u32,
 	type:           u32,
 	bp_type:        u32,
+	cpu:            i32,
+	sample_type:    u64,
+	flags:          Perf_Flags,
 	_:              u32,
 }
 
@@ -186,6 +195,18 @@ Listed_Task :: struct {
 	session:  u64,
 	tgid:     u32,
 	_:        u32,
+}
+
+// struct lac_open_perf_record: one open performance event, from the
+// lac_dump_perf_events iterator.
+Open_Perf_Record :: struct {
+	holder:      Actor,
+	config:      u64,
+	sample_type: u64,
+	type:        u32,
+	bp_type:     u32,
+	cpu:         i32,
+	flags:       Perf_Flags,
 }
 
 // struct lac_prog_record: one program, from the lac_dump_bpf_progs iterator.
@@ -223,10 +244,11 @@ Vma_Record :: struct {
 #assert(size_of(Module_Event) == 440)
 #assert(size_of(Bpf_Prog_Event) == 104)
 #assert(size_of(Kernel_Access_Event) == 88)
-#assert(size_of(Perf_Event) == 120)
+#assert(size_of(Perf_Event) == 136)
 #assert(size_of(Connect_Event) == 104)
 #assert(size_of(Module_Free_Event) == 136)
 #assert(size_of(Listed_Task) == 24)
+#assert(size_of(Open_Perf_Record) == 88)
 #assert(size_of(Listed_Prog) == 40)
 #assert(size_of(Vma_Record) == 32)
 

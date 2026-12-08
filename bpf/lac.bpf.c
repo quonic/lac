@@ -125,6 +125,20 @@ struct {
 	__type(value, __u64); /* the process's start time */
 } connect_seen SEC(".maps");
 
+/* Which process has already been reported for which kind of CPU-wide event. */
+struct perf_key {
+	__u64 config;
+	__u32 type;
+	__u32 tgid;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 4096);
+	__type(key, struct perf_key);
+	__type(value, __u64); /* the process's start time */
+} perf_seen SEC(".maps");
+
 /* Indexed by enum lac_counter. */
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
@@ -504,6 +518,50 @@ int BPF_PROG(lac_unix_stream_connect, struct sock *sock, struct sock *other,
 	return ret;
 }
 
+/* What a sample can hold of the user space that was running. */
+#define USER_SAMPLES (PERF_SAMPLE_REGS_USER | PERF_SAMPLE_STACK_USER | \
+		      PERF_SAMPLE_ADDR | PERF_SAMPLE_PHYS_ADDR |   \
+		      PERF_SAMPLE_BRANCH_STACK)
+
+/*
+ * The flag bits of perf_event_attr follow read_format in one 64-bit word;
+ * this one is part of the kernel's ABI.
+ */
+#define PERF_ATTR_EXCLUDE_USER (1ULL << 4)
+
+static __always_inline __u32 perf_flags(struct perf_event *event)
+{
+	struct pmu *pmu = event->pmu;
+	__u64 attr_flags = 0;
+	__u32 flags = 0;
+
+	bpf_probe_read_kernel(&attr_flags, sizeof(attr_flags), &event->attr.read_format + 1);
+	if (attr_flags & PERF_ATTR_EXCLUDE_USER)
+		flags |= LAC_PERF_EXCLUDE_USER;
+	/* A kind of event that has an AUX buffer traces in hardware. */
+	if (pmu && pmu->setup_aux)
+		flags |= LAC_PERF_AUX;
+	return flags;
+}
+
+/*
+ * Whether an event that is not aimed at one process can see into the user
+ * space of whatever runs on its CPU: by sampling user registers, the user
+ * stack, data addresses or branches, by tracing in hardware, or as a
+ * hardware breakpoint. An event that only counts sees numbers, not the
+ * game's data.
+ */
+static __always_inline bool sees_user_space(struct perf_event *event, __u32 flags)
+{
+	if (flags & LAC_PERF_EXCLUDE_USER)
+		return false;
+	if (flags & LAC_PERF_AUX)
+		return true;
+	if (event->attr.type == PERF_TYPE_BREAKPOINT)
+		return true;
+	return event->attr.sample_period && (event->attr.sample_type & USER_SAMPLES);
+}
+
 /*
  * A performance-monitoring event aimed at a game: sampling it, counting in
  * it, or a hardware breakpoint on its memory. A process with CAP_PERFMON
@@ -511,6 +569,12 @@ int BPF_PROG(lac_unix_stream_connect, struct sock *sock, struct sock *other,
  *
  * User-space probes are reported whatever they are aimed at, because a probe
  * is placed on a file and then fires in every process that runs it.
+ *
+ * So are events opened on a whole CPU rather than on a process, if they can
+ * see into user space: such an event observes every process that runs on
+ * that CPU, the game included, and may have been opened before the game
+ * started. A profiler opens one on each CPU, so these are reported once per
+ * process and kind.
  */
 SEC("lsm/perf_event_alloc")
 int BPF_PROG(lac_perf_event_alloc, struct perf_event *event, int ret)
@@ -521,21 +585,36 @@ int BPF_PROG(lac_perf_event_alloc, struct perf_event *event, int ret)
 	struct lac_config *cfg;
 	__u64 target_session = 0;
 	__u32 target_tgid = 0;
+	__u32 flags;
 	__u32 key = 0;
 
 	if (is_lacd(bpf_get_current_pid_tgid() >> 32)) {
 		count(LAC_COUNTER_PERF_EVENT_ALLOC);
 		return ret;
 	}
+	flags = perf_flags(event);
 	if (target) {
 		target_session = session_of(target);
 		if (target_session)
 			target_tgid = target->tgid;
 	}
-	if (!target_session) {
-		cfg = bpf_map_lookup_elem(&lac_config, &key);
-		if (!cfg || !cfg->uprobe_type || cfg->uprobe_type != type)
+	cfg = bpf_map_lookup_elem(&lac_config, &key);
+	if (!target_session && !(cfg && cfg->uprobe_type && cfg->uprobe_type == type)) {
+		struct task_struct *task = bpf_get_current_task_btf();
+		struct perf_key seen_key = {
+			.config = event->attr.config,
+			.type = type,
+			.tgid = bpf_get_current_pid_tgid() >> 32,
+		};
+		__u64 start_ns = task->group_leader->start_boottime;
+		__u64 *seen;
+
+		if (target || !sees_user_space(event, flags))
 			return ret;
+		seen = bpf_map_lookup_elem(&perf_seen, &seen_key);
+		if (seen && *seen == start_ns)
+			return ret;
+		bpf_map_update_elem(&perf_seen, &seen_key, &start_ns, BPF_ANY);
 	}
 
 	ev = reserve_event(LAC_EVENT_PERF, sizeof(*ev));
@@ -548,6 +627,9 @@ int BPF_PROG(lac_perf_event_alloc, struct perf_event *event, int ret)
 	ev->target_tgid = target_tgid;
 	ev->type = type;
 	ev->bp_type = type == PERF_TYPE_BREAKPOINT ? event->attr.bp_type : 0;
+	ev->cpu = event->cpu;
+	ev->sample_type = event->attr.sample_type;
+	ev->flags = flags;
 	ev->pad = 0;
 	bpf_ringbuf_submit(ev, 0);
 	return ret;
@@ -870,6 +952,72 @@ int lac_dump_bpf_progs(struct bpf_iter__bpf_prog *ctx)
 	record.attach_type = prog->expected_attach_type;
 	record.uid = aux->user->uid.val;
 	__builtin_memcpy(record.name, aux->name, sizeof(record.name));
+	bpf_seq_write(seq, &record, sizeof(record));
+	return 0;
+}
+
+#define PERF_FILE_NAME "[perf_event]"
+
+/*
+ * Writes one lac_open_perf_record for each performance event that is open
+ * on a whole CPU and can see into user space, which lacd lists when a game
+ * registers: an event opened before the game started observes it all the
+ * same. Each open file is visited once, whichever threads share it.
+ */
+SEC("iter/task_file")
+int lac_dump_perf_events(struct bpf_iter__task_file *ctx)
+{
+	struct seq_file *seq = ctx->meta->seq;
+	struct task_struct *task = ctx->task;
+	struct file *file = ctx->file;
+	struct lac_open_perf_record record = {};
+	char name[sizeof(PERF_FILE_NAME)] = {};
+	struct task_struct *leader;
+	struct perf_event *event;
+	struct dentry *dentry;
+	struct mm_struct *mm;
+	struct file *exe;
+	int i;
+
+	if (!task || !file)
+		return 0;
+	/* A perf event is an anonymous file of that name. */
+	dentry = file->f_path.dentry;
+	if (!dentry || dentry->d_name.len != sizeof(PERF_FILE_NAME) - 1)
+		return 0;
+	if (bpf_probe_read_kernel(name, sizeof(PERF_FILE_NAME) - 1, dentry->d_name.name))
+		return 0;
+	for (i = 0; i < sizeof(PERF_FILE_NAME) - 1; i++)
+		if (name[i] != PERF_FILE_NAME[i])
+			return 0;
+	if (is_lacd(task->tgid))
+		return 0;
+
+	event = bpf_core_cast(file->private_data, struct perf_event);
+	if (event->hw.target)
+		return 0;
+	record.flags = perf_flags(event);
+	if (!sees_user_space(event, record.flags))
+		return 0;
+	record.config = event->attr.config;
+	record.sample_type = event->attr.sample_type;
+	record.type = event->attr.type;
+	record.bp_type = record.type == PERF_TYPE_BREAKPOINT ? event->attr.bp_type : 0;
+	record.cpu = event->cpu;
+
+	leader = task->group_leader;
+	record.holder.start_ns = leader->start_boottime;
+	mm = task->mm;
+	exe = mm ? mm->exe_file : NULL;
+	if (exe) {
+		record.holder.exe_ino = exe->f_inode->i_ino;
+		record.holder.exe_dev = exe->f_inode->i_sb->s_dev;
+	}
+	record.holder.tgid = task->tgid;
+	record.holder.pid = task->pid;
+	record.holder.ppid = task->real_parent->tgid;
+	record.holder.uid = BPF_CORE_READ(task, real_cred, uid.val);
+	bpf_probe_read_kernel_str(record.holder.comm, sizeof(record.holder.comm), leader->comm);
 	bpf_seq_write(seq, &record, sizeof(record));
 	return 0;
 }

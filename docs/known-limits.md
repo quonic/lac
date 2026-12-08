@@ -65,8 +65,9 @@
   lacd-reported interfaces, though nothing about other games' sessions.
 - Asking the TPM blocks lacd for as long as the TPM takes, which on real
   hardware can be a noticeable fraction of a second.
-- A performance event opened on a whole CPU instead of on a process observes
-  the game too, and is not reported.
+- A performance event opened on a whole CPU is reported only if it can see
+  into user space; one that only counts is not. Those already open when a
+  game registers are listed for it then, and not again.
 - User-space probes created through tracefs are not reported. Probes attached
   as an eBPF link show up only as the `bpf_prog` event of their program.
 - `kernel_access` covers what the kernel allowed. With lockdown on, the

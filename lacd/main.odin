@@ -82,6 +82,7 @@ Daemon :: struct {
 	// For comparing the kernel's lists with each other; see consistency.odin.
 	task_iterator:     ^Bpf_Program,
 	prog_iterator:     ^Bpf_Program,
+	perf_iterator:     ^Bpf_Program,
 	own_programs:      map[u32]struct{},
 	// Modules seen being loaded and not removed since.
 	loaded_modules:    map[string]struct{},
@@ -150,6 +151,7 @@ main :: proc() {
 	d.vma_iterator = find_program(obj, "lac_dump_exec_vmas")
 	d.task_iterator = find_program(obj, "lac_dump_tasks")
 	d.prog_iterator = find_program(obj, "lac_dump_bpf_progs")
+	d.perf_iterator = find_program(obj, "lac_dump_perf_events")
 	d.ring = ring_buffer__new(find_map(obj, "events"), handle_event, &d, nil)
 	if d.ring == nil {
 		die_errno("open ring buffer")
@@ -174,7 +176,7 @@ main :: proc() {
 	// The iterators are attached per use.
 	for prog := bpf_object__next_program(obj, nil); prog != nil; prog = bpf_object__next_program(obj, prog) {
 		d.own_programs[program_id(prog)] = {}
-		if prog == d.vma_iterator || prog == d.task_iterator || prog == d.prog_iterator {
+		if prog == d.vma_iterator || prog == d.task_iterator || prog == d.prog_iterator || prog == d.perf_iterator {
 			continue
 		}
 		link := bpf_program__attach(prog)
@@ -467,6 +469,7 @@ register_peer :: proc(d: ^Daemon, sock: linux.Fd, pidfd: c.int) -> string {
 	// Report what the game had mapped before it registered, which is where
 	// a library preloaded into it shows up.
 	schedule_snapshot(d, track_process(d, u32(cred.pid), record.session), false)
+	list_open_perf_events(d, record.session)
 	return fmt.tprintf("ok %d", record.session)
 }
 

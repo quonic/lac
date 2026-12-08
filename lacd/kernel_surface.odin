@@ -177,18 +177,68 @@ on_kernel_access_event :: proc(d: ^Daemon, ev: ^Kernel_Access_Event) {
 }
 
 on_perf_event :: proc(d: ^Daemon, ev: ^Perf_Event) {
-	pmu := pmu_name(d, ev.type)
-
 	b := strings.builder_make(context.temp_allocator)
 	begin_event(&b, &ev.header, "perf")
-	fmt.sbprintf(
-		&b,
-		`"session":%d,"target_tgid":%d,"pmu":"%s","pmu_type":%d,"config":%d,"bp_type":%d,"actor_session":%d,`,
-		ev.target_session, ev.target_tgid, pmu, ev.type, ev.config, ev.bp_type, ev.actor_session,
-	)
+	fmt.sbprintf(&b, `"session":%d,"target_tgid":%d,`, ev.target_session, ev.target_tgid)
+	write_perf_kind(d, &b, ev.type, ev.config, ev.bp_type, ev.cpu, ev.sample_type, ev.flags)
+	fmt.sbprintf(&b, `,"actor_session":%d,`, ev.actor_session)
 	finish_with_actor(d, ev.target_session, &b, &ev.actor)
 
 	report_actor(d, &ev.actor)
+}
+
+// The fields that say what a performance event is and what it can see.
+write_perf_kind :: proc(
+	d: ^Daemon,
+	b: ^strings.Builder,
+	type: u32,
+	config: u64,
+	bp_type: u32,
+	cpu: i32,
+	sample_type: u64,
+	flags: Perf_Flags,
+) {
+	fmt.sbprintf(
+		b,
+		`"pmu":"%s","pmu_type":%d,"config":%d,"bp_type":%d,"cpu":%d,"sample_type":%d,"exclude_user":%v,"aux":%v`,
+		pmu_name(d, type), type, config, bp_type, cpu, sample_type, .Exclude_User in flags, .Aux in flags,
+	)
+}
+
+// Lists, for a session that has just started, the performance events open
+// on a whole CPU that can see into user space. The kernel side reports such
+// an event when it is opened, but one opened before the game started
+// observes it all the same. One record per process and kind, as for new
+// ones: a profiler has one open on each CPU.
+list_open_perf_events :: proc(d: ^Daemon, session: u64) {
+	data, ok := read_iterator(d.perf_iterator)
+	if !ok {
+		emitf(d, session, `{{"type":"existing_perf_events","session":%d,"listed":false}}`, session)
+		return
+	}
+	Kind :: struct {
+		tgid:     u32,
+		type:     u32,
+		start_ns: u64,
+		config:   u64,
+	}
+	seen := make(map[Kind]struct{}, context.temp_allocator)
+	b := strings.builder_make(context.temp_allocator)
+	for offset := 0; offset + size_of(Open_Perf_Record) <= len(data); offset += size_of(Open_Perf_Record) {
+		record := (^Open_Perf_Record)(&data[offset])
+		kind := Kind{record.holder.tgid, record.type, record.holder.start_ns, record.config}
+		if kind in seen {
+			continue
+		}
+		seen[kind] = {}
+		strings.builder_reset(&b)
+		fmt.sbprintf(&b, `{{"type":"existing_perf","session":%d,`, session)
+		write_perf_kind(d, &b, record.type, record.config, record.bp_type, record.cpu, record.sample_type, record.flags)
+		strings.write_byte(&b, ',')
+		finish_with_actor(d, session, &b, &record.holder)
+		report_actor(d, &record.holder)
+	}
+	emitf(d, session, `{{"type":"existing_perf_events","session":%d,"listed":true,"count":%d}}`, session, len(seen))
 }
 
 PMU_DIRECTORY :: "/sys/bus/event_source/devices"

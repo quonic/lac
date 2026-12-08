@@ -18,6 +18,12 @@
  *   poke watch  <pid>    hardware breakpoint on a write to <pid>'s memory
  *   poke uprobe <file>   user-space probe at the start of <file>
  *
+ * Watching every process at once instead, with an event on each CPU, as a
+ * profiler does: "regs" samples user registers and the user stack, "count"
+ * only counts. With "hold" it keeps the events open until it is killed.
+ *
+ *   poke perf-cpu regs|count [hold]
+ *
  * Loading a kernel module from memory, as a loader that leaves no file behind
  * would. With a decoy, it first offers the kernel that file, which must not
  * be a module:
@@ -163,6 +169,40 @@ static int do_uprobe(const char *path)
 	return open_perf_event(&attr, -1, 0);
 }
 
+static int do_perf_cpu(const char *what, int hold)
+{
+	struct perf_event_attr attr = {
+		.type = PERF_TYPE_SOFTWARE,
+		.config = PERF_COUNT_SW_CPU_CLOCK,
+		.size = sizeof(attr),
+		.disabled = 1,
+	};
+	long cpu, cpus = sysconf(_SC_NPROCESSORS_ONLN);
+
+	if (!strcmp(what, "regs")) {
+		attr.sample_period = 1000000;
+		attr.sample_type = PERF_SAMPLE_IP | PERF_SAMPLE_REGS_USER | PERF_SAMPLE_STACK_USER;
+		attr.sample_regs_user = 1;
+		attr.sample_stack_user = 4096;
+	} else if (strcmp(what, "count")) {
+		fprintf(stderr, "poke: unknown kind of event: %s\n", what);
+		return 2;
+	}
+	/* All open at once, as a profiler has them. */
+	for (cpu = 0; cpu < cpus; cpu++) {
+		if (syscall(SYS_perf_event_open, &attr, -1, (int)cpu, -1, PERF_FLAG_FD_CLOEXEC) < 0) {
+			perror("perf_event_open");
+			return 1;
+		}
+	}
+	if (hold) {
+		printf("holding\n");
+		fflush(stdout);
+		pause();
+	}
+	return 0;
+}
+
 static int do_initmod(const char *module, const char *decoy)
 {
 	struct stat st;
@@ -247,12 +287,15 @@ int main(int argc, char **argv)
 		return do_idle(argv[2]);
 	if (argc == 3 && !strcmp(argv[1], "uprobe"))
 		return do_uprobe(argv[2]);
+	if ((argc == 3 || argc == 4) && !strcmp(argv[1], "perf-cpu"))
+		return do_perf_cpu(argv[2], argc == 4 && !strcmp(argv[3], "hold"));
 	if ((argc == 3 || argc == 4) && !strcmp(argv[1], "initmod"))
 		return do_initmod(argv[2], argc == 4 ? argv[3] : NULL);
 	linger = argc == 4 && !strcmp(argv[3], "linger");
 	if ((argc != 3 && !linger) || (pid = atoi(argv[2])) <= 0) {
 		fprintf(stderr, "usage: poke vmread|procmem|ptrace|perf|watch <pid> [linger]\n"
 				"       poke uprobe <file>\n"
+				"       poke perf-cpu regs|count [hold]\n"
 				"       poke initmod <module> [<decoy>]\n"
 				"       poke connect <socket>\n"
 				"       poke idle <socket>\n");

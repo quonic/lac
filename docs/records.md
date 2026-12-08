@@ -9,6 +9,8 @@ service. A game's [reports](verifying.md#reports) carry the same records.
 | `key` | At startup | `key`: the key this run of lacd signs reports with |
 | `existing_bpf_prog` | At startup, once for each eBPF program already loaded | `id`, `prog_type`, `name`, `uid`, `loaded_boot_ns` |
 | `existing_bpf_progs` | At startup, after those | `listed`, `count` |
+| `existing_perf` | A game registered, once for each kind of performance event already open on a whole CPU that can see into user space, per process | `session`, `pmu`, `cpu`, `sample_type`, `actor_*` |
+| `existing_perf_events` | After those | `session`, `listed`, `count` |
 | `ready` | Hooks attached and socket open | `programs`, `socket` |
 | `session` | lacd started, or a game registered | `session`, `tgid`, `uid`, `role` (`lacd` or `game`) |
 | `event` | The kernel side saw something | `seq`, `kind`, and the fields of that kind |
@@ -29,7 +31,7 @@ dropped. Their `kind` is one of:
 | `access_check` | A process asked for access to a game process | `session`, `target_tgid`, `access` (`attach` or `read`), `actor_*` |
 | `exec_map` | A game process is gaining executable memory, or making executable memory writable | `via` (`mmap` or `mprotect`), `anonymous`, `writable`, `suppressed` |
 | `process` | A process joined the session, switched programs, or ended | `change` (`fork`, `exec` or `exit`), `tgid`, `parent_tgid` |
-| `perf` | A performance event was opened on a game process, or a user-space probe was placed anywhere | `session`, `target_tgid`, `pmu`, `config`, `bp_type`, `actor_*` |
+| `perf` | A performance event was opened on a game process, or on a whole CPU in a way that sees into user space, or a user-space probe was placed anywhere | `session`, `target_tgid`, `pmu`, `config`, `bp_type`, `cpu`, `sample_type`, `exclude_user`, `aux`, `actor_*` |
 | `module_load` | A kernel module was loaded | `name`, `taints`, `from_file`, `path`, `actor_*` |
 | `module_free` | A kernel module was removed | `name`, `actor_*` |
 | `bpf_prog` | An eBPF program was loaded | `prog_type`, `attach_type`, `name`, `actor_*` |
@@ -72,6 +74,20 @@ programs as a matter of routine.
   sum of those. A user-space probe is placed on a file and fires in every
   process that runs it, so these are reported with `session` 0 whatever they
   were aimed at.
+
+  An event opened on a whole CPU rather than on one process observes every
+  process that runs on that CPU, games included. It is reported, with
+  `session` and `target_tgid` 0, if it can see into user space: if it does
+  not exclude user space (`exclude_user`) and either samples with
+  `sample_type` holding user registers (4096), the user stack (8192), data
+  addresses (8 or 524288) or branches (2048), or is of a kind that traces in
+  hardware (`aux`, such as `intel_pt`), or is a breakpoint. An event that
+  only counts is not reported. A profiler opens one such event on each CPU,
+  so these are reported once per process and kind; `cpu` is the CPU of the
+  first, and -1 in other `perf` events for an event that follows its target.
+  They are reported whether or not a game is running, and when a game
+  registers, those already open are listed for it as `existing_perf`
+  records, followed by `existing_perf_events` with their `count`.
 - **`module_load`.** `taints` holds the module's own taint flags, using the
   same bits as `tainted` in the platform record: 4096 for a module built
   outside the kernel tree, 8192 for an unsigned one. `from_file` is false
