@@ -2,7 +2,38 @@
 
 See [building.md](building.md) for what the machine needs and how to build.
 
-## Installing
+## From a package
+
+On Fedora, LAC is built as an RPM in COPR. Until the COPR project is set up,
+`packaging/rpm/README.md` says how to build the package yourself; then:
+
+```sh
+sudo dnf copr enable quonic/lac
+sudo dnf install lac
+sudo systemctl enable --now lacd
+```
+
+`lac` holds `lacd`, `lac`, `lac-verify` and the unit; `lac-devel` the
+client's header and static library; and `lac-selinux` the SELinux module,
+which is installed and loaded along with `lac` where the targeted policy is.
+The unit is not enabled by installing it, as Fedora does for every service.
+The package is built from a release tarball, with Odin `dev-2026-12` built
+from its source first, and the distribution's libbpf.
+
+lacd needs the BPF LSM: `bpf` in `/sys/kernel/security/lsm`. Fedora's
+kernels have it. Where it is missing, installing the package says so, and
+lacd stops at once with `the BPF LSM is not active`. The fix is to add `bpf`
+to the list of LSMs on the kernel command line, keeping the others, for
+example with `grubby`:
+
+```sh
+cat /sys/kernel/security/lsm
+sudo grubby --update-kernel=ALL --args="lsm=$(cat /sys/kernel/security/lsm),bpf"
+```
+
+and to reboot.
+
+## From the source
 
 ```sh
 sudo make install

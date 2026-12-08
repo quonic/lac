@@ -2,14 +2,19 @@
 package main
 
 // The part of libbpf's API that lacd uses. libbpf is linked statically from
-// the pinned copy in third_party/libbpf.
+// the pinned copy in third_party/libbpf, or with -define:LAC_SYSTEM_LIBBPF=true
+// ("make LIBBPF=system") the distribution's shared library is.
 
 import "core:c"
 
-foreign import libbpf {
-	"../build/libbpf/libbpf.a",
-	"system:elf",
-	"system:z",
+when #config(LAC_SYSTEM_LIBBPF, false) {
+	foreign import libbpf "system:bpf"
+} else {
+	foreign import libbpf {
+		"../build/libbpf/libbpf.a",
+		"system:elf",
+		"system:z",
+	}
 }
 
 Bpf_Object :: struct {}

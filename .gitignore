@@ -5,3 +5,4 @@ hwcheck-results/
 /ek.der
 /ek.pub
 /ek.ctx
+/bpf/vmlinux.h

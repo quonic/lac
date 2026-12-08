@@ -1,0 +1,139 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# LAC for Fedora, built in COPR (or mock) from a release tarball made with
+# "make dist". The Odin compiler is needed only to build: the release named
+# below is built from its source tarball first and is not installed.
+# libbpf is the distribution's.
+
+%global odin_version dev-2026-12
+%global selinuxtype targeted
+%global modulename lac
+# Odin does not write the debugging information find-debuginfo looks for.
+%global debug_package %{nil}
+# What every make below is told; each runs in the unpacked tarball.
+%global lac_make LIBBPF=system ODIN=$PWD/Odin-%{odin_version}/odin PREFIX=%{_prefix} LIBDIR=%{_libdir} UNITDIR=%{_unitdir} SELINUXDIR=%{_datadir}/selinux/packages/%{selinuxtype}
+
+Name:           lac
+Version:        0.1.0
+Release:        1%{?dist}
+Summary:        Linux Anti-Cheat: reports what touches a game, from the kernel
+
+# AGPL-3.0-or-later: lacd, lac-verify, everything not named below
+# GPL-2.0-only: the eBPF programs (bpf/), built into lacd
+# MPL-2.0: the client library and the lac program (client/)
+# BSD-3-Clause: Odin's core library, compiled into the programs
+License:        AGPL-3.0-or-later AND GPL-2.0-only AND MPL-2.0 AND BSD-3-Clause
+URL:            https://git.spyingwind.com/quonic/lac
+Source0:        %{url}/releases/download/v%{version}/lac-%{version}.tar.gz
+Source1:        https://github.com/odin-lang/Odin/archive/refs/tags/%{odin_version}.tar.gz#/Odin-%{odin_version}.tar.gz
+
+# bpf/vmlinux.h in the tarball describes an x86_64 kernel.
+ExclusiveArch:  x86_64
+
+BuildRequires:  make
+BuildRequires:  gcc
+BuildRequires:  clang
+BuildRequires:  llvm
+BuildRequires:  llvm-devel
+BuildRequires:  bpftool
+BuildRequires:  libbpf-devel
+BuildRequires:  checkpolicy
+BuildRequires:  policycoreutils
+BuildRequires:  selinux-policy-devel
+BuildRequires:  systemd-rpm-macros
+
+%{?systemd_requires}
+Requires:       (%{name}-selinux = %{version}-%{release} if selinux-policy-%{selinuxtype})
+
+%description
+LAC loads eBPF programs into the kernel's security hooks and reports what
+reaches into a registered game's processes: who attached to or read its
+memory, what code was mapped into it, which modules and eBPF programs were
+loaded. lacd signs what it records, and has the TPM vouch for its key; a
+game passes the records on to its server, which checks them with lac-verify.
+LAC reports and does not block. lacd needs a kernel with the BPF LSM active.
+
+%package devel
+Summary:        The LAC client library, for games to build in
+License:        MPL-2.0
+Provides:       %{name}-static = %{version}-%{release}
+
+%description devel
+The header and static library a game links to register with lacd and fetch
+its reports.
+
+%package selinux
+Summary:        SELinux policy module for lacd
+License:        AGPL-3.0-or-later
+BuildArch:      noarch
+Requires:       selinux-policy-%{selinuxtype}
+Requires(post): selinux-policy-%{selinuxtype}
+%{?selinux_requires}
+
+%description selinux
+A domain of its own for lacd, lacd_t, and a label for its socket.
+
+%prep
+%autosetup -n lac-%{version}
+%setup -q -T -D -a 1 -n lac-%{version}
+
+%build
+pushd Odin-%{odin_version}
+./build_odin.sh release
+popd
+%make_build build %{lac_make}
+make selinux
+
+%check
+make check %{lac_make}
+
+%install
+%make_install %{lac_make}
+
+%post
+%systemd_post lacd.service
+if [ -r /sys/kernel/security/lsm ] && ! grep -qw bpf /sys/kernel/security/lsm; then
+    echo "lac: the BPF LSM is not active, and lacd will not start without it;" >&2
+    echo "lac: add bpf to lsm= on the kernel command line (see %{_docdir}/%{name}/installing.md)" >&2
+fi
+
+%preun
+%systemd_preun lacd.service
+
+%postun
+%systemd_postun_with_restart lacd.service
+
+%pre selinux
+%selinux_relabel_pre -s %{selinuxtype}
+
+%post selinux
+%selinux_modules_install -s %{selinuxtype} %{_datadir}/selinux/packages/%{selinuxtype}/%{modulename}.pp
+
+%postun selinux
+if [ $1 -eq 0 ]; then
+    %selinux_modules_uninstall -s %{selinuxtype} %{modulename}
+fi
+
+%posttrans selinux
+%selinux_relabel_post -s %{selinuxtype}
+
+%files
+%license LICENSE bpf/LICENSE client/LICENSE Odin-%{odin_version}/LICENSE
+%doc README.md docs/*.md
+%{_bindir}/lacd
+%{_bindir}/lac
+%{_bindir}/lac-verify
+%{_unitdir}/lacd.service
+
+%files devel
+%license client/LICENSE
+%{_includedir}/lac_client.h
+%{_libdir}/liblac_client.a
+
+%files selinux
+%{_datadir}/selinux/packages/%{selinuxtype}/%{modulename}.pp
+%ghost %verify(not md5 size mode mtime) %{_sharedstatedir}/selinux/%{selinuxtype}/active/modules/200/%{modulename}
+
+%changelog
+* Mon Dec 07 2026 quonic - 0.1.0-1
+- First package

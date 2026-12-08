@@ -14,8 +14,9 @@
   reported as access from outside, and connections to it are not reported.
 - The SELinux module has not been used where SELinux refuses things; see
   [installing.md](installing.md#selinux).
-- There is no distribution package. One would need the Odin compiler to be
-  packaged first.
+- There is a package for Fedora only, and it has not yet been built in mock
+  or COPR or installed from; see
+  [installing.md](installing.md#from-a-package).
 - A new child process can be looked up by id for an instant before it is
   marked as part of the session.
 - A process that attaches and exits before lacd has looked at it is reported

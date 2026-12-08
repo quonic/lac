@@ -133,6 +133,18 @@ main :: proc() {
 		fd = -1
 	}
 
+	// Without the BPF LSM the hooks cannot be attached. Say how to fix
+	// that, rather than fail at the first hook.
+	if lsms, err := os.read_entire_file("/sys/kernel/security/lsm", context.temp_allocator); err == nil {
+		active := false
+		for lsm in strings.split(strings.trim_space(string(lsms)), ",", context.temp_allocator) {
+			active ||= lsm == "bpf"
+		}
+		if !active {
+			die("the BPF LSM is not active: add bpf to lsm= on the kernel command line (see docs/installing.md)")
+		}
+	}
+
 	opts := Bpf_Object_Open_Opts {
 		sz          = size_of(Bpf_Object_Open_Opts),
 		object_name = "lac",
