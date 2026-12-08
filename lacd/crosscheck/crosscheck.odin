@@ -57,11 +57,14 @@ unknown_pids :: proc(before, after: []Task, listed: []u32, allocator := context.
 }
 
 Module_Problem :: enum {
-	// Has an entry under /sys/module but no line in /proc/modules.
+	// Listed elsewhere but not in /proc/modules.
 	Not_In_Proc_Modules,
-	// The other way round.
+	// Listed elsewhere but not under /sys/module.
 	Not_In_Sysfs,
-	// lac saw it loaded and has not seen it removed, yet neither lists it.
+	// Listed elsewhere but not among the kernel's symbols.
+	Not_In_Kernel_List,
+	// lac saw it loaded and has not seen it removed, or it was loaded when
+	// lacd started, yet no list has it.
 	Loaded_But_Unlisted,
 }
 
@@ -70,34 +73,49 @@ Module_Mismatch :: struct {
 	problem: Module_Problem,
 }
 
-// Compares the three accounts of which modules are loaded. `loaded` holds the
-// modules lac itself saw being loaded and not removed since.
+// Compares the accounts of which modules are loaded: /proc/modules, the
+// modules under /sys/module, and the modules the kernel's symbol table names,
+// which the kernel side of lac lists. `loaded` holds the modules lac itself
+// saw being loaded and not removed since, and those loaded when lacd started.
 module_mismatches :: proc(
-	proc_modules, sysfs, loaded: []string,
+	proc_modules, sysfs, kernel, loaded: []string,
 	allocator := context.allocator,
 ) -> []Module_Mismatch {
-	in_proc := make(map[string]struct{}, context.temp_allocator)
-	for name in proc_modules {
-		in_proc[name] = {}
+	set :: proc(names: []string) -> map[string]struct{} {
+		result := make(map[string]struct{}, context.temp_allocator)
+		for name in names {
+			result[name] = {}
+		}
+		return result
 	}
-	in_sysfs := make(map[string]struct{}, context.temp_allocator)
-	for name in sysfs {
-		in_sysfs[name] = {}
+	in_proc, in_sysfs, in_kernel := set(proc_modules), set(sysfs), set(kernel)
+
+	// Each name once, in the order the lists give them.
+	listed := make([dynamic]string, context.temp_allocator)
+	seen := make(map[string]struct{}, context.temp_allocator)
+	for list in ([][]string{proc_modules, sysfs, kernel}) {
+		for name in list {
+			if name not_in seen {
+				seen[name] = {}
+				append(&listed, name)
+			}
+		}
 	}
 
 	result := make([dynamic]Module_Mismatch, allocator)
-	for name in sysfs {
+	for name in listed {
 		if name not_in in_proc {
 			append(&result, Module_Mismatch{name, .Not_In_Proc_Modules})
 		}
-	}
-	for name in proc_modules {
 		if name not_in in_sysfs {
 			append(&result, Module_Mismatch{name, .Not_In_Sysfs})
 		}
+		if name not_in in_kernel {
+			append(&result, Module_Mismatch{name, .Not_In_Kernel_List})
+		}
 	}
 	for name in loaded {
-		if name not_in in_proc && name not_in in_sysfs {
+		if name not_in seen {
 			append(&result, Module_Mismatch{name, .Loaded_But_Unlisted})
 		}
 	}
@@ -118,4 +136,36 @@ persisting :: proc(previous, current: []$T, allocator := context.allocator) -> [
 		}
 	}
 	return result[:]
+}
+
+// Whether `current` holds a finding that `previous` did not: one that does
+// not count yet, and that the next comparison will confirm or not.
+any_new :: proc(previous, current: []$T) -> bool {
+	outer: for finding in current {
+		for earlier in previous {
+			if finding == earlier {
+				continue outer
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// How long after a new finding the lists are compared again, in
+// nanoseconds. Long enough for a process or module that was coming or going
+// to have finished doing so.
+RECHECK_DELAY :: 1_000_000_000
+
+// When to compare the lists again ahead of the next heartbeat, which
+// compares them anyway, or 0 for not before then. Times are in nanoseconds
+// on one clock. A finding counts once it has been made twice in a row; a new
+// one is checked again after RECHECK_DELAY rather than a whole heartbeat
+// later, so a lasting disagreement is reported within one heartbeat interval
+// and the delay of starting.
+recheck_due :: proc(now, heartbeat_due: i64, found_new: bool) -> i64 {
+	if !found_new || now + RECHECK_DELAY >= heartbeat_due {
+		return 0
+	}
+	return now + RECHECK_DELAY
 }

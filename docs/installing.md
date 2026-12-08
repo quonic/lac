@@ -29,6 +29,21 @@ sudo systemctl daemon-reload
 not stop a running lacd, and it leaves the directories, which other software
 uses too.
 
+## When it starts
+
+The service is part of early boot (`sysinit.target`). It starts once the
+real root filesystem is there, before `systemd-modules-load` loads the
+modules listed in `/etc/modules-load.d/` and before udev loads the drivers
+for the hardware it finds, so those are reported as `module_load` events.
+Modules the initramfs loaded are earlier still; lacd lists them when it
+starts, as [`existing_module` records](records.md#modules-loaded-before-lacd).
+It reports itself ready before it has read their files, so it does not hold
+up the boot for that.
+
+lacd has to be on a filesystem the initramfs mounts, the root or `/usr`,
+which `/usr/local` normally is part of. `enable` has it start at the next
+boot; `enable --now` also starts it at once.
+
 ## What the service may do
 
 The unit starts lacd as root with five capabilities and nothing else of

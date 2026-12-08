@@ -5,36 +5,74 @@
   game inside it, and a stand-in for Wine's server. Steam installed as a
   Flatpak has not been tried at all; there, `lac` and lacd's socket both
   have to be made visible to the sandbox first.
-- A `connect` is reported for sockets that started listening when their
-  process was already in a session, which under `lac run` is all of them. It
-  covers stream and sequenced-packet unix sockets, not datagram sockets, and
-  no other way processes have of asking things of each other.
+- A `connect` covers unix sockets only, and no other way processes have of
+  asking things of each other, such as signals, shared memory, or TCP and
+  UDP on the loopback address. A datagram socket counts as a game's only if
+  the game made it after it registered; one made before, which under
+  `lac run` none is, is not covered.
 - A Wine server that was already running when the game was started through
-  `lac run` is not part of the session. What it does to the game is then
-  reported as access from outside, and connections to it are not reported.
+  `lac run` is not part of the session. `lac run` waits up to four seconds
+  for this user's Wine servers to exit, which a server left over from the
+  last launch does three seconds after its last client. One that stays is
+  reported through the game's `connect_out` to it, and what it does to the
+  game as access from outside.
 - The SELinux module has not been used where SELinux refuses things; see
   [installing.md](installing.md#selinux).
 - There is no distribution package. One would need the Odin compiler to be
   packaged first.
-- A new child process can be looked up by id for an instant before it is
-  marked as part of the session.
-- A process that attaches and exits before lacd has looked at it is reported
-  without its program's name and hash. Its parent is still identified.
-- Hashing runs on lacd's only thread. While it hashes a large file, events
-  wait in a 1 MiB buffer; if that fills up, events are dropped, which shows as
-  a gap in `seq`.
-- A mapping that is removed again within 50 ms produces an `exec_map` event
-  but no `mapping` record.
-- Changing the pages of a file that is already mapped is not detected.
-- Events about the kernel start when lacd does. Modules loaded earlier appear
-  only in `tainted_modules`, and only if they carry a taint flag, and are
-  compared between `/proc/modules` and `/sys/module` only.
+- The program of a process that attaches and exits before lacd has looked
+  at it is found by the path the kernel side recorded. If that file was
+  deleted or replaced in the meantime, the `actor` record names it but has
+  no hash.
+- For a `kernel_access` that the kernel refused, the kernel side has no path
+  for the actor's program, so an actor that has exited before lacd looks
+  has no program and no hash in its `actor` record.
+- lacd reads files to hash them one at a time. While it reads a large one,
+  the records naming other files wait, and if 512 files are waiting, the next
+  one is not hashed (`"hash_error":"busy"`). Events and heartbeats do not
+  wait. They can still be dropped when they come faster than lacd prints
+  them for long enough to fill the kernel side's 1 MiB buffer, which shows in
+  `dropped`; the tests start 40,000 processes in about two seconds without a
+  drop.
+- A file that was mapped and unmapped again within 50 ms is hashed by the
+  path it was mapped from. If it was deleted or replaced in that time, its
+  `mapping` record has no hash. An `mprotect` that makes a file mapping
+  executable is limited like the others to one event per process per
+  second, and one left out of those is only found if it is still mapped
+  when lacd looks. Its event names the file but not its path, which Linux
+  6.12 does not let that hook read, so if the mapping is gone by then, its
+  `mapping` record has no path and no hash.
+- Changes to a file that a game has mapped executable are not seen when
+  they are made by writing to the block device under the filesystem, by the
+  server of a network filesystem or FUSE, or through a writable shared
+  mapping made before lacd started. On overlayfs, a write to the file
+  underneath, through the directory it lives in rather than through the
+  overlay, is not seen either.
+- A file remembers 8 sessions that mapped it. Sessions that have ended
+  keep their place, so a library that many games have mapped since lacd
+  started, such as libc, runs out; lacd then finds the sessions to tell
+  among the processes it knows of, which covers the ones whose mapping it
+  has seen.
+- Events about the kernel start when lacd does, which is in early boot, after
+  the initramfs. The modules the initramfs loaded are reported as lacd finds
+  them: with the file `modules.dep` names for them now, which a build ID that
+  matches ties to the loaded module only as far as "built the same".
+- The kernel's list of modules that lacd compares `/proc/modules` and
+  `/sys/module` with is read from the same list `/proc/modules` is. A module
+  that takes itself off that list is in none of them, and is noticed only if
+  lacd saw it loaded or found it at startup.
+- If the TPM's driver is a module, it can be loaded after lacd starts. The
+  platform record then has `"tpm_version":null`, although attestations work
+  once the driver is there.
 - The checks lacd runs on itself and on the lists run on the machine being
   judged. They catch lists that were made to disagree and hooks that stopped
   working; whoever controls the kernel can make everything agree.
   Heartbeats are in every report, so a receiver can see them stop, but only
   if it looks.
-- A `mismatch` takes two heartbeats to be reported, so 20 seconds by default.
+- The lists are compared at each heartbeat, and again a second after one
+  finds something new. A disagreement is reported up to one interval and a
+  second after it starts, 11 seconds by default, and one that lasts less
+  than an interval can go unnoticed.
 - lacd's signing key is in its memory. Root on the machine can read it there;
   doing so is an access to session 1 and is reported, by a lacd that is still
   honest.
@@ -61,22 +99,23 @@
   and chain values, issuing nonces and noticing that heartbeats stopped is up
   to the receiver.
 - Records about the machine go to every registered game, so a game learns
-  which modules and eBPF programs were loaded and which programs touched
-  lacd-reported interfaces, though nothing about other games' sessions.
-- Asking the TPM blocks lacd for as long as the TPM takes, which on real
-  hardware can be a noticeable fraction of a second.
+  which modules and eBPF programs were loaded and which programs did that,
+  opened a way into kernel memory or watched a whole CPU, with their paths.
+  It learns nothing about other games' sessions. The journal holds all of
+  it, so the user can see what was sent.
 - A performance event opened on a whole CPU is reported only if it can see
   into user space; one that only counts is not. Those already open when a
   game registers are listed for it then, and not again.
-- User-space probes created through tracefs are not reported. Probes attached
-  as an eBPF link show up only as the `bpf_prog` event of their program.
-- `kernel_access` covers what the kernel allowed. With lockdown on, the
-  kernel refuses most of these operations before LAC is asked, and a refused
-  attempt is not reported.
-- On kernels before 6.11, a module's file is compared by inode and size only,
-  not by when it last changed.
-- A module whose path is longer than 255 bytes is reported without its path
-  and is not hashed.
+- A user-space probe names a session only if that session had the file
+  mapped when the probe was placed. One placed before the game maps the file
+  is reported with session 0, and is not reported again when the game maps
+  it. Probes placed before lacd started are not reported. The program of
+  the process that placed one is recorded without its path, so if that
+  process has exited before lacd looks, its `actor` record has no program
+  and no hash.
+- A module whose path is longer than 4095 bytes is reported without its path
+  and is not hashed (`"hash_error":"path-too-long"`). So is the program of
+  an `actor` that has exited, if its path is that long.
 - `iommu` says what the kernel set up. A device can claim to be something
   else, and firmware can let a device reach memory before the kernel sets up
   the IOMMU; neither shows here.

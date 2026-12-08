@@ -18,6 +18,11 @@
  *   poke watch  <pid>    hardware breakpoint on a write to <pid>'s memory
  *   poke uprobe <file>   user-space probe at the start of <file>
  *
+ * The same through an eBPF link, which places a probe at <offset> and at 16
+ * bytes past it, attached to a program that does nothing:
+ *
+ *   poke uprobe-multi <file> <offset>
+ *
  * Watching every process at once instead, with an event on each CPU, as a
  * profiler does: "regs" samples user registers and the user stack, "count"
  * only counts. With "hold" it keeps the events open until it is killed.
@@ -30,25 +35,47 @@
  *
  *   poke initmod <module> [<decoy>]
  *
+ * Loading one from a file, as it is named, where insmod would first make
+ * the name absolute:
+ *
+ *   poke finitmod <module>
+ *
  * Joining a game's own server from outside, as a program does that has the
  * server reach into the game for it. It connects twice, to show that a
  * process is reported once:
  *
  *   poke connect <socket>
  *
+ * The same with two datagrams, to a socket that receives them:
+ *
+ *   poke send <socket>
+ *
+ * Changing a file through a writable shared mapping, which needs no
+ * system call for the write itself:
+ *
+ *   poke mapwrite <file>
+ *
  * It can also stand in for a process trying to keep games from registering:
  *
  *   poke idle <socket>   hold 200 connections to lacd open without sending
+ *
+ * And for keeping lacd busy, from inside a session:
+ *
+ *   poke mapexec <file>  map <file> executable, say "mapped", and wait
+ *   poke forks <count>   start <count> processes that exit at once, one at a
+ *                        time, as fast as it can
  */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/bpf.h>
 #include <linux/hw_breakpoint.h>
 #include <linux/perf_event.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/ptrace.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -56,6 +83,7 @@
 #include <sys/types.h>
 #include <sys/uio.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static unsigned long first_mapping(pid_t pid)
@@ -203,6 +231,44 @@ static int do_perf_cpu(const char *what, int hold)
 	return 0;
 }
 
+static int do_uprobe_multi(const char *path, unsigned long offset)
+{
+	struct bpf_insn insns[] = {
+		{ .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_0 },
+		{ .code = BPF_JMP | BPF_EXIT },
+	};
+	unsigned long offsets[] = { offset, offset + 16 };
+	union bpf_attr attr;
+	int prog, link;
+
+	memset(&attr, 0, sizeof(attr));
+	attr.prog_type = BPF_PROG_TYPE_KPROBE;
+	attr.expected_attach_type = BPF_TRACE_UPROBE_MULTI;
+	attr.insns = (uintptr_t)insns;
+	attr.insn_cnt = sizeof(insns) / sizeof(insns[0]);
+	attr.license = (uintptr_t)"GPL";
+	prog = syscall(SYS_bpf, BPF_PROG_LOAD, &attr, sizeof(attr));
+	if (prog < 0) {
+		perror("poke: load program");
+		return 1;
+	}
+
+	memset(&attr, 0, sizeof(attr));
+	attr.link_create.prog_fd = prog;
+	attr.link_create.attach_type = BPF_TRACE_UPROBE_MULTI;
+	attr.link_create.uprobe_multi.path = (uintptr_t)path;
+	attr.link_create.uprobe_multi.offsets = (uintptr_t)offsets;
+	attr.link_create.uprobe_multi.cnt = sizeof(offsets) / sizeof(offsets[0]);
+	link = syscall(SYS_bpf, BPF_LINK_CREATE, &attr, sizeof(attr));
+	if (link < 0) {
+		perror("poke: uprobe_multi link");
+		return 1;
+	}
+	close(link);
+	close(prog);
+	return 0;
+}
+
 static int do_initmod(const char *module, const char *decoy)
 {
 	struct stat st;
@@ -237,6 +303,39 @@ static int do_initmod(const char *module, const char *decoy)
 		perror("init_module");
 		return 1;
 	}
+	return 0;
+}
+
+static int do_mapwrite(const char *path)
+{
+	char *page;
+	int fd = open(path, O_RDWR | O_CLOEXEC);
+
+	if (fd < 0) {
+		perror(path);
+		return 1;
+	}
+	page = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (page == MAP_FAILED) {
+		perror("mmap");
+		return 1;
+	}
+	page[16] ^= 0xff;
+	msync(page, 4096, MS_SYNC);
+	munmap(page, 4096);
+	close(fd);
+	return 0;
+}
+
+static int do_finitmod(const char *module)
+{
+	int fd = open(module, O_RDONLY | O_CLOEXEC);
+
+	if (fd < 0 || syscall(SYS_finit_module, fd, "", 0) < 0) {
+		perror(module);
+		return 1;
+	}
+	close(fd);
 	return 0;
 }
 
@@ -276,6 +375,64 @@ static int do_connect(const char *socket_path)
 	return 0;
 }
 
+static int do_send(const char *socket_path)
+{
+	struct sockaddr_un addr = { .sun_family = AF_UNIX };
+	int i, fd;
+
+	strncpy(addr.sun_path, socket_path, sizeof(addr.sun_path) - 1);
+	fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	if (fd < 0) {
+		perror("poke: socket");
+		return 1;
+	}
+	for (i = 0; i < 2; i++) {
+		if (sendto(fd, "poke", 4, 0, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+			perror("poke: send");
+			return 1;
+		}
+	}
+	close(fd);
+	return 0;
+}
+
+static int do_mapexec(const char *path)
+{
+	struct stat st;
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+
+	if (fd < 0 || fstat(fd, &st) < 0) {
+		perror(path);
+		return 1;
+	}
+	if (mmap(NULL, st.st_size, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0) == MAP_FAILED) {
+		perror("mmap");
+		return 1;
+	}
+	printf("mapped\n");
+	fflush(stdout);
+	pause();
+	return 0;
+}
+
+static int do_forks(int count)
+{
+	pid_t child;
+	int i;
+
+	for (i = 0; i < count; i++) {
+		child = fork();
+		if (child < 0) {
+			perror("fork");
+			return 1;
+		}
+		if (child == 0)
+			_exit(0);
+		waitpid(child, NULL, 0);
+	}
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	int linger, status;
@@ -283,22 +440,40 @@ int main(int argc, char **argv)
 
 	if (argc == 3 && !strcmp(argv[1], "connect"))
 		return do_connect(argv[2]);
+	if (argc == 3 && !strcmp(argv[1], "send"))
+		return do_send(argv[2]);
 	if (argc == 3 && !strcmp(argv[1], "idle"))
 		return do_idle(argv[2]);
+	if (argc == 3 && !strcmp(argv[1], "mapexec"))
+		return do_mapexec(argv[2]);
+	if (argc == 3 && !strcmp(argv[1], "forks"))
+		return do_forks(atoi(argv[2]));
+	if (argc == 3 && !strcmp(argv[1], "mapwrite"))
+		return do_mapwrite(argv[2]);
 	if (argc == 3 && !strcmp(argv[1], "uprobe"))
 		return do_uprobe(argv[2]);
 	if ((argc == 3 || argc == 4) && !strcmp(argv[1], "perf-cpu"))
 		return do_perf_cpu(argv[2], argc == 4 && !strcmp(argv[3], "hold"));
+	if (argc == 4 && !strcmp(argv[1], "uprobe-multi"))
+		return do_uprobe_multi(argv[2], strtoul(argv[3], NULL, 0));
 	if ((argc == 3 || argc == 4) && !strcmp(argv[1], "initmod"))
 		return do_initmod(argv[2], argc == 4 ? argv[3] : NULL);
+	if (argc == 3 && !strcmp(argv[1], "finitmod"))
+		return do_finitmod(argv[2]);
 	linger = argc == 4 && !strcmp(argv[3], "linger");
 	if ((argc != 3 && !linger) || (pid = atoi(argv[2])) <= 0) {
 		fprintf(stderr, "usage: poke vmread|procmem|ptrace|perf|watch <pid> [linger]\n"
 				"       poke uprobe <file>\n"
 				"       poke perf-cpu regs|count [hold]\n"
+				"       poke uprobe-multi <file> <offset>\n"
+				"       poke mapwrite <file>\n"
 				"       poke initmod <module> [<decoy>]\n"
+				"       poke finitmod <module>\n"
 				"       poke connect <socket>\n"
-				"       poke idle <socket>\n");
+				"       poke send <socket>\n"
+				"       poke idle <socket>\n"
+				"       poke mapexec <file>\n"
+				"       poke forks <count>\n");
 		return 2;
 	}
 	if (!strcmp(argv[1], "vmread")) {
