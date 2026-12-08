@@ -446,3 +446,51 @@ a_changed_quote_is_caught :: proc(t: ^testing.T) {
 	result := verify_attestation(changed, {nonce = NONCE, key = q.key}, context.temp_allocator)
 	testing.expect_value(t, result.problem, "bad signature")
 }
+
+// An EFI_SIGNATURE_LIST of SHA-256 entries, one per value, as efivarfs gives
+// it: attributes first.
+@(private = "file")
+sha256_signature_list :: proc(values: ..u8) -> []u8 {
+	b := make([dynamic]u8, context.temp_allocator)
+	append(&b, 0x07, 0, 0, 0) // attributes
+	sha256 := EFI_CERT_SHA256
+	append(&b, ..sha256[:])
+	size := 28 + 48 * len(values)
+	append(&b, u8(size), u8(size >> 8), 0, 0) // list size
+	append(&b, 0, 0, 0, 0) // header size
+	append(&b, 48, 0, 0, 0) // signature size: owner and hash
+	for value in values {
+		for _ in 0 ..< 16 {
+			append(&b, 0xee) // owner
+		}
+		for _ in 0 ..< 32 {
+			append(&b, value)
+		}
+	}
+	return b[:]
+}
+
+@(test)
+the_parts_of_a_split_variable_join_up :: proc(t: ^testing.T) {
+	parts := [][]u8{sha256_signature_list(1, 2), sha256_signature_list(3), sha256_signature_list(4)}
+	value, ok := join_efi_variable_parts(parts, context.temp_allocator)
+	testing.expect(t, ok)
+	entries := signature_list_entries(value, context.temp_allocator)
+	testing.expect_value(t, len(entries), 4)
+	for entry, i in entries {
+		hash: [32]u8
+		for &b in hash {
+			b = u8(i + 1)
+		}
+		testing.expect_value(t, entry, strings.concatenate({"sha256:", to_hex(hash[:])}, context.temp_allocator))
+	}
+}
+
+@(test)
+a_variable_without_its_first_part_is_missing :: proc(t: ^testing.T) {
+	value, ok := join_efi_variable_parts(nil, context.temp_allocator)
+	testing.expect(t, !ok)
+	b := strings.builder_make(context.temp_allocator)
+	write_json_strings(&b, signature_list_entries(value, context.temp_allocator), ok)
+	testing.expect_value(t, strings.to_string(b), "null")
+}

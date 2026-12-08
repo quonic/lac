@@ -50,6 +50,8 @@ Bpf_Info :: struct {
 }
 
 BPF_PROG_TYPE_SOCKET_FILTER :: 1
+// enum bpf_attach_type
+BPF_TRACE_FENTRY :: 24
 
 Ring_Buffer_Sample_Fn :: #type proc "c" (ctx: rawptr, data: rawptr, size: c.size_t) -> c.int
 
@@ -68,6 +70,9 @@ foreign libbpf {
 	bpf_object__find_map_fd_by_name :: proc(obj: ^Bpf_Object, name: cstring) -> c.int ---
 
 	bpf_program__name :: proc(prog: ^Bpf_Program) -> cstring ---
+	bpf_program__autoload :: proc(prog: ^Bpf_Program) -> bool ---
+	bpf_program__set_autoload :: proc(prog: ^Bpf_Program, autoload: bool) -> c.int ---
+	libbpf_find_vmlinux_btf_id :: proc(name: cstring, attach_type: c.int) -> c.int ---
 	bpf_program__fd :: proc(prog: ^Bpf_Program) -> c.int ---
 	bpf_prog_get_info_by_fd :: proc(prog_fd: c.int, info: ^Bpf_Info, info_len: ^u32) -> c.int ---
 	bpf_link_get_info_by_fd :: proc(link_fd: c.int, info: ^Bpf_Info, info_len: ^u32) -> c.int ---

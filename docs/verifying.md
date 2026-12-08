@@ -12,7 +12,9 @@ not judge. What counts as cheating is the receiver's decision.
 
 lacd keeps a log for each session: the records about that session, and the
 records about the machine, including those from before the game registered.
-Records about other games are not in it. The game fetches the log in pieces
+Records about other games are not in it, nor the `actor` records of the
+processes that reached into them; [Who receives
+what](records.md#who-receives-what) lists which records go where. The game fetches the log in pieces
 and passes each piece on:
 
 ```c
@@ -137,8 +139,9 @@ lacd's signing key is in its memory, where root on the machine can read it
 copy of the key signs whatever its holder likes, elsewhere and for as long
 as the receiver accepts the key. The checkpoint limits what it can sign that
 the receiver believes: each attestation also covers where the asking game's
-log stood when lacd asked the TPM, `session`, `last` (the number of its
-newest record) and `chain` (the chain value after that record). Records up
+log stood when the game asked for the attestation, `session`, `last` (the
+number of its newest record) and `chain` (the chain value after that
+record); records added while the TPM is busy with it come after it. Records up
 to that point have to chain to the value the TPM signed; a copied key can
 make up only records after the last attestation the receiver saw.
 
@@ -178,40 +181,118 @@ attestation. lac-verify checks that a certificate is for one of those keys
 and chains to a TPM maker's root:
 
 ```sh
-lac-verify attest … [--ek-roots <directory>] [--ek-cert <file>] < attestation
+lac-verify attest … [--ek-roots <directory>] [--ek-roots-add <directory>] [--ek-cert <file>]
+                   [--crl <file or directory>] < attestation
 ```
 
 ```json
 "ek":{"verified":true,"template":"L-1","certificate":"x509:9f2c…","manufacturer":"id:49465800","model":"…","version":"…",
-      "issuer":"CN=Infineon OPTIGA(TM) RSA Manufacturing CA …","root":"CN=Infineon OPTIGA(TM) RSA Root CA,…",
-      "not_before":"…","not_after":"…","public":"0001000b…"}
+      "issuer":"CN=Infineon OPTIGA(TM) RSA Manufacturing CA …","issuer_matched_by":"name","root":"CN=Infineon OPTIGA(TM) RSA Root CA,…","roots_as_of":"2026-11-17",
+      "revocation":"good","not_before":"…","not_after":"…","public":"0001000b…"}
 ```
 
 | Field | Meaning |
 |---|---|
-| `verified` | The certificate is for the TPM's EK and chains to a known root |
-| `problem` | Why not: `no endorsement key`, `no certificate`, `certificate not readable`, `malformed endorsement key`, `key does not match`, `unknown issuer`, `unsupported signature algorithm`, `bad signature`, `unhandled critical extension` |
+| `verified` | The certificate is for the TPM's EK, chains to a known root, and is not revoked |
+| `problem` | Why not: `no endorsement key`, `no certificate`, `certificate not readable`, `malformed endorsement key`, `key does not match`, `unknown issuer`, `unsupported signature algorithm`, `bad signature`, `unhandled critical extension`, `revoked` |
 | `template` | Which TCG template the key was made from: `L-1` (RSA 2048), `L-2` (ECC P-256), `H-3` (ECC P-384) |
 | `certificate` | `x509:` and the SHA-256 of the certificate |
 | `manufacturer`, `model`, `version` | What the certificate says the TPM is, as the TCG's attributes write it |
 | `issuer`, `root` | The authority that issued the certificate, and the root it chains to |
+| `issuer_matched_by` | Where the chain verified, how the certificate's issuer was found: `name`, or `key_id` for a certificate the TPM holds (see below) |
+| `roots_as_of` | The date of the collection the built-in roots come from; absent with `--ek-roots` |
+| `weak` | `sha1` if the chain verified only by accepting a signature made with SHA-1, or a revocation list signed with SHA-1 was relied on; absent otherwise |
+| `revocation` | Where the chain verified: `revoked`, `good` or `unknown`; see below |
 | `not_before`, `not_after` | The certificate's validity |
 | `public` | The EK's public area, as the TPM gives it |
 
 What could be read is said even when the check fails, so that `issuer` names
-an authority missing from the roots. The chain is checked as of the
-certificate's `not_before`: EK certificates outlive the authorities that
-issued them, and a TPM is not less genuine when they expire. A failed check
-leaves the attestation valid; whether to accept a TPM without a verified EK
-is for the receiver to decide.
+an authority missing from the roots. A failed check leaves the attestation
+valid; whether to accept a TPM without a verified EK is for the receiver to
+decide.
+
+The chain is made of the built-in authorities (and those of `--ek-roots-add`
+or `--ek-roots`) and the certificates of its chain the TPM holds, which lacd
+reads along with the EK certificates. Its dates are checked like this:
+
+- The EK certificate is checked as of its own `not_before`. It is a maker's
+  statement about a key it made, which does not stop being true when an
+  authority above it expires.
+- Each authority above it, the root too, must be valid either as of the EK
+  certificate's `not_before` or now; each is judged by itself, so a chain
+  can have both kinds. EK certificates outlive the authorities that issued
+  them, and a TPM is not less genuine when they expire; and an authority a
+  TPM holds may have been certified again after the TPM was made, so that
+  it starts after the EK certificate.
+
+Everything else about the chain is checked as RFC 5280 has it: each
+signature, that each issuer is an authority allowed to sign certificates,
+path lengths, and critical extensions. Each certificate's issuer is found by
+name, with one exception. Where no certificate at all has the name the EK
+certificate gives as its issuer, a certificate the TPM holds (never a
+built-in or added one) is taken as its issuer if its subject key identifier
+is the EK certificate's authority key identifier and its key verifies the EK
+certificate's signature. The chain above it is found by name, as always,
+and must have no name constraints. The verdict then says
+`"issuer_matched_by":"key_id"`, where it otherwise says `"name"`. This is
+for AMD Pluton TPMs: their firmware authority was certified again under a
+new name ("PLUTON Firmware SVN07" for "SVN04", say) with the same key, and
+the TPM holds the new certificate, while its EK certificates still give the
+old name.
+
+Some makers' older authorities sign with SHA-1, and some sign on the P-521
+curve; core:crypto/x509 checks neither, so for those chains lac-verify walks
+the chain itself by the same rules (evidence/chain.odin). A chain that holds
+only because a SHA-1 signature was accepted says `"weak":"sha1"`: SHA-1 is
+broken for collisions, though forging such a certificate would have taken a
+collision against the maker's authority at the time it signed. A receiver
+that does not want that can refuse it. P-521 is not weak and is not flagged.
+
+Makers withdraw EK certificates, and the authorities below their roots, in
+certificate revocation lists (CRLs), which they publish at the addresses in
+their certificates. lac-verify fetches nothing, so the receiver fetches them
+and passes them with `--crl`: a file of CRLs, DER one after another or PEM,
+or a directory of such files. lac-verify then looks up every certificate of
+the chain but the root:
+
+- `revoked`: a CRL lists one of them. `verified` is then false and `problem`
+  `revoked`. A revocation counts whatever its date and however old the CRL
+  is: the maker has withdrawn what the certificate said.
+- `good`: each of them is valid now, and for each, a CRL from its issuer is
+  current (its `thisUpdate` has passed and its `nextUpdate` has not) and does
+  not list it. A certificate that has expired is never `good`, since
+  authorities drop expired certificates from their CRLs; nor is a CRL with
+  no planned next update (`nextUpdate` 99991231235959Z) current.
+- `unknown`: otherwise, as always without `--crl`. `verified` is not changed.
+
+A CRL counts only if its signature checks with the key of the certificate's
+issuer, whose certificate, if it says what its key may be used for, allows
+signing CRLs, and if it names that issuer as the certificate does. For an
+issuer found by key identifier, that is the name the EK certificate gives,
+not the one in the certificate the TPM holds. A CRL with
+a critical extension lac-verify does not know is not used: that rules out
+delta CRLs, indirect CRLs and CRLs that cover only part of what an
+authority issued. If such a CRL is signed by the issuer and lists the
+certificate, the answer is `unknown`, not `good` (and not `revoked`, since a
+delta CRL can list a certificate to take it off the list). How fresh the answer is depends on how fresh the CRLs
+are, which is the receiver's to keep.
 
 The roots are those of the TPM makers in the collection Microsoft publishes
 for Windows (`TrustedTpm.cab`), plus AMD's, built into lac-verify from
 `ekroots/`. `tools/update-ek-roots` fetches them again; `ekroots/MANIFEST`
-lists each certificate and where it came from. `--ek-roots` checks against the
-certificates in a directory instead. Some firmware TPMs keep no certificate;
-their makers hand it out online, and `--ek-cert` passes one in. lac-verify
-fetches nothing itself.
+lists each certificate and where it came from, the intermediates that do not
+chain to a root and why, and the certificates of the collection that are
+left out and why. A job run once a month proposes a refresh when Microsoft's
+collection changed, and one is made before each release
+([building.md](building.md#refreshing-the-ek-roots)); a receiver has the new
+roots once it builds lac-verify again, and `roots_as_of` says how old the
+ones it has are. A TPM whose authority is newer than them fails with
+`unknown issuer`, and the receiver can add that authority meanwhile:
+`--ek-roots-add` checks against the certificates in a directory as well as
+the built-in ones, and `--ek-roots` against those in a directory instead.
+Both read DER or PEM, and take those that issued themselves as roots. Some
+firmware TPMs keep no certificate; their makers hand it out online, and
+`--ek-cert` passes one in. lac-verify fetches nothing itself.
 
 A verified EK says that a TPM maker made a TPM with this key. That the TPM
 that signed the quote is that TPM takes one more round trip.
@@ -255,10 +336,26 @@ and a valid activation together say that a TPM its maker certified signed
 the quote.
 
 The signing key is the same every time on the same TPM, so a receiver that
-remembers which `ak` it has activated need not do it again. lacd answers a
-challenge at most once a second, together with `attest`. `-ENOKEY` means the
-challenge is for a kind of EK lacd does not make, and `-EKEYREJECTED` that
-the TPM refused it: it was made for another TPM or another key.
+remembers which `ak` it has activated need not do it again. lacd makes it
+under the TPM's endorsement hierarchy, or under the owner hierarchy where
+the endorsement hierarchy has a password lacd was not given; if both have
+passwords, it makes it under the null hierarchy, which no password locks but
+whose secret the TPM replaces at every reboot. Then `ak` is a new key after
+every reboot, and is to be activated again. Activation binds the key to the
+EK by its name, whatever the hierarchy, so it shows the same thing.
+
+lacd answers a challenge at most once a second, together with `attest`.
+`-ENOKEY` means the challenge is for a kind of EK lacd does not make,
+`-EKEYREJECTED` that the TPM refused it: it was made for another TPM or
+another key, and `-EACCES` (`error endorsement auth required`) that the TPM
+wants its endorsement hierarchy's password, which the machine's owner set and
+did not give lacd. A low-range EK (`L-1`, `L-2`) always needs that password
+to answer; a high-range one (`H-3`) needs it only to be made. Where the
+owner set a password and gave lacd none, an attestation carries only the EKs
+kept in the TPM at the TCG's handles, which need no password to read, and
+otherwise none (`"problem":"no endorsement key"`). How the owner gives lacd
+the password is in
+[installing.md](installing.md#a-tpm-whose-endorsement-hierarchy-has-a-password).
 
 ## The event log
 
