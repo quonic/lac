@@ -377,4 +377,11 @@ _Static_assert(sizeof(struct lac_task_record) == 24, "lac_task_record layout cha
 _Static_assert(sizeof(struct lac_prog_record) == 40, "lac_prog_record layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_vma_record) == 32, "lac_vma_record layout changed; update lacd/kernel.odin");
 
+/* One loaded module, as written by the lac_dump_modules iterator. */
+struct lac_module_record {
+	char name[LAC_MODULE_NAME_LEN];
+};
+
+_Static_assert(sizeof(struct lac_module_record) == 56, "lac_module_record layout changed; update lacd/kernel.odin");
+
 #endif

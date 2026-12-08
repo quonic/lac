@@ -14,6 +14,8 @@ import "core:fmt"
 import "core:strings"
 import "core:sys/linux"
 
+import "buildid"
+
 // Identifies one state of one file. A digest is reused for as long as these
 // all stay the same.
 File_Version :: struct {
@@ -46,6 +48,7 @@ HASH_TOO_LARGE :: "too large"
 HASH_MEMORY_BACKED :: "memory-backed" // lacd does not read memory, so it does not read these
 HASH_CHANGED :: "changed" // not, or no longer, the file that was used
 HASH_BUSY :: "busy" // too many files were already waiting to be hashed
+HASH_NO_FILE :: "no file" // lacd knows of no file this came from
 HASH_PATH_TOO_LONG :: "path-too-long" // the kernel side could not write down the path
 
 // What it takes to name a file's digest: the digest, or the reason there is
@@ -57,38 +60,55 @@ Hash_Request :: struct {
 	pending: bool,
 	file:    linux.Fd,
 	version: File_Version,
+	// Also find the build ID in the file, which is a kernel module.
+	build_id: bool,
 }
 
-// For the hash worker: read the file behind `file` and hash it. The worker
-// closes `file`.
+// For the hash worker: read the file behind `file` and hash it, and find the
+// build ID in it if asked. The worker closes `file`.
 Hash_Job :: struct {
 	file:    linux.Fd,
-	version: File_Version,
+	using key: Hash_Key,
+}
+
+// Requests for the same file and the same work are made into one job.
+Hash_Key :: struct {
+	version:  File_Version,
+	build_id: bool,
 }
 
 Hash_Result :: struct {
-	version: File_Version,
-	sum:     [32]u8,
-	problem: string, // one of the constants above, or "" for a digest
+	using key: Hash_Key,
+	sum:       [32]u8,
+	problem:   string, // one of the constants above, or "" for a digest
+	found:     Maybe(buildid.Id),
 }
 
 // A record that names digests, written as far as is known. `missing` digests
 // are still with the worker.
 Digest_Record :: struct {
-	session: u64,
-	text:    strings.Builder,
-	blanks:  [dynamic]Blank,
-	missing: int,
+	session:   u64,
+	retention: Retention,
+	text:      strings.Builder,
+	blanks:    [dynamic]Blank,
+	missing:   int,
+	// Called once the record is done with, emitted or not, if set.
+	emitted:   proc(d: ^Daemon),
 	// For a `mapping` record whose digest was still to be worked out: what
 	// it is about (see settle_mapping in processes.odin).
-	mapping: Maybe(Mapping_Note),
+	mapping:   Maybe(Mapping_Note),
 }
 
 // Where in a record's text a digest goes, and what it turned out to be.
 Blank :: struct {
-	offset:  int,
-	digest:  string,
-	problem: string,
+	offset:   int,
+	digest:   string,
+	problem:  string,
+	// For a module's file: the build ID of the module the kernel has, to
+	// compare with the file's, and whether there is anything to compare.
+	compare:  bool,
+	loaded:   Maybe(buildid.Id),
+	found:    Maybe(buildid.Id),
 }
 
 // A record waiting for the digest of one file.
@@ -104,7 +124,10 @@ Digest_Waiter :: struct {
 //
 // Where there is no such link, the caller passes what the kernel side saw of
 // the file as `expected`, and a file that does not match it is not hashed.
-look_at_file :: proc(d: ^Daemon, path: cstring, expected: ^File_Identity = nil) -> (request: Hash_Request) {
+//
+// With `build_id`, the file is a kernel module, and the worker also reads the
+// build ID in it; the digest cache is not used then.
+look_at_file :: proc(d: ^Daemon, path: cstring, expected: ^File_Identity = nil, build_id := false) -> (request: Hash_Request) {
 	// What the link leads to is chosen by the process being looked at, and
 	// merely opening a device can have effects. So take a handle that opens
 	// nothing, check that it is an ordinary file, and only then open that
@@ -142,12 +165,12 @@ look_at_file :: proc(d: ^Daemon, path: cstring, expected: ^File_Identity = nil) 
 		ctime_sec  = st.ctime.sec,
 		ctime_nsec = st.ctime.nsec,
 	}
-	if cached, ok := d.digests[version]; ok {
+	if cached, ok := d.digests[version]; ok && !build_id {
 		linux.close(handle)
 		request.digest = cached
 		return
 	}
-	return {pending = true, file = handle, version = version}
+	return {pending = true, file = handle, version = version, build_id = build_id}
 }
 
 // The device is not compared: what the kernel side reads from the
@@ -168,9 +191,10 @@ drop_request :: proc(request: ^Hash_Request) {
 
 // Starts a record that names digests. Write to its `text`, and use
 // write_digest and finish_record.
-begin_record :: proc(session: u64) -> ^Digest_Record {
+begin_record :: proc(session: u64, retention := Retention.History) -> ^Digest_Record {
 	r := new(Digest_Record)
 	r.session = session
+	r.retention = retention
 	strings.builder_init(&r.text)
 	return r
 }
@@ -178,29 +202,45 @@ begin_record :: proc(session: u64) -> ^Digest_Record {
 // Writes `"sha256":...` for the file of `request` into the record, or leaves
 // room for it until the worker is done with the file.
 write_digest :: proc(d: ^Daemon, r: ^Digest_Record, request: Hash_Request) {
-	request := request
+	write_blank(d, r, request, Blank{})
+}
+
+// As write_digest, for a module's file, followed by whether the build ID in
+// the file is `loaded`, the one of the module the kernel has:
+// `"build_id_matches":true`, false, or null if either is unknown.
+write_digest_and_build_id :: proc(d: ^Daemon, r: ^Digest_Record, request: Hash_Request, loaded: Maybe(buildid.Id)) {
+	write_blank(d, r, request, Blank{compare = true, loaded = loaded})
+}
+
+@(private = "file")
+write_blank :: proc(d: ^Daemon, r: ^Digest_Record, request: Hash_Request, blank: Blank) {
+	blank := blank
+	blank.offset = strings.builder_len(r.text)
 	if !request.pending {
-		write_json_digest(&r.text, request.digest, request.problem)
+		blank.digest = strings.clone(request.digest)
+		blank.problem = request.problem
+		append(&r.blanks, blank)
 		return
 	}
-	blank := len(r.blanks)
-	append(&r.blanks, Blank{offset = strings.builder_len(r.text)})
-	waiter := Digest_Waiter{r, blank}
+	index := len(r.blanks)
+	append(&r.blanks, blank)
+	waiter := Digest_Waiter{r, index}
 
 	// The same file can be asked for again before it has been read, an
 	// ancestor shared by several actors for one.
-	if waiters, ok := &d.hashing[request.version]; ok {
+	key := Hash_Key{request.version, request.build_id}
+	if waiters, ok := &d.hashing[key]; ok {
 		linux.close(request.file)
 		append(waiters, waiter)
 	} else if d.hashes_queued >= MAX_QUEUED_HASHES {
 		linux.close(request.file)
-		r.blanks[blank].problem = HASH_BUSY
+		r.blanks[index].problem = HASH_BUSY
 		return
 	} else {
-		d.hashing[request.version] = make([dynamic]Digest_Waiter)
-		append(&d.hashing[request.version], waiter)
+		d.hashing[key] = make([dynamic]Digest_Waiter)
+		append(&d.hashing[key], waiter)
 		d.hashes_queued += 1
-		worker_submit(&d.hash_worker, Hash_Job{request.file, request.version})
+		worker_submit(&d.hash_worker, Hash_Job{request.file, key})
 	}
 	r.missing += 1
 }
@@ -220,14 +260,25 @@ finish_record :: proc(d: ^Daemon, r: ^Digest_Record) {
 		text := string(r.text.buf[:])
 		b := strings.builder_make(context.temp_allocator)
 		at := 0
-		for blank in r.blanks {
+		for &blank in r.blanks {
 			strings.write_string(&b, text[at:blank.offset])
 			write_json_digest(&b, blank.digest, blank.problem)
+			if blank.compare {
+				strings.write_string(&b, `,"build_id_matches":`)
+				loaded, has_loaded := blank.loaded.?
+				found, has_found := blank.found.?
+				if has_loaded && has_found {
+					write_json_bool(&b, string(loaded.bytes[:loaded.len]) == string(found.bytes[:found.len]))
+				} else {
+					strings.write_string(&b, "null")
+				}
+			}
 			at = blank.offset
 		}
 		strings.write_string(&b, text[at:])
-		emit(d, r.session, strings.to_string(b))
+		emit(d, r.session, strings.to_string(b), r.retention)
 	}
+	emitted := r.emitted
 
 	for blank in r.blanks {
 		delete(blank.digest)
@@ -235,6 +286,9 @@ finish_record :: proc(d: ^Daemon, r: ^Digest_Record) {
 	delete(r.blanks)
 	strings.builder_destroy(&r.text)
 	free(r)
+	if emitted != nil {
+		emitted(d)
+	}
 }
 
 // Fills in what the worker found, and emits the records that were waiting
@@ -252,15 +306,19 @@ take_hash_results :: proc(d: ^Daemon) {
 				}
 				clear(&d.digests)
 			}
+			if old, cached := d.digests[result.version]; cached {
+				delete(old)
+			}
 			d.digests[result.version] = digest
 		}
 
-		waiters := d.hashing[result.version]
-		delete_key(&d.hashing, result.version)
+		waiters := d.hashing[result.key]
+		delete_key(&d.hashing, result.key)
 		for waiter in waiters {
 			r := waiter.record
 			r.blanks[waiter.blank].digest = strings.clone(digest)
 			r.blanks[waiter.blank].problem = result.problem
+			r.blanks[waiter.blank].found = result.found
 			r.missing -= 1
 			finish_record(d, r)
 		}
@@ -273,10 +331,14 @@ Hasher :: struct {
 	buffer: []u8,
 }
 
+// Module files larger than this are hashed, but their build ID is not
+// looked for.
+MAX_MODULE_FILE :: 256 << 20
+
 // Runs on the hash worker: reads the file and hashes it.
 run_hash_job :: proc(state: rawptr, job: ^Hash_Job) -> (result: Hash_Result) {
 	h := (^Hasher)(state)
-	result.version = job.version
+	result.key = job.key
 	defer linux.close(job.file)
 
 	fd, errno := linux.open(fmt.ctprintf("/proc/self/fd/%d", job.file), {.CLOEXEC})
@@ -320,8 +382,33 @@ run_hash_job :: proc(state: rawptr, job: ^Hash_Job) -> (result: Hash_Result) {
 	v := job.version
 	if after.size != v.size || after.ctime.sec != v.ctime_sec || after.ctime.nsec != v.ctime_nsec {
 		result.problem = HASH_CHANGED
+		return
+	}
+	if job.build_id && v.size <= MAX_MODULE_FILE {
+		result.found = read_build_id(fd, int(v.size))
 	}
 	return
+}
+
+// The build ID in a module file, read again from the start.
+@(private = "file")
+read_build_id :: proc(fd: linux.Fd, size: int) -> Maybe(buildid.Id) {
+	data := make([]u8, size)
+	defer delete(data)
+	for done := 0; done < size; {
+		n, errno := linux.pread(fd, data[done:], i64(done))
+		if errno == .EINTR {
+			continue
+		}
+		if errno != .NONE || n <= 0 {
+			return nil
+		}
+		done += n
+	}
+	if id, ok := buildid.from_file(data); ok {
+		return id
+	}
+	return nil
 }
 
 // Looks at the file a process `tgid` used, from the path the kernel side

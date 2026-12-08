@@ -46,9 +46,17 @@
   started, such as libc, runs out; lacd then finds the sessions to tell
   among the processes it knows of, which covers the ones whose mapping it
   has seen.
-- Events about the kernel start when lacd does. Modules loaded earlier appear
-  only in `tainted_modules`, and only if they carry a taint flag, and are
-  compared between `/proc/modules` and `/sys/module` only.
+- Events about the kernel start when lacd does, which is in early boot, after
+  the initramfs. The modules the initramfs loaded are reported as lacd finds
+  them: with the file `modules.dep` names for them now, which a build ID that
+  matches ties to the loaded module only as far as "built the same".
+- The kernel's list of modules that lacd compares `/proc/modules` and
+  `/sys/module` with is read from the same list `/proc/modules` is. A module
+  that takes itself off that list is in none of them, and is noticed only if
+  lacd saw it loaded or found it at startup.
+- If the TPM's driver is a module, it can be loaded after lacd starts. The
+  platform record then has `"tpm_version":null`, although attestations work
+  once the driver is there.
 - The checks lacd runs on itself and on the lists run on the machine being
   judged. They catch lists that were made to disagree and hooks that stopped
   working; whoever controls the kernel can make everything agree.

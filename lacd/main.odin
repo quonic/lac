@@ -63,7 +63,7 @@ Daemon :: struct {
 	actors:       map[Actor_Id]struct{},
 	// Digests of files as they were, and what waits for one; see hashing.odin.
 	digests:       map[File_Version]string,
-	hashing:       map[File_Version][dynamic]Digest_Waiter,
+	hashing:       map[Hash_Key][dynamic]Digest_Waiter,
 	hashes_queued: int,
 	hash_worker:   Worker(Hash_Job, Hash_Result),
 	hasher:        Hasher,
@@ -91,9 +91,13 @@ Daemon :: struct {
 	// For comparing the kernel's lists with each other; see consistency.odin.
 	task_iterator:     ^Bpf_Program,
 	prog_iterator:     ^Bpf_Program,
+	module_iterator:   ^Bpf_Program,
 	own_programs:      map[u32]struct{},
-	// Modules seen being loaded and not removed since.
+	// Modules seen being loaded, or loaded at startup, and not removed since.
 	loaded_modules:    map[string]struct{},
+	// existing_module records not printed yet, and how many there are.
+	modules_unprinted: int,
+	modules_listed:    int,
 	// What the last comparison found, to see whether it lasts.
 	unlisted_tasks:    [dynamic]crosscheck.Task,
 	unknown_tasks:     [dynamic]crosscheck.Task,
@@ -159,6 +163,7 @@ main :: proc() {
 	d.vma_iterator = find_program(obj, "lac_dump_exec_vmas")
 	d.task_iterator = find_program(obj, "lac_dump_tasks")
 	d.prog_iterator = find_program(obj, "lac_dump_bpf_progs")
+	d.module_iterator = find_program(obj, "lac_dump_modules")
 	d.ring = ring_buffer__new(find_map(obj, "events"), handle_event, &d, nil)
 	if d.ring == nil {
 		die_errno("open ring buffer")
@@ -183,7 +188,7 @@ main :: proc() {
 	// The iterators are attached per use.
 	for prog := bpf_object__next_program(obj, nil); prog != nil; prog = bpf_object__next_program(obj, prog) {
 		d.own_programs[program_id(prog)] = {}
-		if prog == d.vma_iterator || prog == d.task_iterator || prog == d.prog_iterator {
+		if prog == d.vma_iterator || prog == d.task_iterator || prog == d.prog_iterator || prog == d.module_iterator {
 			continue
 		}
 		link := bpf_program__attach(prog)
@@ -219,6 +224,7 @@ main :: proc() {
 	d.kernel_state = strings.clone(kernel_state())
 	d.state_check_due = now_ns(&d) + KERNEL_STATE_INTERVAL
 	print_existing_bpf_progs(&d)
+	print_existing_modules(&d)
 	{
 		b := strings.builder_make(context.temp_allocator)
 		fmt.sbprintf(&b, `{{"type":"ready","programs":%d,"socket":`, programs)

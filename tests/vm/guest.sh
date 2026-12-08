@@ -88,9 +88,26 @@ capabilities=$(sed -n 's/^CapabilityBoundingSet=//p' "$(dirname "$0")/../../pack
 [ -n "$capabilities" ] || not_ok "test setup: the service unit names no capabilities"
 as_service=(setpriv --bounding-set "-all,$capabilities")
 
+# Modules loaded before lacd starts, as the initramfs loads them before the
+# service. The file macvlan was loaded from is then replaced with vxcan's, as
+# if it had been loaded from another file than the one there now.
+modprobe vxcan && modprobe macvlan || not_ok "fixture: modprobe vxcan macvlan"
+vxcan_file=$(modinfo -n vxcan) macvlan_file=$(modinfo -n macvlan)
+cp "$macvlan_file" "$work/macvlan.ko.orig" && cp "$vxcan_file" "$macvlan_file" ||
+	not_ok "fixture: replace $macvlan_file"
+modules_before=$(wc -l </proc/modules)
+
 "${as_service[@]}" "$build/lacd" --socket "$socket" --heartbeat 1 >"$events" 2>"$work/lacd.err" &
 lacd=$!
 check "lacd loads and attaches" wait_for '"type":"ready"'
+check "a module loaded before lacd is reported, with its file and that the file has its build ID" \
+	wait_for "\"type\":\"existing_module\",\"name\":\"vxcan\",\"taint\":\"\",\"build_id\":\"[0-9a-f]\{40\}\",\"path\":\"[^\"]*/vxcan.ko[^\"]*\",\"sha256\":\"$(sha256 "$vxcan_file")\",\"build_id_matches\":true}"
+check "a module whose file is not the one it was loaded from is reported as such" \
+	wait_for '"type":"existing_module","name":"macvlan",.*"build_id_matches":false}'
+cp "$work/macvlan.ko.orig" "$macvlan_file"
+listed=$(sed -n 's/.*"type":"existing_modules","listed":true,"count":\([0-9]*\)}.*/\1/p' "$events")
+check "every module loaded when lacd started is reported ($modules_before in /proc/modules, ${listed:-none} reported)" \
+	[ "${listed:-0}" -eq "$modules_before" -a "$(count '"type":"existing_module",')" -eq "$modules_before" ]
 check "lacd says whether it could list the eBPF programs loaded before it" \
 	seen '"type":"existing_bpf_progs","listed":true,"count":[0-9]'
 check "lacd prints a platform record" seen '"type":"platform","secure_boot":'
@@ -1118,6 +1135,29 @@ else
 	echo "--- what SELinux would have refused lacd ($(wc -l <"$work/avc") of the $logged lines it logged) ---"
 	cat "$work/avc.summary"
 fi
+
+# --- A module the readable lists leave out ---
+
+# Taken out of /proc/modules and /sys/module, as a module that hides itself
+# from what users can read would be. The kernel's symbol table still has it,
+# and lacd compares with that.
+modprobe ipvlan || not_ok "fixture: modprobe ipvlan"
+grep -v '^ipvlan ' /proc/modules >"$work/modules"
+hidden_lacd=
+if mount --bind "$work/modules" /proc/modules && mount -t tmpfs hidden /sys/module/ipvlan; then
+	"$build/lacd" --socket "$(dirname "$socket")/hidden.sock" --heartbeat 1 >"$work/hidden.jsonl" 2>&1 &
+	hidden_lacd=$!
+	check "a module missing from /proc/modules is found through the kernel's symbols" \
+		wait_for '"type":"mismatch","check":"module","problem":"not_in_proc_modules","name":"ipvlan"}' "$work/hidden.jsonl"
+	check "and so is one missing from /sys/module" \
+		wait_for '"type":"mismatch","check":"module","problem":"not_in_sysfs","name":"ipvlan"}' "$work/hidden.jsonl"
+	check "the kernel's symbols list every module the other lists do" \
+		eval '! grep -q "\"problem\":\"not_in_kernel_list\"" "$work/hidden.jsonl"'
+else
+	not_ok "test setup: hide a module from /proc/modules and /sys/module"
+fi
+[ -n "$hidden_lacd" ] && kill "$hidden_lacd"
+umount /sys/module/ipvlan /proc/modules 2>/dev/null
 
 if [ "$failed" -ne 0 ]; then
 	echo "--- lacd stderr ---"

@@ -9,6 +9,8 @@ service. A game's [reports](verifying.md#reports) carry the same records.
 | `key` | At startup | `key`: the key this run of lacd signs reports with |
 | `existing_bpf_prog` | At startup, once for each eBPF program already loaded | `id`, `prog_type`, `name`, `uid`, `loaded_boot_ns` |
 | `existing_bpf_progs` | At startup, after those | `listed`, `count` |
+| `existing_module` | At startup, once for each module already loaded | `name`, `taint`, `build_id`, `path`, `sha256`, `build_id_matches`; see [modules loaded before lacd](#modules-loaded-before-lacd) |
+| `existing_modules` | At startup, after those | `listed`, `count` |
 | `ready` | Hooks attached and socket open | `programs`, `socket` |
 | `session` | lacd started, or a game registered | `session`, `tgid`, `uid`, `role` (`lacd` or `game`) |
 | `event` | The kernel side saw something | `seq`, `kind`, and the fields of that kind |
@@ -159,9 +161,16 @@ the kernel side sees:
 |---|---|---|
 | `process` | `not_in_proc` | The kernel side lists a process that `/proc` does not; `reachable` says whether `/proc/<tgid>` can still be opened by number |
 | `process` | `not_in_kernel_list` | `/proc` lists a process that the kernel side does not |
-| `module` | `not_in_proc_modules` | A module under `/sys/module` has no line in `/proc/modules` |
-| `module` | `not_in_sysfs` | The other way round |
-| `module` | `loaded_but_unlisted` | LAC saw the module loaded and never removed, and neither lists it |
+| `module` | `not_in_proc_modules` | Another list has a module that `/proc/modules` has no line for |
+| `module` | `not_in_sysfs` | Another list has a module that has no entry under `/sys/module` |
+| `module` | `not_in_kernel_list` | Another list has a module that the kernel's symbol table does not name |
+| `module` | `loaded_but_unlisted` | LAC saw the module loaded and never removed, or found it loaded at startup, and no list has it |
+
+The kernel side lists the modules that the kernel's symbol table names,
+which every module is in. That table is read from the same list of modules
+as `/proc/modules`, by other code: a line taken out of `/proc/modules` alone
+shows, a module taken off the kernel's list does not, unless LAC knows it was
+loaded.
 
 The lists cannot be read at one instant, so a disagreement is only reported
 once it has been found at two heartbeats in a row. Each one is reported once.
@@ -198,6 +207,33 @@ only if it is still the same one, unchanged, as for module files; `exe` is
 then that path, and the record has `"hash_error":"gone"` or `"changed"` if
 the file was deleted or replaced. The kernel side recorded the actor's parent
 as well, so `ancestors` is still filled in.
+
+## Modules loaded before lacd
+
+lacd starts before `systemd-modules-load` and udev load modules (see
+[installing.md](installing.md#when-it-starts)), and sees those being loaded.
+What was loaded before that, by the initramfs, it lists at startup:
+
+```json
+{"type":"existing_module","name":"vxcan","taint":"","build_id":"f4bb98dbfaccf376d396eccf04a7e0fd1f9861b9",
+ "path":"/lib/modules/6.12.0/kernel/drivers/net/can/vxcan.ko.xz","sha256":"…","build_id_matches":true}
+```
+
+| Field | Meaning |
+|---|---|
+| `taint` | The kernel's letters for the module's taint flags, as in `tainted_modules`; empty for none |
+| `build_id` | The build ID the kernel has for the module, from `/sys/module/<name>/notes`; `null` if it shows none |
+| `path` | The file `modules.dep` names for the module under `/lib/modules/<release>`, which is the file `modprobe` loads; `null` with `"hash_error":"no file"` if it names none |
+| `sha256` | That file's hash, as it is on disk |
+| `build_id_matches` | Whether the build ID in that file, compressed or not, is `build_id`; `null` if either could not be had |
+
+The file on disk now is not proof of what was loaded. A matching build ID
+says that the module was loaded from that file or from one built the same;
+`false` says it was not loaded from this file. Every module in
+`/proc/modules`, under `/sys/module` or in the kernel's symbol table is
+listed, and joins the modules the lists are
+[compared with](#mismatches). The records are printed once their files are
+read, after `ready`; `existing_modules` comes after the last of them.
 
 ## The platform record
 
