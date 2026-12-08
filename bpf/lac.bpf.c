@@ -31,14 +31,20 @@ extern void *bpf_rdonly_cast(const void *obj__ign, __u32 btf_id__k) __ksym;
 #define PTRACE_MODE_ATTACH 0x02
 #define PROT_WRITE 0x2
 #define PROT_EXEC  0x4
+#define MAP_SHARED 0x1 /* also set in MAP_SHARED_VALIDATE */
 #define VM_WRITE   0x2
 #define VM_EXEC    0x4
+#define VM_SHARED  0x8
+#define MAY_WRITE   0x2
+#define FMODE_WRITE 0x2
 #define TMPFS_MAGIC     0x01021994
 #define HUGETLBFS_MAGIC 0x958458f6
 #define SB_KERNMOUNT    (1UL << 22)
 
 /* At most one mapping event per process in this long; see exec_map_event. */
 #define MAP_EVENT_INTERVAL_NS 1000000000ULL
+/* A change to a mapped file that goes on is reported again after this long. */
+#define FILE_CHANGE_INTERVAL_NS 1000000000ULL
 
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
@@ -173,6 +179,47 @@ struct {
 	__type(key, struct connect_key);
 	__type(value, __u64); /* the process's start time */
 } connect_seen SEC(".maps");
+
+/*
+ * Marks a file that a session has mapped executable, with the sessions that
+ * did, so that a change to it is reported to them and to no other. The mark
+ * goes away with the inode.
+ */
+struct mapped_file {
+	__u64 sessions[LAC_FILE_SESSIONS];
+	/* Mappings by sessions that did not fit, counted. */
+	__u32 overflow;
+	__u32 pad;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_INODE_STORAGE);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, int);
+	__type(value, struct mapped_file);
+} mapped_files SEC(".maps");
+
+/* Which process has already been reported for which change to which file. */
+struct file_change_key {
+	__u64 ino;
+	__u32 dev;
+	__u32 tgid;
+	__u32 change;
+	__u32 pad;
+};
+
+struct file_change_seen {
+	/* The process's start time. */
+	__u64 start_ns;
+	__u64 last_ns;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 4096);
+	__type(key, struct file_change_key);
+	__type(value, struct file_change_seen);
+} file_changes_seen SEC(".maps");
 
 /* Indexed by enum lac_counter. */
 struct {
@@ -493,6 +540,90 @@ int BPF_PROG(lac_ptrace_access_check, struct task_struct *child,
 }
 
 /*
+ * Reports a change to a file that sessions have mapped executable, to those
+ * sessions, unless this process was reported for this change to this file
+ * less than FILE_CHANGE_INTERVAL_NS ago.
+ */
+static __always_inline void report_file_change(struct inode *inode,
+					       struct mapped_file *mark,
+					       __u32 change)
+{
+	struct task_struct *task = bpf_get_current_task_btf();
+	struct lac_file_write_event *ev;
+	struct file_change_key key = {};
+	struct path_event_space *space;
+	struct file_change_seen now;
+	struct file_change_seen *seen;
+
+	key.ino = inode->i_ino;
+	key.dev = inode->i_sb->s_dev;
+	key.tgid = bpf_get_current_pid_tgid() >> 32;
+	key.change = change;
+	now.start_ns = task->group_leader->start_boottime;
+	now.last_ns = bpf_ktime_get_boot_ns();
+	seen = bpf_map_lookup_elem(&file_changes_seen, &key);
+	if (seen && seen->start_ns == now.start_ns &&
+	    now.last_ns - seen->last_ns < FILE_CHANGE_INTERVAL_NS)
+		return;
+	bpf_map_update_elem(&file_changes_seen, &key, &now, BPF_ANY);
+
+	ev = reserve_path_event(LAC_EVENT_MAPPED_FILE_WRITE, sizeof(*ev), &space);
+	if (!ev)
+		return;
+	fill_file_id(&ev->file, inode);
+	__builtin_memcpy(ev->sessions, mark->sessions, sizeof(ev->sessions));
+	ev->overflow = mark->overflow;
+	ev->change = change;
+	ev->actor_session = session_of(task);
+	fill_actor(&ev->actor, (char *)(ev + 1));
+	submit_path_event(ev, sizeof(*ev), ev->actor.exe_path_len, space);
+}
+
+/*
+ * What every hook that sees a file change does first: one lookup, which
+ * finds nothing for a file no session has mapped executable.
+ */
+static __always_inline void file_change(struct inode *inode, __u32 change)
+{
+	struct mapped_file *mark;
+
+	mark = bpf_inode_storage_get(&mapped_files, inode, 0, 0);
+	if (mark)
+		report_file_change(inode, mark, change);
+}
+
+/* Adds `session` to the file's mark. */
+static __always_inline void mark_mapped_file(struct inode *inode, __u64 session)
+{
+	struct mapped_file *mark;
+	int i;
+
+	mark = bpf_inode_storage_get(&mapped_files, inode, 0,
+				     BPF_LOCAL_STORAGE_GET_F_CREATE);
+	if (!mark)
+		return;
+	for (i = 0; i < LAC_FILE_SESSIONS; i++) {
+		if (mark->sessions[i] == session)
+			return;
+		if (mark->sessions[i] == 0 &&
+		    __sync_val_compare_and_swap(&mark->sessions[i], 0, session) == 0)
+			break;
+		if (mark->sessions[i] == session)
+			return;
+	}
+	if (i == LAC_FILE_SESSIONS) {
+		__sync_fetch_and_add(&mark->overflow, 1);
+		return;
+	}
+	/*
+	 * A writable shared mapping made earlier changes the file without
+	 * anything a hook sees.
+	 */
+	if (inode->i_mapping->i_mmap_writable.counter > 0)
+		report_file_change(inode, mark, LAC_FILE_SHARED_MAPPING_BEFORE);
+}
+
+/*
  * memfd and shared anonymous memory live on a tmpfs the kernel mounts for
  * itself. A file in /tmp or /dev/shm does not, and counts as a file even
  * after it is deleted.
@@ -531,6 +662,8 @@ static __always_inline void exec_map_event(__u32 flags, struct file *file,
 
 	if (!record)
 		return;
+	if (file)
+		mark_mapped_file(file->f_inode, record->session);
 
 	if (flags & (LAC_MAP_ANONYMOUS | LAC_MAP_MPROTECT)) {
 		now = bpf_ktime_get_boot_ns();
@@ -591,6 +724,8 @@ int BPF_PROG(lac_mmap_file, struct file *file, unsigned long reqprot,
 	 */
 	if (!bpf_rdonly_cast(file, bpf_core_type_id_kernel(struct file)))
 		file = NULL;
+	if (file && (prot & PROT_WRITE) && (flags & MAP_SHARED))
+		file_change(file->f_inode, LAC_FILE_SHARED_MAPPING);
 	if (!(prot & PROT_EXEC))
 		return ret;
 	if (!file)
@@ -610,20 +745,67 @@ int BPF_PROG(lac_file_mprotect, struct vm_area_struct *vma,
 	     unsigned long reqprot, unsigned long prot, int ret)
 {
 	unsigned long vm_flags = vma->vm_flags;
+	struct file *file = vma->vm_file;
 	__u32 map_flags = LAC_MAP_MPROTECT;
 
 	if (is_lacd(bpf_get_current_pid_tgid() >> 32))
 		count(LAC_COUNTER_FILE_MPROTECT);
+	if (file && (prot & PROT_WRITE) && (vm_flags & VM_SHARED))
+		file_change(file->f_inode, LAC_FILE_SHARED_MAPPING);
 	if (!(prot & PROT_EXEC))
 		return ret;
 	if ((vm_flags & VM_EXEC) && (!(prot & PROT_WRITE) || (vm_flags & VM_WRITE)))
 		return ret;
 
-	if (!vma->vm_file)
+	if (!file)
 		map_flags |= LAC_MAP_ANONYMOUS;
 	if (prot & PROT_WRITE)
 		map_flags |= LAC_MAP_WRITABLE;
-	exec_map_event(map_flags, vma->vm_file, false);
+	exec_map_event(map_flags, file, false);
+	return ret;
+}
+
+/*
+ * A file opened for writing. The kernel refuses this for a running
+ * program's own file, but not for a library mapped with mmap.
+ */
+SEC("lsm/file_open")
+int BPF_PROG(lac_file_open, struct file *file, int ret)
+{
+	if (file->f_mode & FMODE_WRITE)
+		file_change(file->f_inode, LAC_FILE_OPEN);
+	return ret;
+}
+
+/*
+ * The kernel asks this before every read and write of a file, and before
+ * fallocate. A write through a descriptor opened before the file was
+ * mapped is only seen here.
+ */
+SEC("lsm/file_permission")
+int BPF_PROG(lac_file_permission, struct file *file, int mask, int ret)
+{
+	if (mask & MAY_WRITE)
+		file_change(file->f_inode, LAC_FILE_WRITE);
+	return ret;
+}
+
+/* truncate(2), and open with O_TRUNC on older kernels. */
+SEC("lsm/path_truncate")
+int BPF_PROG(lac_path_truncate, const struct path *path, int ret)
+{
+	struct inode *inode = path->dentry->d_inode;
+
+	if (inode)
+		file_change(inode, LAC_FILE_TRUNCATE);
+	return ret;
+}
+
+/* ftruncate(2), and open with O_TRUNC. */
+SEC("lsm/file_truncate")
+int BPF_PROG(lac_file_truncate, struct file *file, int ret)
+{
+	file_change(file->f_inode, LAC_FILE_TRUNCATE);
 	return ret;
 }
 

@@ -31,7 +31,17 @@
   when lacd looks. Its event names the file but not its path, which Linux
   6.12 does not let that hook read, so if the mapping is gone by then, its
   `mapping` record has no path and no hash.
-- Changing the pages of a file that is already mapped is not detected.
+- Changes to a file that a game has mapped executable are not seen when
+  they are made by writing to the block device under the filesystem, by the
+  server of a network filesystem or FUSE, or through a writable shared
+  mapping made before lacd started. On overlayfs, a write to the file
+  underneath, through the directory it lives in rather than through the
+  overlay, is not seen either.
+- A file remembers 8 sessions that mapped it. Sessions that have ended
+  keep their place, so a library that many games have mapped since lacd
+  started, such as libc, runs out; lacd then finds the sessions to tell
+  among the processes it knows of, which covers the ones whose mapping it
+  has seen.
 - Events about the kernel start when lacd does. Modules loaded earlier appear
   only in `tainted_modules`, and only if they carry a taint flag, and are
   compared between `/proc/modules` and `/sys/module` only.

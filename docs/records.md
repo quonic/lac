@@ -35,6 +35,7 @@ dropped. Their `kind` is one of:
 | `bpf_prog` | An eBPF program was loaded | `prog_type`, `attach_type`, `name`, `actor_*` |
 | `kernel_access` | A process opened a way into kernel or physical memory | `access`, `actor_*` |
 | `connect` | A process from outside a session connected to a unix socket that a process of the session listens on | `session`, `listener_tgid`, `actor_session`, `actor_*` |
+| `mapped_file_write` | A file that a process of the session mapped executable is being changed | `session`, `change`, `dev`, `ino`, `size`, `actor_session`, `actor_*` |
 
 In an `access_check`, `actor_session` is 0 unless the actor is itself part of
 a registered game; when it equals `session`, the game is touching its own
@@ -49,8 +50,24 @@ session can ask Wine's server to read and write the game's memory, and what
 LAC then sees is the server, which belongs to the game, doing so.
 
 An `actor` record follows the first attach-level `access_check` by a process,
-and its first `perf`, `module_load`, `bpf_prog`, `kernel_access` or `connect`
-event.
+and its first `perf`, `module_load`, `bpf_prog`, `kernel_access`, `connect`
+or `mapped_file_write` event.
+
+A file mapping shares the file's pages, so a write to a library that a game
+has mapped changes the code the game runs. A `mapped_file_write` says so,
+and goes only to the sessions that mapped the file. `change` is `open`
+(opened for writing), `write` (`write`, `pwrite`, `io_uring`, `splice`,
+`copy_file_range` or `fallocate`), `truncate`, `shared_mapping` (mapped
+writable and shared, after which writes need no system call), or
+`shared_mapping_before` (such a mapping already existed when the session
+mapped the file; the actor is then the session's own process). `dev`, `ino`
+and `size` are the file's before the change. Each process is reported once
+per file and kind of change, and again a second after its last report if it
+goes on. About 50 ms after each one, lacd hashes the file again in every
+process of those sessions that has it mapped, and prints a new `mapping`
+record if the hash changed. Replacing the file, by writing a new one and
+renaming it over the old, changes nothing that is mapped and is not
+reported.
 
 An `exec_map` event says that something changed, not what the process now
 holds. A JIT compiler changes its memory thousands of times a second, so
@@ -101,7 +118,7 @@ programs as a matter of routine.
 
 ```json
 {"type":"heartbeat","count":6,"uptime_ns":5072843346,"last_seq":42,"dropped":0,
- "hooks_checked":5,"hooks_silent":[],"links_checked":17,"links_lost":[],
+ "hooks_checked":5,"hooks_silent":[],"links_checked":21,"links_lost":[],
  "processes_checked":true,"modules_checked":true,"mismatches":0}
 ```
 
@@ -117,7 +134,7 @@ programs as a matter of routine.
 
 Before each heartbeat lacd does something harmless that must reach a hook,
 such as mapping a page nothing can use, and asks the kernel side whether its
-program ran. Five of the seventeen hooks can be set off this way:
+program ran. Five of the twenty-one hooks can be set off this way:
 `ptrace_access_check`, `mmap_file`, `file_mprotect`, `perf_event_alloc` and
 `bpf_prog_load`. The rest would need a process to be started or a module to
 be loaded, and are only covered by `links_lost`.
