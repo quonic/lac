@@ -54,10 +54,15 @@ struct {
 	__uint(max_entries, 1 << 20);
 } events SEC(".maps");
 
-/* Which process has already been reported for which kernel interface. */
+/*
+ * Which process has already been reported for which kernel interface, and
+ * with which verdict: a refused attempt and a later allowed one are both
+ * reported.
+ */
 struct kernel_access_key {
 	__u32 tgid;
 	__u32 access;
+	__u32 refused;
 };
 
 struct {
@@ -732,14 +737,18 @@ static __always_inline __u32 kernel_access_of(enum lockdown_reason what)
 }
 
 /*
- * The kernel asks this before every operation that kernel lockdown can
- * forbid, whether or not lockdown is on. The lockdown module is asked first,
- * so this only runs for operations it let through. It is the kernel's own
+ * The kernel asks security_locked_down() before every operation that kernel
+ * lockdown can forbid, whether or not lockdown is on. It is the kernel's own
  * list of ways to reach kernel or physical memory, which makes it one place
  * to see /dev/mem, /proc/kcore, MSR writes, raw port and PCI access, and
  * kexec. The rest of that list (debugfs, tracefs and so on) is ignored.
+ *
+ * This runs when the function returns, after every LSM has answered, so it
+ * sees attempts that lockdown refuses as well as the ones it allows. An
+ * lsm/locked_down program would run only if the LSMs before it in the boot's
+ * order let the operation through, and lockdown usually comes first.
  */
-SEC("lsm/locked_down")
+SEC("fexit/security_locked_down")
 int BPF_PROG(lac_locked_down, enum lockdown_reason what, int ret)
 {
 	struct lac_kernel_access_event *ev;
@@ -750,26 +759,27 @@ int BPF_PROG(lac_locked_down, enum lockdown_reason what, int ret)
 
 	key.access = kernel_access_of(what);
 	if (!key.access)
-		return ret;
+		return 0;
 	key.tgid = bpf_get_current_pid_tgid() >> 32;
 	if (is_lacd(key.tgid))
-		return ret;
+		return 0;
+	key.refused = ret != 0;
 
 	task = bpf_get_current_task_btf();
 	start_ns = task->group_leader->start_boottime;
 	seen = bpf_map_lookup_elem(&kernel_access_seen, &key);
 	if (seen && *seen == start_ns)
-		return ret;
+		return 0;
 	bpf_map_update_elem(&kernel_access_seen, &key, &start_ns, BPF_ANY);
 
 	ev = reserve_event(LAC_EVENT_KERNEL_ACCESS, sizeof(*ev));
 	if (!ev)
-		return ret;
+		return 0;
 	fill_actor(&ev->actor);
 	ev->access = key.access;
-	ev->pad = 0;
+	ev->refused = key.refused;
 	bpf_ringbuf_submit(ev, 0);
-	return ret;
+	return 0;
 }
 
 /*

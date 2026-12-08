@@ -33,7 +33,7 @@ dropped. Their `kind` is one of:
 | `module_load` | A kernel module was loaded | `name`, `taints`, `from_file`, `path`, `actor_*` |
 | `module_free` | A kernel module was removed | `name`, `actor_*` |
 | `bpf_prog` | An eBPF program was loaded | `prog_type`, `attach_type`, `name`, `actor_*` |
-| `kernel_access` | A process opened a way into kernel or physical memory | `access`, `actor_*` |
+| `kernel_access` | A process opened a way into kernel or physical memory, or tried to | `access`, `allowed`, `actor_*` |
 | `connect` | A process from outside a session connected to a unix socket that a process of the session listens on | `session`, `listener_tgid`, `actor_session`, `actor_*` |
 
 In an `access_check`, `actor_session` is 0 unless the actor is itself part of
@@ -82,9 +82,14 @@ programs as a matter of routine.
   `ioport`, `pci_access`, `kexec`, `unsigned_module`, `kprobes`,
   `bpf_read_kernel`, `bpf_write_user`, `debugger_read`, `debugger_write`,
   `acpi_tables` or `mmiotrace`. These are the operations kernel lockdown
-  exists to forbid; one event is sent per process per kind.
-  `unsigned_module` means the kernel accepted a module without a valid
-  signature.
+  exists to forbid. `allowed` is false when the kernel refused, which
+  lockdown does for most of them; the attempt is still a fact about what
+  ran on the machine. One event is sent per process, kind and verdict, so a
+  process that is refused and later let through has two. Under lockdown,
+  ordinary tools that try and fall back, such as `dmidecode` reading
+  `/dev/mem`, show up as refused. `unsigned_module` means a module without
+  a valid signature was offered to the kernel; with `allowed` true, the
+  kernel accepted it.
 
 ## Heartbeats
 

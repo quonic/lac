@@ -286,7 +286,7 @@ check "an unsigned module is reported as tainting" \
 check "a module file that changed after loading is not hashed" \
 	wait_for "$(module dummy "\"$work/unsigned.ko\"" '"sha256":null,"hash_error":"changed"')"
 check "the kernel allowing an unsigned module is reported" \
-	wait_for '"kind":"kernel_access","access":"unsigned_module",.*"actor_comm":"insmod"}'
+	wait_for '"kind":"kernel_access","access":"unsigned_module","allowed":true,.*"actor_comm":"insmod"}'
 wait_for '"type":"kernel_state","tainted":[0-9]'
 tainted=$(grep '"type":"kernel_state"' "$events" | tail -n 1 | sed 's/.*"tainted":\([0-9]*\).*/\1/')
 if [ -n "$tainted" ] && [ $((tainted & unsigned_taint)) -ne 0 ]; then
@@ -306,7 +306,9 @@ rmmod nlmon
 
 # --- Kernel memory and other eBPF programs ---
 
-kernel_access() { echo "\"kind\":\"kernel_access\",\"access\":\"$1\",\"actor_tgid\":$2,"; }
+kernel_access() { # kernel_access <access> <actor> [<allowed>]
+	echo "\"kind\":\"kernel_access\",\"access\":\"$1\",\"allowed\":${3:-true},\"actor_tgid\":$2,"
+}
 (
 	exec 3</dev/mem
 	exec 4</dev/mem
@@ -833,6 +835,34 @@ else
 		not_ok "a recycled process id is not treated as the game"
 	fi
 	kill "$recycled"
+fi
+
+# --- Lockdown refusing a way into kernel memory ---
+
+# Raising lockdown cannot be undone, so this comes after everything that
+# needs it off. A process opens /dev/mem while it is allowed, then twice
+# more once it is not.
+if [ -w /sys/kernel/security/lockdown ]; then
+	(
+		exec 3</dev/mem
+		exec 3<&-
+		until [ -e "$work/locked" ]; do sleep 0.05; done
+		{ : 3</dev/mem; : 3</dev/mem; } 2>/dev/null
+		sleep 1
+	) &
+	locker=$!
+	wait_for "$(kernel_access dev_mem "$locker" true)" || not_ok "fixture: open /dev/mem before lockdown"
+	echo integrity >/sys/kernel/security/lockdown || not_ok "fixture: raise lockdown"
+	touch "$work/locked"
+	check "an attempt that lockdown refuses is reported as refused" \
+		wait_for "$(kernel_access dev_mem "$locker" false)"
+	wait "$locker"
+	check "a process refused again is reported once" \
+		[ "$(count "$(kernel_access dev_mem "$locker" false)")" -eq 1 ]
+	check "an allowed and a refused attempt by one process are two records" \
+		[ "$(count "$(kernel_access dev_mem "$locker" '[a-z]*')")" -eq 2 ]
+else
+	echo "skipped - lockdown refusing (the kernel has no lockdown LSM)"
 fi
 
 # Sequence numbers start at 0 and have no gaps when nothing was dropped.

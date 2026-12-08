@@ -69,9 +69,6 @@
   the game too, and is not reported.
 - User-space probes created through tracefs are not reported. Probes attached
   as an eBPF link show up only as the `bpf_prog` event of their program.
-- `kernel_access` covers what the kernel allowed. With lockdown on, the
-  kernel refuses most of these operations before LAC is asked, and a refused
-  attempt is not reported.
 - On kernels before 6.11, a module's file is compared by inode and size only,
   not by when it last changed.
 - A module whose path is longer than 255 bytes is reported without its path
