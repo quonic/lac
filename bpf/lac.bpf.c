@@ -41,6 +41,8 @@ extern void *bpf_rdonly_cast(const void *obj__ign, __u32 btf_id__k) __ksym;
 #define TMPFS_MAGIC     0x01021994
 #define HUGETLBFS_MAGIC 0x958458f6
 #define SB_KERNMOUNT    (1UL << 22)
+/* The filesystem of the kernel's anonymous files, where users make none. */
+#define ANON_INODE_FS_MAGIC 0x09041934
 
 /* At most one mapping event per process in this long; see exec_map_event. */
 #define MAP_EVENT_INTERVAL_NS 1000000000ULL
@@ -412,15 +414,21 @@ static __always_inline void *reserve_path_event(__u32 kind, __u32 size,
 	return header;
 }
 
-/* Sends an event from reserve_path_event, with `path_len` bytes of path. */
-static __always_inline void submit_path_event(void *ev, __u32 size, __s32 path_len,
+/*
+ * Sends an event from reserve_path_event, with `path_len` bytes of path, and
+ * says whether it was queued. One reserved in the ring buffer always is; one
+ * put together in this CPU's space is copied into the ring buffer here, and
+ * is dropped if the buffer is full.
+ */
+static __always_inline bool submit_path_event(void *ev, __u32 size, __s32 path_len,
 					      struct path_event_space *space)
 {
 	__s32 len = path_len;
+	bool queued;
 
 	if (!space) {
 		bpf_ringbuf_submit(ev, 0);
-		return;
+		return true;
 	}
 	/*
 	 * One bound at a time, each on the value that is used afterwards: the
@@ -432,9 +440,33 @@ static __always_inline void submit_path_event(void *ev, __u32 size, __s32 path_l
 	if (len > LAC_PATH_LEN)
 		len = LAC_PATH_LEN;
 	barrier_var(len);
-	if (bpf_ringbuf_output(&events, space->data, size + len, 0))
+	queued = bpf_ringbuf_output(&events, space->data, size + len, 0) == 0;
+	if (!queued)
 		count(LAC_COUNTER_DROPPED);
 	space->busy = 0;
+	return queued;
+}
+
+/*
+ * Whether `key` was reported already for the process that started at
+ * `start_ns`, in one of the maps of what is reported once per process.
+ */
+static __always_inline bool reported_before(void *map, const void *key, __u64 start_ns)
+{
+	__u64 *seen = bpf_map_lookup_elem(map, key);
+
+	return seen && *seen == start_ns;
+}
+
+/*
+ * Records that `key` was reported, once its event is queued and never
+ * before: an event that the full buffer dropped is then reported the next
+ * time the same thing happens, rather than never. Two programs can both find
+ * no record and both report; a duplicate is better than a lost report.
+ */
+static __always_inline void mark_reported(void *map, const void *key, const void *value)
+{
+	bpf_map_update_elem(map, key, value, BPF_ANY);
 }
 
 static __always_inline void fill_file_id(struct lac_file_id *id, struct inode *inode)
@@ -605,8 +637,12 @@ SEC("lsm/ptrace_access_check")
 int BPF_PROG(lac_ptrace_access_check, struct task_struct *child,
 	     unsigned int mode, int ret)
 {
+	bool once = !(mode & PTRACE_MODE_ATTACH);
 	struct path_event_space *space;
 	struct lac_access_event *ev;
+	struct read_seen now = {};
+	struct read_key key = {};
+	struct read_seen *seen;
 	__u64 target_session;
 
 	/* What lacd does to inspect a process is not reported, only counted. */
@@ -618,21 +654,15 @@ int BPF_PROG(lac_ptrace_access_check, struct task_struct *child,
 	if (!target_session)
 		return ret;
 
-	if (!(mode & PTRACE_MODE_ATTACH)) {
-		struct read_key key = {
-			.actor_tgid = bpf_get_current_pid_tgid() >> 32,
-			.target_tgid = child->tgid,
-		};
-		struct read_seen now = {
-			.actor_start_ns = bpf_get_current_task_btf()->group_leader->start_boottime,
-			.target_start_ns = child->group_leader->start_boottime,
-		};
-		struct read_seen *seen = bpf_map_lookup_elem(&reads_seen, &key);
-
+	if (once) {
+		key.actor_tgid = bpf_get_current_pid_tgid() >> 32;
+		key.target_tgid = child->tgid;
+		now.actor_start_ns = bpf_get_current_task_btf()->group_leader->start_boottime;
+		now.target_start_ns = child->group_leader->start_boottime;
+		seen = bpf_map_lookup_elem(&reads_seen, &key);
 		if (seen && seen->actor_start_ns == now.actor_start_ns &&
 		    seen->target_start_ns == now.target_start_ns)
 			return ret;
-		bpf_map_update_elem(&reads_seen, &key, &now, BPF_ANY);
 	}
 
 	ev = reserve_path_event(LAC_EVENT_ACCESS, sizeof(*ev), &space);
@@ -643,7 +673,8 @@ int BPF_PROG(lac_ptrace_access_check, struct task_struct *child,
 	ev->mode = mode;
 	ev->target_tgid = child->tgid;
 	fill_actor(&ev->actor, (char *)(ev + 1));
-	submit_path_event(ev, sizeof(*ev), ev->actor.exe_path_len, space);
+	if (submit_path_event(ev, sizeof(*ev), ev->actor.exe_path_len, space) && once)
+		mark_reported(&reads_seen, &key, &now);
 
 	return ret;
 }
@@ -674,7 +705,6 @@ static __always_inline void report_file_change(struct inode *inode,
 	if (seen && seen->start_ns == now.start_ns &&
 	    now.last_ns - seen->last_ns < FILE_CHANGE_INTERVAL_NS)
 		return;
-	bpf_map_update_elem(&file_changes_seen, &key, &now, BPF_ANY);
 
 	ev = reserve_path_event(LAC_EVENT_MAPPED_FILE_WRITE, sizeof(*ev), &space);
 	if (!ev)
@@ -685,7 +715,8 @@ static __always_inline void report_file_change(struct inode *inode,
 	ev->change = change;
 	ev->actor_session = session_of(task);
 	fill_actor(&ev->actor, (char *)(ev + 1));
-	submit_path_event(ev, sizeof(*ev), ev->actor.exe_path_len, space);
+	if (submit_path_event(ev, sizeof(*ev), ev->actor.exe_path_len, space))
+		mark_reported(&file_changes_seen, &key, &now);
 }
 
 /*
@@ -760,6 +791,7 @@ static __always_inline bool is_memory_backed(struct super_block *sb)
 static __always_inline void exec_map_event(__u32 flags, struct file *file,
 					   bool with_path)
 {
+	bool limited = flags & (LAC_MAP_ANONYMOUS | LAC_MAP_MPROTECT);
 	struct task_struct *task = bpf_get_current_task_btf();
 	struct lac_task *record = record_of(task);
 	struct path_event_space *space;
@@ -767,22 +799,27 @@ static __always_inline void exec_map_event(__u32 flags, struct file *file,
 	__u32 suppressed = 0;
 	struct inode *inode;
 	__u64 pid_tgid;
-	__u64 now;
+	__u64 now = 0;
 
 	if (!record)
 		return;
 	if (file)
 		mark_mapped_file(file->f_inode, record->session);
 
-	if (flags & (LAC_MAP_ANONYMOUS | LAC_MAP_MPROTECT)) {
+	/*
+	 * The interval starts, and the count of suppressed events is cleared,
+	 * only once the event is queued: if the buffer was full, the next
+	 * event is sent in its place, with the count, and lacd still looks at
+	 * the address space again. Threads that pass here together can each
+	 * send one; a duplicate is better than nothing.
+	 */
+	if (limited) {
 		now = bpf_ktime_get_boot_ns();
 		if (now - record->last_map_event_ns < MAP_EVENT_INTERVAL_NS) {
 			record->suppressed_map_events++;
 			return;
 		}
-		record->last_map_event_ns = now;
 		suppressed = record->suppressed_map_events;
-		record->suppressed_map_events = 0;
 	}
 
 	ev = reserve_path_event(LAC_EVENT_EXEC_MAP, sizeof(*ev), &space);
@@ -813,7 +850,10 @@ static __always_inline void exec_map_event(__u32 flags, struct file *file,
 						       LAC_PATH_LEN);
 	}
 	ev->flags = flags;
-	submit_path_event(ev, sizeof(*ev), ev->path_len, space);
+	if (submit_path_event(ev, sizeof(*ev), ev->path_len, space) && limited) {
+		record->last_map_event_ns = now;
+		record->suppressed_map_events = 0;
+	}
 }
 
 /* A new executable mapping: a library being loaded, or memory for new code. */
@@ -950,16 +990,13 @@ static __always_inline void connect_event(__u64 session, __u64 actor_session,
 	struct lac_connect_event *ev;
 	struct connect_key key = {};
 	__u64 start_ns;
-	__u64 *seen;
 
 	key.session = session;
 	key.tgid = bpf_get_current_pid_tgid() >> 32;
 	key.socket_type = socket_type;
 	start_ns = task->group_leader->start_boottime;
-	seen = bpf_map_lookup_elem(&connect_seen, &key);
-	if (seen && *seen == start_ns)
+	if (reported_before(&connect_seen, &key, start_ns))
 		return;
-	bpf_map_update_elem(&connect_seen, &key, &start_ns, BPF_ANY);
 
 	ev = reserve_path_event(LAC_EVENT_CONNECT, sizeof(*ev), &space);
 	if (!ev)
@@ -969,7 +1006,8 @@ static __always_inline void connect_event(__u64 session, __u64 actor_session,
 	ev->actor_session = actor_session;
 	ev->listener_tgid = listener_tgid;
 	ev->socket_type = socket_type;
-	submit_path_event(ev, sizeof(*ev), ev->actor.exe_path_len, space);
+	if (submit_path_event(ev, sizeof(*ev), ev->actor.exe_path_len, space))
+		mark_reported(&connect_seen, &key, &start_ns);
 }
 
 /*
@@ -1030,16 +1068,13 @@ static __always_inline void connect_out_event(__u64 session, __u64 listener_sess
 	struct lac_connect_out_event *ev;
 	struct path_event_space *space;
 	__u64 start_ns = 0;
-	__u64 *seen;
 
 	key.session = session;
 	key.listener_tgid = listener_tgid;
 	if (listener)
 		start_ns = listener->group_leader->start_boottime;
-	seen = bpf_map_lookup_elem(&connect_out_seen, &key);
-	if (seen && *seen == start_ns)
+	if (reported_before(&connect_out_seen, &key, start_ns))
 		return;
-	bpf_map_update_elem(&connect_out_seen, &key, &start_ns, BPF_ANY);
 
 	ev = reserve_path_event(LAC_EVENT_CONNECT_OUT, sizeof(*ev), &space);
 	if (!ev)
@@ -1058,7 +1093,8 @@ static __always_inline void connect_out_event(__u64 session, __u64 listener_sess
 	ev->listener_session = listener_session;
 	ev->socket_type = socket_type;
 	ev->pad = 0;
-	submit_path_event(ev, sizeof(*ev), ev->listener.exe_path_len, space);
+	if (submit_path_event(ev, sizeof(*ev), ev->listener.exe_path_len, space))
+		mark_reported(&connect_out_seen, &key, &start_ns);
 }
 
 /*
@@ -1235,10 +1271,13 @@ int BPF_PROG(lac_perf_event_alloc, struct perf_event *event, int ret)
 	struct task_struct *target = event->hw.target;
 	__u32 type = event->attr.type;
 	struct path_event_space *space;
+	struct perf_key seen_key = {};
 	struct lac_perf_event *ev;
 	struct lac_config *cfg;
 	__u64 target_session = 0;
 	__u32 target_tgid = 0;
+	__u64 start_ns = 0;
+	bool once = false;
 	__u32 flags;
 	__u32 key = 0;
 
@@ -1254,21 +1293,15 @@ int BPF_PROG(lac_perf_event_alloc, struct perf_event *event, int ret)
 	}
 	cfg = bpf_map_lookup_elem(&lac_config, &key);
 	if (!target_session && !(cfg && cfg->uprobe_type && cfg->uprobe_type == type)) {
-		struct task_struct *task = bpf_get_current_task_btf();
-		struct perf_key seen_key = {
-			.config = event->attr.config,
-			.type = type,
-			.tgid = bpf_get_current_pid_tgid() >> 32,
-		};
-		__u64 start_ns = task->group_leader->start_boottime;
-		__u64 *seen;
-
 		if (target || !sees_user_space(event, flags))
 			return ret;
-		seen = bpf_map_lookup_elem(&perf_seen, &seen_key);
-		if (seen && *seen == start_ns)
+		once = true;
+		seen_key.config = event->attr.config;
+		seen_key.type = type;
+		seen_key.tgid = bpf_get_current_pid_tgid() >> 32;
+		start_ns = bpf_get_current_task_btf()->group_leader->start_boottime;
+		if (reported_before(&perf_seen, &seen_key, start_ns))
 			return ret;
-		bpf_map_update_elem(&perf_seen, &seen_key, &start_ns, BPF_ANY);
 	}
 
 	ev = reserve_path_event(LAC_EVENT_PERF, sizeof(*ev), &space);
@@ -1285,7 +1318,8 @@ int BPF_PROG(lac_perf_event_alloc, struct perf_event *event, int ret)
 	ev->sample_type = event->attr.sample_type;
 	ev->flags = flags;
 	ev->pad = 0;
-	submit_path_event(ev, sizeof(*ev), ev->actor.exe_path_len, space);
+	if (submit_path_event(ev, sizeof(*ev), ev->actor.exe_path_len, space) && once)
+		mark_reported(&perf_seen, &seen_key, &start_ns);
 	return ret;
 }
 
@@ -1310,16 +1344,13 @@ int BPF_PROG(lac_uprobe_register, struct inode *inode, loff_t offset,
 	struct lac_uprobe_event *ev;
 	struct uprobe_key key = {};
 	__u64 start_ns;
-	__u64 *seen;
 
 	key.ino = inode->i_ino;
 	key.dev = inode->i_sb->s_dev;
 	key.tgid = bpf_get_current_pid_tgid() >> 32;
 	start_ns = task->group_leader->start_boottime;
-	seen = bpf_map_lookup_elem(&uprobes_seen, &key);
-	if (seen && *seen == start_ns)
+	if (reported_before(&uprobes_seen, &key, start_ns))
 		return 0;
-	bpf_map_update_elem(&uprobes_seen, &key, &start_ns, BPF_ANY);
 
 	/* No path follows: only an LSM program could read it. */
 	ev = reserve_event(LAC_EVENT_UPROBE, sizeof(*ev));
@@ -1332,6 +1363,7 @@ int BPF_PROG(lac_uprobe_register, struct inode *inode, loff_t offset,
 	ev->dev = key.dev;
 	ev->pad = 0;
 	bpf_ringbuf_submit(ev, 0);
+	mark_reported(&uprobes_seen, &key, &start_ns);
 	return 0;
 }
 
@@ -1578,7 +1610,6 @@ int BPF_PROG(lac_note_locked_down, enum lockdown_reason what, int ret)
 	struct module_actor *noted;
 	struct task_struct *task;
 	struct file *exe;
-	__u64 *seen;
 
 	key.access = kernel_access_of(what);
 	if (!key.access)
@@ -1588,8 +1619,7 @@ int BPF_PROG(lac_note_locked_down, enum lockdown_reason what, int ret)
 		return ret;
 	/* Most likely to be allowed, then; no need if that was reported. */
 	task = bpf_get_current_task_btf();
-	seen = bpf_map_lookup_elem(&kernel_access_seen, &key);
-	if (seen && *seen == task->group_leader->start_boottime)
+	if (reported_before(&kernel_access_seen, &key, task->group_leader->start_boottime))
 		return ret;
 
 	noted = bpf_task_storage_get(&kernel_access_actors, task, 0,
@@ -1635,7 +1665,6 @@ int BPF_PROG(lac_locked_down, enum lockdown_reason what, int ret)
 	struct module_actor *noted;
 	struct task_struct *task;
 	__u64 start_ns;
-	__u64 *seen;
 
 	key.access = kernel_access_of(what);
 	if (!key.access)
@@ -1649,10 +1678,8 @@ int BPF_PROG(lac_locked_down, enum lockdown_reason what, int ret)
 	/* Noted for this call only; it must not be taken for a later one. */
 	noted = bpf_task_storage_get(&kernel_access_actors, task, 0, 0);
 	start_ns = task->group_leader->start_boottime;
-	seen = bpf_map_lookup_elem(&kernel_access_seen, &key);
-	if (seen && *seen == start_ns)
+	if (reported_before(&kernel_access_seen, &key, start_ns))
 		goto out;
-	bpf_map_update_elem(&kernel_access_seen, &key, &start_ns, BPF_ANY);
 
 	ev = reserve_path_event(LAC_EVENT_KERNEL_ACCESS, sizeof(*ev), &space);
 	if (!ev)
@@ -1660,7 +1687,8 @@ int BPF_PROG(lac_locked_down, enum lockdown_reason what, int ret)
 	fill_kernel_access_actor(&ev->actor, noted, (char *)(ev + 1));
 	ev->access = key.access;
 	ev->refused = key.refused;
-	submit_path_event(ev, sizeof(*ev), ev->actor.exe_path_len, space);
+	if (submit_path_event(ev, sizeof(*ev), ev->actor.exe_path_len, space))
+		mark_reported(&kernel_access_seen, &key, &start_ns);
 out:
 	if (noted)
 		bpf_task_storage_delete(&kernel_access_actors, task);
@@ -1834,7 +1862,14 @@ int lac_dump_perf_events(struct bpf_iter__task_file *ctx)
 
 	if (!task || !file)
 		return 0;
-	/* A perf event is an anonymous file of that name. */
+	/*
+	 * A perf event is an anonymous file of that name. Anyone can give a
+	 * file of their own that name and hold it open, so the name counts
+	 * only on the filesystem of anonymous files, whose names the kernel
+	 * chooses; otherwise something else would be read as a perf event.
+	 */
+	if (file->f_inode->i_sb->s_magic != ANON_INODE_FS_MAGIC)
+		return 0;
 	dentry = file->f_path.dentry;
 	if (!dentry || dentry->d_name.len != sizeof(PERF_FILE_NAME) - 1)
 		return 0;

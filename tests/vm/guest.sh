@@ -373,6 +373,21 @@ fi
 "$build/poke" perf-cpu regs hold >"$work/holding.out" &
 holder=$!
 wait_for '^holding' "$work/holding.out" || not_ok "fixture: poke perf-cpu regs hold"
+# And files of a user's own that are named as perf events are, held open:
+# whatever they point to would be read as a perf event, and some of it looks
+# like one that sees into user space.
+setpriv --reuid 65534 --regid 65534 --clear-groups bash -c '
+	dir=$(mktemp -d /dev/shm/perf-names.XXXXXX) || exit 1
+	for i in $(seq 100); do
+		mkdir -p "$dir/$i/dir/[perf_event]" "$dir/$i/fifo" &&
+			: >"$dir/$i/[perf_event]" && mkfifo "$dir/$i/fifo/[perf_event]" || exit 1
+		exec {fd}<"$dir/$i/dir/[perf_event]" {fd}<"$dir/$i/[perf_event]" \
+			{fd}<>"$dir/$i/fifo/[perf_event]" || exit 1
+	done
+	echo holding
+	exec sleep 300' >"$work/names.out" &
+named=$!
+wait_for '^holding' "$work/names.out" || not_ok "fixture: files named as perf events"
 LAC_SOCKET=$socket "$build/lac" run -- sh -c 'echo $$ >"$1"' observed "$work/observed.pid"
 observed=$(sed -n 's/.*"type":"session","session":\([0-9]*\),"tgid":'"$(cat "$work/observed.pid")"',.*/\1/p' "$events")
 [ -n "$observed" ] || not_ok "fixture: lac run to see an event opened earlier"
@@ -381,7 +396,12 @@ check "an event on a whole CPU opened before a game started is listed for it" se
 check "and listed once although it is open on every CPU" [ "$(count "$existing_perf")" -eq 1 ]
 check "the listing says it was made" \
 	seen "\"type\":\"existing_perf_events\",\"session\":$observed,\"listed\":true,\"count\":1}"
-kill "$holder"
+if seen "\"type\":\"existing_perf\",.*\"actor_tgid\":$named,"; then
+	not_ok "a file that is only named as a perf event is not listed"
+else
+	ok "a file that is only named as a perf event is not listed"
+fi
+kill "$holder" "$named"
 if seen '"kind":"perf",.*"actor_comm":"lacd"}'; then
 	not_ok "lacd's own performance events are not reported"
 else
@@ -1924,6 +1944,61 @@ else
 fi
 [ -n "$hidden_lacd" ] && kill "$hidden_lacd"
 umount /sys/module/ipvlan /proc/modules 2>/dev/null
+
+# --- A report made once, dropped because the buffer was full ---
+
+# With a lacd of its own, stopped, a game fills the kernel side's buffer with
+# its processes starting and ending, and a process looks at it, which is
+# reported once for each pair of processes. That report is dropped. Once
+# lacd reads again, the same process looking again is reported.
+full=$work/full.jsonl
+"${as_service[@]}" "$build/lacd" --socket "$(dirname "$socket")/full.sock" --heartbeat 1 \
+	>"$full" 2>"$work/full.err" &
+full_lacd=$!
+wait_for '"type":"ready"' "$full" || not_ok "fixture: lacd for a full buffer"
+LAC_SOCKET=$(dirname "$socket")/full.sock "$lac" run -- sh -c '
+	echo $$ >"$1"
+	until [ -e "$2" ]; do sleep 0.05; done
+	"$3/poke" forks 30000
+	: >"$4"
+	exec sleep 300' flooder "$work/flooder.pid" "$work/flood" "$build" "$work/flooded" &
+flooder_run=$!
+wait_for . "$work/flooder.pid" || not_ok "fixture: a game to fill the buffer"
+flooder=$(cat "$work/flooder.pid")
+kill -STOP "$full_lacd"
+: >"$work/flood"
+for _ in $(seq 600); do
+	[ -e "$work/flooded" ] && break
+	sleep 0.1
+done
+bash -c '
+	[ -e "/proc/$1/exe" ]
+	: >"$2"
+	until [ -e "$3" ]; do sleep 0.05; done
+	[ -e "/proc/$1/exe" ]
+	: >"$4"
+	sleep 1' looker "$flooder" "$work/looked" "$work/look-again" "$work/looked-again" &
+looker=$!
+for _ in $(seq 40); do
+	[ -e "$work/looked" ] && break
+	sleep 0.1
+done
+kill -CONT "$full_lacd"
+# Access that is reported every time, to know when lacd has read what was
+# in the buffer; while it is still full, that is dropped as well.
+for _ in $(seq 20); do
+	"$build/poke" vmread "$flooder" || not_ok "fixture: poke vmread on the game filling the buffer"
+	wait_for "\"access\":\"attach\",.*\"target_tgid\":$flooder,.*\"actor_comm\":\"poke\"}" "$full" && break
+done
+looked="\"access\":\"read\",.*\"target_tgid\":$flooder,\"actor_session\":0,\"actor_tgid\":$looker,"
+if wait_for '"type":"heartbeat",.*"dropped":[1-9]' "$full" && ! grep -q -- "$looked" "$full"; then
+	: >"$work/look-again"
+	check "a report made once that was dropped is made the next time" wait_for "$looked" "$full"
+else
+	not_ok "test setup: a report made once dropped while the buffer is full"
+fi
+kill "$looker" "$flooder" "$full_lacd" 2>/dev/null
+wait "$flooder_run" "$full_lacd" 2>/dev/null
 
 # --- Lockdown refusing a way into kernel memory ---
 
