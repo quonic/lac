@@ -7,6 +7,8 @@ package main
 // is spoken to is in tpm/; what a quote does and does not show is described
 // in evidence/attestation.odin.
 
+import "core:fmt"
+import "core:os"
 import "core:strings"
 
 import "../evidence"
@@ -18,6 +20,35 @@ ATTESTATION_INTERVAL :: 1000 * MILLISECOND
 Tpm :: struct {
 	using device: tpm.Tpm,
 	next_allowed: i64, // in now_ns() time
+}
+
+// The endorsement hierarchy's password, which the TPM wants for making EKs
+// and for activation with a low-range one, if the machine's owner set one.
+// They give it to lacd as a systemd credential (LoadCredential= in the
+// unit), so it is read once, at start, from the directory systemd puts
+// credentials in. One newline at the end is not part of it. It is never
+// printed.
+CREDENTIAL_ENDORSEMENT_AUTH :: "endorsement-auth"
+
+// The longest password a TPM takes: the size of its largest digest.
+MAX_TPM_PASSWORD :: 64
+
+read_endorsement_auth :: proc() -> []u8 {
+	directory := os.get_env("CREDENTIALS_DIRECTORY", context.temp_allocator)
+	if directory == "" {
+		return nil
+	}
+	path := strings.concatenate({directory, "/", CREDENTIAL_ENDORSEMENT_AUTH}, context.temp_allocator)
+	data, err := os.read_entire_file(path, context.allocator)
+	if err != nil {
+		return nil
+	}
+	password := strings.trim_suffix(strings.trim_suffix(string(data), "\n"), "\r")
+	if len(password) > MAX_TPM_PASSWORD {
+		fmt.eprintln("lacd: the endorsement-auth credential is longer than a TPM password can be; not using it")
+		return nil
+	}
+	return transmute([]u8)password
 }
 
 // The reply to "attest <nonce>".
@@ -80,6 +111,8 @@ activation_reply :: proc(d: ^Daemon, argument: string) -> string {
 	case .None:
 	case .Unknown_Ek:
 		return "error unknown ek"
+	case .Auth_Required:
+		return "error endorsement auth required"
 	case .Refused:
 		return "error refused"
 	case .Failed:

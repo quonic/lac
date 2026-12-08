@@ -47,6 +47,13 @@ ProtectHostname=yes
 DevicePolicy=closed
 DeviceAllow=/dev/tpmrm0 rw
 
+# The TPM's endorsement hierarchy's password, for a machine whose owner set
+# one; see docs/installing.md. systemd does not start the unit at all if the
+# file named here is missing, so it is the owner who adds this line, with
+# "systemctl edit lacd", in one of these forms:
+#LoadCredential=endorsement-auth:/etc/lac/endorsement-auth
+#LoadCredentialEncrypted=endorsement-auth:/etc/lac/endorsement-auth.cred
+
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 RestrictNamespaces=yes

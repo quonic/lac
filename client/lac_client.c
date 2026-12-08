@@ -47,6 +47,7 @@ static const struct {
 	{ "no event log", ENOENT },
 	{ "unknown ek", ENOKEY },
 	{ "refused", EKEYREJECTED },
+	{ "endorsement auth required", EACCES },
 };
 
 /*

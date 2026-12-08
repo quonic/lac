@@ -201,6 +201,7 @@ main :: proc() {
 	// Making the TPM's keys can take seconds on a real TPM, an RSA EK most
 	// of all. Better now, while no game is waiting, than at the first
 	// request for an attestation.
+	d.tpm.endorsement_auth = read_endorsement_auth()
 	tpm.open(&d.tpm.device)
 
 	// The platform record states the taint flags and lockdown mode as they

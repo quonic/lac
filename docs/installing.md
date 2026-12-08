@@ -51,6 +51,53 @@ journalctl -u lacd -o cat
 
 What those records mean is in [records.md](records.md).
 
+## A TPM whose endorsement hierarchy has a password
+
+The TPM makes its endorsement keys (EKs), which show that it is a real TPM,
+under its endorsement hierarchy, and a low-range EK (`L-1`, `L-2`) answers an
+[activation](verifying.md#activation) only for someone who knows that
+hierarchy's password. It is empty unless the machine's owner set one (with
+`tpm2_changeauth -c e`, or a tool that took ownership of the TPM). If they
+did, lacd makes no EK except one kept in the TPM at the TCG's handles
+(`0x81010001`, `0x81010002`), which tpm2-tools and Windows often leave
+there, and answers `activate` with `error endorsement auth required`.
+
+The owner can give lacd the password as a systemd credential. The file holds
+the password as `tpm2_changeauth` was given it; a newline at the end is not
+part of it.
+
+```sh
+sudo install -d -m 0700 /etc/lac
+sudo sh -c 'umask 077; cat >/etc/lac/endorsement-auth'   # type it, then Ctrl-D
+sudo systemctl edit lacd
+```
+
+and in the editor, under `[Service]`:
+
+```ini
+LoadCredential=endorsement-auth:/etc/lac/endorsement-auth
+```
+
+Or encrypted, so that the file is of no use away from this machine:
+
+```sh
+sudo systemd-creds encrypt --name=endorsement-auth /etc/lac/endorsement-auth /etc/lac/endorsement-auth.cred
+sudo rm /etc/lac/endorsement-auth
+```
+
+with `LoadCredentialEncrypted=endorsement-auth:/etc/lac/endorsement-auth.cred`
+instead. Then `sudo systemctl restart lacd`. The line is not in the unit
+already because systemd does not start a unit whose credential file is
+missing. lacd reads the password once, when it starts, from
+`$CREDENTIALS_DIRECTORY/endorsement-auth`, and never prints it; it is in
+lacd's memory, where root can read it, as root could the file. If the
+password changes or is cleared, change or remove the credential to match.
+`lac-hwcheck --endorsement-auth <file>` takes the same file.
+
+If the owner hierarchy has a password too, lacd makes its signing key (the
+AK) under the null hierarchy, which no password locks; see
+[verifying.md](verifying.md#activation) for what that changes.
+
 ## Running it by hand
 
 Without the service, the daemon is started by hand, as root. It listens on
@@ -61,7 +108,9 @@ lacd [--socket <path>] [--heartbeat <seconds>]
 ```
 
 `--heartbeat` sets how often lacd checks on itself and prints a heartbeat;
-the default is 10 seconds. `lacd --platform` prints only the
+the default is 10 seconds. The endorsement hierarchy's password, where there
+is one, is read from the file `endorsement-auth` in the directory the
+environment variable `CREDENTIALS_DIRECTORY` names, as under systemd. `lacd --platform` prints only the
 [platform record](records.md#the-platform-record) and needs no privileges.
 
 ## SELinux

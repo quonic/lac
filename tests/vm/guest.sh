@@ -653,6 +653,110 @@ if [ -e /dev/tpmrm0 ]; then
 			eval '[ $status -ne 0 ] && [ "$(grep -c "^not ok" "$work/hwcheck.out")" -eq 1 ] &&
 				grep -q "^not ok - the EK certificate chains to a TPM maker" "$work/hwcheck.out"'
 	fi
+
+	# --- The TPM's hierarchies with passwords ---
+	if command -v tpm2_changeauth >/dev/null; then
+		# lacd_with <name> [<credentials directory>]: another lacd, on a
+		# socket of its own, as a machine's owner would run it.
+		lacd_with() {
+			env ${2:+CREDENTIALS_DIRECTORY="$2"} "${as_service[@]}" "$build/lacd" --socket "$work/$1.sock" \
+				>"$work/$1.out" 2>"$work/$1.err" &
+			other_lacd=$!
+			for _ in $(seq 150); do
+				grep -q '"type":"ready"' "$work/$1.out" 2>/dev/null && break
+				sleep 0.1
+			done
+			other_key=$(sed -n 's/.*"type":"key","alg":"ed25519","key":"\([0-9a-f]*\)".*/\1/p' "$work/$1.out")
+		}
+		# other <name> <request...>: has that lacd answer, into $work/<name>.reply.
+		other() {
+			local name=$1
+			shift
+			LAC_SOCKET=$work/$name.sock "$build/lac" run -- "$build/lac" "$@" \
+				>"$work/$name.reply" 2>"$work/$name.reply.err"
+		}
+		other_attests() { # other_attests <name>: its attestation verifies
+			local nonce
+			nonce=$(new_nonce)
+			other "$1" attest "$nonce" &&
+				attested --nonce "$nonce" --key "$other_key" <"$work/$1.reply" &&
+				cp "$work/$1.reply" "$work/$1.attestation"
+		}
+		other_ek() { # other_ek <name> <template>: the EK's public area in its attestation
+			sed -n "s/.*\"template\":\"$2\",\"nv_index\":\"[0-9a-f]*\",\"public\":\"\([0-9a-f]*\)\".*/\1/p" \
+				"$work/$1.attestation"
+		}
+		stop_other() { kill "$other_lacd" 2>/dev/null; wait "$other_lacd" 2>/dev/null; }
+
+		# An EK kept in the TPM, where tpm2-tools and Windows leave it.
+		tpm2_createek -c 0x81010001 -G rsa -u "$work/persistent-ek.pub" >/dev/null 2>&1 ||
+			not_ok "fixture: tpm2_createek -c 0x81010001"
+		persistent=$(tail -c +3 "$work/persistent-ek.pub" | od -An -tx1 | tr -d ' \n')
+		tpm2_changeauth -c e endorsement-secret || not_ok "fixture: tpm2_changeauth -c e"
+
+		lacd_with endorsement
+		check "with an endorsement password, the TPM still vouches for lacd's key" other_attests endorsement
+		check "and the attestation carries the EK kept in the TPM" \
+			[ -n "$persistent" ] && [ "$(other_ek endorsement L-1)" = "$persistent" ]
+		check "and not EKs that the password is wanted for" [ -z "$(other_ek endorsement L-2)" ]
+		if [ -n "$ek_roots" ]; then
+			check "and the kept EK's certificate" \
+				eval 'attested --nonce "$(field nonce "$work/endorsement.attestation")" --key "$other_key" \
+					--ek-roots "$ek_roots" <"$work/endorsement.attestation" &&
+					grep -q "\"ek\":{\"verified\":true,\"template\":\"L-1\"" "$work/verdict"'
+		fi
+		other_ak=$(field ak "$work/endorsement.attestation")
+		"$build/lac-verify" challenge --ak "$other_ak" --ek "$persistent" >"$work/challenge"
+		sleep 1.1
+		other endorsement activate "$(field challenge "$work/challenge")"
+		check "lacd says activation wants the endorsement password ($(cat "$work/endorsement.reply.err"))" \
+			grep -q "^lac: endorsement auth required" "$work/endorsement.reply.err"
+		stop_other
+		"$build/lac-hwcheck" >"$work/hwcheck.out" 2>&1
+		check "lac-hwcheck says so too" grep -q "endorsement auth required" "$work/hwcheck.out"
+
+		# The machine's owner gives lacd the password.
+		mkdir -m 0700 "$work/credentials"
+		echo endorsement-secret >"$work/credentials/endorsement-auth"
+		lacd_with credential "$work/credentials"
+		check "with the endorsement password given, the TPM vouches for lacd's key" other_attests credential
+		other_ak=$(field ak "$work/credential.attestation")
+		for template in L-1 L-2 H-3; do
+			public=$(other_ek credential $template)
+			if [ -z "$public" ]; then
+				[ "$template" = H-3 ] && [ -z "$ek_roots" ] && continue
+				not_ok "with the endorsement password given, lacd makes the $template EK"
+				continue
+			fi
+			"$build/lac-verify" challenge --ak "$other_ak" --ek "$public" >"$work/challenge"
+			answer=$(field answer "$work/challenge")
+			sleep 1.1
+			other credential activate "$(field challenge "$work/challenge")"
+			check "with the endorsement password given, the TPM answers a challenge for its $template EK" \
+				"$build/lac-verify" activation --answer "$answer" <"$work/credential.reply"
+		done
+		stop_other
+		"$build/lac-hwcheck" --endorsement-auth "$work/credentials/endorsement-auth" >"$work/hwcheck.out" 2>&1
+		check "lac-hwcheck takes the password too" \
+			eval '! grep -q "endorsement auth required" "$work/hwcheck.out" &&
+				grep -q "^ok - the TPM answers a challenge made for its L-2 EK" "$work/hwcheck.out"'
+
+		# An owner password as well: no hierarchy is left that lacd may
+		# make its signing key under but the null one.
+		tpm2_changeauth -c o owner-secret || not_ok "fixture: tpm2_changeauth -c o"
+		lacd_with owner
+		check "with owner and endorsement passwords, the TPM still vouches for lacd's key" other_attests owner
+		stop_other
+		"$build/lac-hwcheck" >"$work/hwcheck.out" 2>&1
+		check "and its signing key is under the null hierarchy" grep -q "made under the null hierarchy" "$work/hwcheck.out"
+
+		tpm2_evictcontrol -C o -P owner-secret -c 0x81010001 >/dev/null 2>&1 ||
+			not_ok "fixture: tpm2_evictcontrol -c 0x81010001"
+		tpm2_changeauth -c o -p owner-secret && tpm2_changeauth -c e -p endorsement-secret ||
+			not_ok "fixture: clearing the hierarchy passwords"
+	else
+		echo "skipped - TPM hierarchies with passwords (needs tpm2-tools)"
+	fi
 else
 	echo "skipped - TPM attestation (the guest has no TPM; install swtpm)"
 fi
