@@ -34,7 +34,10 @@
   working; whoever controls the kernel can make everything agree.
   Heartbeats are in every report, so a receiver can see them stop, but only
   if it looks.
-- A `mismatch` takes two heartbeats to be reported, so 20 seconds by default.
+- The lists are compared at each heartbeat, and again a second after one
+  finds something new. A disagreement is reported up to one interval and a
+  second after it starts, 11 seconds by default, and one that lasts less
+  than an interval can go unnoticed.
 - lacd's signing key is in its memory. Root on the machine can read it there;
   doing so is an access to session 1 and is reported, by a lacd that is still
   honest.

@@ -125,8 +125,14 @@ the kernel side sees:
 | `module` | `not_in_sysfs` | The other way round |
 | `module` | `loaded_but_unlisted` | LAC saw the module loaded and never removed, and neither lists it |
 
-The lists cannot be read at one instant, so a disagreement is only reported
-once it has been found at two heartbeats in a row. Each one is reported once.
+lacd compares the lists before each heartbeat. They cannot be read at one
+instant, and a process or module that starts or ends meanwhile is in one
+and not the other, so a disagreement is only reported once it has been found
+twice in a row. When a comparison finds something new, lacd compares again a
+second later instead of waiting for the next heartbeat, so a disagreement
+that lasts is reported within one heartbeat interval and a second of
+starting. A finding made only once is not reported, nor counted anywhere.
+Each one is reported once.
 
 ## What lacd looks at
 

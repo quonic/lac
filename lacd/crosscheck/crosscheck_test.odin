@@ -90,3 +90,64 @@ only_findings_made_twice_persist :: proc(t: ^testing.T) {
 		testing.expect_value(t, found[0], Module_Mismatch{"b", .Not_In_Sysfs})
 	}
 }
+
+@(test)
+only_findings_not_made_before_are_new :: proc(t: ^testing.T) {
+	previous := []Task{{40, 500}}
+
+	testing.expect(t, !any_new(previous, []Task{}))
+	testing.expect(t, !any_new(previous, []Task{{40, 500}}))
+	testing.expect(t, any_new(previous, []Task{{40, 500}, {41, 600}}))
+	testing.expect(t, any_new([]Task{}, []Task{{41, 600}}))
+}
+
+@(test)
+a_new_finding_is_checked_again_soon :: proc(t: ^testing.T) {
+	SECOND :: i64(1_000_000_000)
+	testing.expect_value(t, recheck_due(5 * SECOND, 15 * SECOND, true), 6 * SECOND)
+	testing.expect_value(t, recheck_due(5 * SECOND, 15 * SECOND, false), 0)
+	// Not if the heartbeat comes as soon.
+	testing.expect_value(t, recheck_due(5 * SECOND, 6 * SECOND, true), 0)
+	testing.expect_value(t, recheck_due(5 * SECOND, 5 * SECOND + SECOND / 2, true), 0)
+}
+
+// Runs lacd's schedule of comparisons, a heartbeat every `interval` and
+// rechecks as recheck_due says, over a module that drops out of one list at
+// `hidden_at`, and returns when the disagreement is first reported.
+reported_at :: proc(interval, hidden_at: i64) -> i64 {
+	heartbeat_due: i64 = 0
+	recheck: i64 = 0
+	previous: []Module_Mismatch
+	for now: i64 = 0; now < 10 * interval; {
+		if now >= heartbeat_due {
+			heartbeat_due = now + interval
+		}
+		sysfs := []string{"dummy"} if now < hidden_at else []string{}
+		found := module_mismatches([]string{"dummy"}, sysfs, nil, context.temp_allocator)
+		if len(persisting(previous, found, context.temp_allocator)) > 0 {
+			return now
+		}
+		recheck = recheck_due(now, heartbeat_due, any_new(previous, found))
+		previous = found
+		now = heartbeat_due if recheck == 0 else min(recheck, heartbeat_due)
+	}
+	return -1
+}
+
+@(test)
+a_lasting_disagreement_is_reported_within_one_interval_and_the_delay :: proc(t: ^testing.T) {
+	SECOND :: i64(1_000_000_000)
+	for interval in ([]i64{2 * SECOND, 10 * SECOND, 60 * SECOND}) {
+		for hidden_at := i64(1); hidden_at < 3 * interval; hidden_at += interval / 7 {
+			at := reported_at(interval, hidden_at)
+			testing.expectf(t, at >= hidden_at, "reported at %d, before it was hidden at %d", at, hidden_at)
+			testing.expectf(
+				t, at - hidden_at <= interval + RECHECK_DELAY,
+				"interval %d: hidden at %d, reported at %d", interval, hidden_at, at,
+			)
+		}
+	}
+	// With a heartbeat no longer than the delay, it is the heartbeat that
+	// checks again.
+	testing.expect(t, reported_at(SECOND, SECOND / 2) - SECOND / 2 <= 2 * SECOND)
+}
