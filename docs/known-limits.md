@@ -88,8 +88,9 @@
 - `kernel_access` covers what the kernel allowed. With lockdown on, the
   kernel refuses most of these operations before LAC is asked, and a refused
   attempt is not reported.
-- A module whose path is longer than 255 bytes is reported without its path
-  and is not hashed.
+- A module whose path is longer than 4095 bytes is reported without its path
+  and is not hashed (`"hash_error":"path-too-long"`). So is the program of
+  an `actor` that has exited, if its path is that long.
 - `iommu` says what the kernel set up. A device can claim to be something
   else, and firmware can let a device reach memory before the kernel sets up
   the IOMMU; neither shows here.

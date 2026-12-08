@@ -24,6 +24,11 @@
  *
  *   poke initmod <module> [<decoy>]
  *
+ * Loading one from a file, as it is named, where insmod would first make
+ * the name absolute:
+ *
+ *   poke finitmod <module>
+ *
  * Joining a game's own server from outside, as a program does that has the
  * server reach into the game for it. It connects twice, to show that a
  * process is reported once:
@@ -227,6 +232,18 @@ static int do_mapwrite(const char *path)
 	return 0;
 }
 
+static int do_finitmod(const char *module)
+{
+	int fd = open(module, O_RDONLY | O_CLOEXEC);
+
+	if (fd < 0 || syscall(SYS_finit_module, fd, "", 0) < 0) {
+		perror(module);
+		return 1;
+	}
+	close(fd);
+	return 0;
+}
+
 static int do_idle(const char *socket_path)
 {
 	struct sockaddr_un addr = { .sun_family = AF_UNIX };
@@ -278,12 +295,15 @@ int main(int argc, char **argv)
 		return do_uprobe(argv[2]);
 	if ((argc == 3 || argc == 4) && !strcmp(argv[1], "initmod"))
 		return do_initmod(argv[2], argc == 4 ? argv[3] : NULL);
+	if (argc == 3 && !strcmp(argv[1], "finitmod"))
+		return do_finitmod(argv[2]);
 	linger = argc == 4 && !strcmp(argv[3], "linger");
 	if ((argc != 3 && !linger) || (pid = atoi(argv[2])) <= 0) {
 		fprintf(stderr, "usage: poke vmread|procmem|ptrace|perf|watch <pid> [linger]\n"
 				"       poke uprobe <file>\n"
 				"       poke mapwrite <file>\n"
 				"       poke initmod <module> [<decoy>]\n"
+				"       poke finitmod <module>\n"
 				"       poke connect <socket>\n"
 				"       poke idle <socket>\n");
 		return 2;

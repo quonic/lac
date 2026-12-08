@@ -34,6 +34,7 @@ HASH_NOT_A_FILE :: "not a regular file"
 HASH_TOO_LARGE :: "too large"
 HASH_MEMORY_BACKED :: "memory-backed" // lacd does not read memory, so it does not read these
 HASH_CHANGED :: "changed" // not, or no longer, the file that was used
+HASH_PATH_TOO_LONG :: "path-too-long" // the kernel side could not write down the path
 
 // Returns the SHA-256 of the file `path` leads to, in hex, or the reason
 // there is none. Callers pass /proc links that the kernel resolves to the

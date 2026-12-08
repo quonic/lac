@@ -10,6 +10,7 @@ import "core:fmt"
 import "core:os"
 import "core:strconv"
 import "core:strings"
+import "core:sys/linux"
 
 // How often lacd looks whether the kernel's taint flags or lockdown mode
 // changed.
@@ -84,6 +85,10 @@ on_module_free_event :: proc(d: ^Daemon, ev: ^Module_Free_Event) {
 // the kernel side records which file it was and when it last changed, and
 // only a file that still matches is hashed.
 hash_module_file :: proc(d: ^Daemon, ev: ^Module_Event, path: string) -> (digest: string, problem: string) {
+	// d_path can make paths longer than PATH_MAX, which do not fit.
+	if ev.path_len == -i32(linux.Errno.ENAMETOOLONG) {
+		return "", HASH_PATH_TOO_LONG
+	}
 	identity := File_Identity {
 		ino        = ev.file_ino,
 		size       = ev.file_size,
