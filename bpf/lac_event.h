@@ -109,11 +109,19 @@ struct lac_access_event {
 #define LAC_MAP_ANONYMOUS 0x1 /* not backed by a file */
 #define LAC_MAP_WRITABLE  0x2 /* writable and executable at once */
 #define LAC_MAP_MPROTECT  0x4 /* an existing mapping changed protection */
+#define LAC_MAP_DELETED   0x8 /* the file has no name left in any directory */
+#define LAC_MAP_MEMORY    0x10 /* the file never existed outside memory */
 
 /*
  * A registered process is about to gain executable memory, or make
- * executable memory writable. This says that the address space changed, not
- * what it now holds: lacd follows up with lac_dump_exec_vmas.
+ * executable memory writable. This says that the address space changed:
+ * lacd follows up with lac_dump_exec_vmas.
+ *
+ * For a file it also says which file, followed by the file's path as the
+ * process saw it, path_len bytes including the NUL, as for an actor's
+ * program. A mapping that is gone before lacd looks is reported from this.
+ * After an mprotect there is no path (-EOPNOTSUPP): the kernel does not let
+ * that hook read it on every kernel LAC supports.
  */
 struct lac_map_event {
 	struct lac_event_header header;
@@ -123,6 +131,11 @@ struct lac_map_event {
 	__u32 flags;
 	/* Events of this process left out since the last one that was sent. */
 	__u32 suppressed;
+	/* All 0 without a file. */
+	struct lac_file_id file;
+	/* 0 without a file, or a negative errno. */
+	__s32 path_len;
+	__u32 pad;
 };
 
 enum lac_process_change {
@@ -317,7 +330,7 @@ _Static_assert(sizeof(struct lac_bpf_prog_event) == 128, "lac_bpf_prog_event lay
 _Static_assert(sizeof(struct lac_kernel_access_event) == 112, "lac_kernel_access_event layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_perf_event) == 144, "lac_perf_event layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_access_event) == 128, "lac_access_event layout changed; update lacd/kernel.odin");
-_Static_assert(sizeof(struct lac_map_event) == 48, "lac_map_event layout changed; update lacd/kernel.odin");
+_Static_assert(sizeof(struct lac_map_event) == 88, "lac_map_event layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_process_event) == 48, "lac_process_event layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_connect_event) == 128, "lac_connect_event layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_module_free_event) == 160, "lac_module_free_event layout changed; update lacd/kernel.odin");

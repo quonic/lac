@@ -13,7 +13,7 @@ service. A game's [reports](verifying.md#reports) carry the same records.
 | `session` | lacd started, or a game registered | `session`, `tgid`, `uid`, `role` (`lacd` or `game`) |
 | `event` | The kernel side saw something | `seq`, `kind`, and the fields of that kind |
 | `actor` | A process first did something from the list below | `exe`, `sha256`, `ancestors` |
-| `mapping` | A file is newly mapped as executable in a game process | `path`, `sha256`, `deleted`, `memory_backed` |
+| `mapping` | A file is newly mapped as executable in a game process | `path`, `sha256`, `deleted`, `memory_backed`, `unmapped` |
 | `anon_exec` | A game process's executable memory without a file changed | `regions`, `bytes`, `writable_regions` |
 | `module` | After a `module_load` event | `name`, `path`, `sha256` |
 | `kernel_state` | The taint flags, the lockdown mode or the IOMMU groups changed | `tainted`, `lockdown`, `iommu` |
@@ -59,6 +59,17 @@ mapped; `suppressed` counts the ones left out. After each one, lacd asks the
 kernel for the process's executable mappings and prints `mapping` and
 `anon_exec` records for what is new, and it looks once more after the limit
 has run out.
+
+An `exec_map` for a file also tells lacd which file it was and its path, as
+the process saw it. A file that is no longer mapped when lacd looks, about
+50 ms later, or whose process has exited by then, still gets a `mapping`
+record, with `"unmapped":true`; `deleted`, `memory_backed` and `writable`
+are then as they were when it was mapped. Its hash is of the file at that
+path, and only if it is still the file that was mapped, as for module files;
+otherwise `hash_error` is `gone` or `changed`. After an `mprotect` the event
+has no path, and such a record has `"path":null` and
+`"hash_error":"unreadable"`. Mappings that lacd found in the kernel's list
+have `"unmapped":false`.
 
 ## Events about the kernel
 

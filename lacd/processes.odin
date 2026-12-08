@@ -3,9 +3,11 @@ package main
 
 // What lacd knows about the processes of registered games: which files each
 // has mapped as executable, and how much executable memory it has that no
-// file backs. The kernel's events only say that a process changed its address
-// space; the facts come from asking the kernel for the process's mappings
-// afterwards (see lac_dump_exec_vmas in bpf/lac.bpf.c).
+// file backs. The kernel's events say that a process changed its address
+// space, and which file it mapped; the facts come from asking the kernel for
+// the process's mappings afterwards (see lac_dump_exec_vmas in
+// bpf/lac.bpf.c). A file that is no longer mapped by then is reported from
+// what its event said.
 
 import "core:fmt"
 import "core:strings"
@@ -17,16 +19,39 @@ File_Id :: struct {
 	ino: u64,
 }
 
+// A file as named and numbered where the process sees it. On overlayfs the
+// kernel's list names the file underneath, on another device, while the
+// event about mapping it names the overlay's.
+Seen_File :: struct {
+	ino:  u64,
+	path: string,
+}
+
 Anon_Summary :: struct {
 	regions:          int,
 	writable_regions: int,
 	bytes:            u64,
 }
 
+// A file mapping as its event described it, kept until the next snapshot.
+Recorded_Mapping :: struct {
+	file:  File_Identity,
+	path:  string,
+	flags: Map_Flags,
+}
+
+// A process that maps more files than this between two snapshots is
+// covered by the snapshot alone for the rest.
+MAX_RECORDED_MAPPINGS :: 1024
+
 Process :: struct {
 	session:          u64,
 	// Files already reported as mapped executable in this process.
 	files:            map[File_Id]struct{},
+	// The same files by inode number and path, with the path owned here.
+	seen:             map[Seen_File]struct{},
+	// Files that events said were mapped since the last snapshot.
+	recorded:         [dynamic]Recorded_Mapping,
 	anon:             Anon_Summary,
 	snapshot_pending: bool,
 	snapshot_due:     i64, // in now_ns() time
@@ -59,6 +84,10 @@ track_process :: proc(d: ^Daemon, tgid: u32, session: u64) -> ^Process {
 
 forget_process :: proc(d: ^Daemon, tgid: u32) {
 	if p, ok := d.processes[tgid]; ok {
+		clear_recorded(p)
+		delete(p.recorded)
+		clear_seen(p)
+		delete(p.seen)
 		delete(p.files)
 		free(p)
 		delete_key(&d.processes, tgid)
@@ -117,15 +146,24 @@ on_process_event :: proc(d: ^Daemon, ev: ^Process_Event) {
 			for id in parent.files {
 				child.files[id] = {}
 			}
+			for f in parent.seen {
+				child.seen[{f.ino, strings.clone(f.path)}] = {}
+			}
 			child.anon = parent.anon
 		}
 	case .Exec:
-		// Everything it had mapped is gone.
+		// Everything it had mapped is gone. What events recorded is kept
+		// for the next snapshot: the new program is mapped before this
+		// event, and the next snapshot lists it.
 		p := track_process(d, ev.tgid, ev.session)
 		clear(&p.files)
+		clear_seen(p)
 		p.anon = {}
 		schedule_snapshot(d, p, false)
 	case .Exit:
+		if p, ok := d.processes[ev.tgid]; ok && p.session == ev.session {
+			report_unlisted(d, ev.tgid, p)
+		}
 		forget_process(d, ev.tgid)
 		close_log_if_over(d, ev.session)
 	}
@@ -138,6 +176,9 @@ snapshot :: proc(d: ^Daemon, tgid: u32, p: ^Process) {
 		tid = tgid,
 	}
 	data, _ := read_iterator(d.vma_iterator, &info)
+	// What the kernel lists is reported from there; what events said was
+	// mapped and is no longer listed, after it.
+	defer report_unlisted(d, tgid, p)
 	// A live process has at least its own program mapped; nothing at all
 	// means it is gone.
 	if len(data) < size_of(Vma_Record) {
@@ -160,7 +201,10 @@ snapshot :: proc(d: ^Daemon, tgid: u32, p: ^Process) {
 			continue
 		}
 		p.files[id] = {}
-		report_mapping(d, tgid, p.session, record)
+		path := report_mapping(d, tgid, p.session, record)
+		if path != "" {
+			p.seen[{record.ino, strings.clone(path)}] = {}
+		}
 	}
 
 	if anon != p.anon {
@@ -173,7 +217,9 @@ snapshot :: proc(d: ^Daemon, tgid: u32, p: ^Process) {
 	}
 }
 
-report_mapping :: proc(d: ^Daemon, tgid: u32, session: u64, record: ^Vma_Record) {
+// Returns the path it reported, which lasts until the temporary allocator is
+// next emptied.
+report_mapping :: proc(d: ^Daemon, tgid: u32, session: u64, record: ^Vma_Record) -> string {
 	// The kernel resolves this link to the mapped file itself, whatever has
 	// happened to its name since, and names it as the process sees it.
 	link := fmt.ctprintf("/proc/%d/map_files/%x-%x", tgid, record.start, record.end)
@@ -189,20 +235,84 @@ report_mapping :: proc(d: ^Daemon, tgid: u32, session: u64, record: ^Vma_Record)
 	} else {
 		digest, problem = hash_file(d, link)
 	}
+	emit_mapping(
+		d, tgid, session, path, File_Id{record.dev, record.ino},
+		.Deleted in record.flags, .Memory in record.flags, .Writable in record.flags, false,
+		digest, problem,
+	)
+	return path
+}
 
+emit_mapping :: proc(
+	d: ^Daemon, tgid: u32, session: u64, path: string, id: File_Id,
+	deleted, memory_backed, writable, unmapped: bool, digest, problem: string,
+) {
 	b := strings.builder_make(context.temp_allocator)
 	fmt.sbprintf(&b, `{{"type":"mapping","session":%d,"tgid":%d,"path":`, session, tgid)
 	write_json_string_or_null(&b, path)
-	fmt.sbprintf(&b, `,"dev":%d,"ino":%d,"deleted":`, record.dev, record.ino)
-	write_json_bool(&b, .Deleted in record.flags)
+	fmt.sbprintf(&b, `,"dev":%d,"ino":%d,"deleted":`, id.dev, id.ino)
+	write_json_bool(&b, deleted)
 	strings.write_string(&b, `,"memory_backed":`)
-	write_json_bool(&b, .Memory in record.flags)
+	write_json_bool(&b, memory_backed)
 	strings.write_string(&b, `,"writable":`)
-	write_json_bool(&b, .Writable in record.flags)
+	write_json_bool(&b, writable)
+	strings.write_string(&b, `,"unmapped":`)
+	write_json_bool(&b, unmapped)
 	strings.write_byte(&b, ',')
 	write_json_digest(&b, digest, problem)
 	strings.write_byte(&b, '}')
 	emit(d, session, strings.to_string(b))
+}
+
+record_mapped_file :: proc(p: ^Process, ev: ^Map_Event, path: string) {
+	if len(p.recorded) >= MAX_RECORDED_MAPPINGS {
+		return
+	}
+	append(&p.recorded, Recorded_Mapping{file = ev.file, path = strings.clone(path), flags = ev.flags})
+}
+
+clear_seen :: proc(p: ^Process) {
+	for f in p.seen {
+		delete(f.path)
+	}
+	clear(&p.seen)
+}
+
+clear_recorded :: proc(p: ^Process) {
+	for r in p.recorded {
+		delete(r.path)
+	}
+	clear(&p.recorded)
+}
+
+// Reports the files that events said were mapped and that have not been
+// reported, because the mapping was gone before lacd looked. They are found
+// by the path in the event, and hashed only if the file there is still the
+// one that was mapped.
+report_unlisted :: proc(d: ^Daemon, tgid: u32, p: ^Process) {
+	defer clear_recorded(p)
+	for &r in p.recorded {
+		id := File_Id{r.file.dev, r.file.ino}
+		deleted := .Deleted in r.flags
+		memory := .Memory in r.flags
+		path := strings.trim_suffix(r.path, " (deleted)") if deleted else r.path
+		seen := Seen_File{r.file.ino, path}
+		if id in p.files || seen in p.seen {
+			continue
+		}
+		p.files[id] = {}
+		digest, problem: string
+		if memory {
+			problem = HASH_MEMORY_BACKED
+		} else {
+			digest, problem = hash_recorded_file(d, tgid, r.path, &r.file)
+		}
+		emit_mapping(
+			d, tgid, p.session, path, id,
+			deleted, memory, .Writable in r.flags, true,
+			digest, problem,
+		)
+	}
 }
 
 // Runs one of the kernel side's iterator programs and returns everything it

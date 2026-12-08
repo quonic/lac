@@ -28,7 +28,8 @@ handle_event :: proc "c" (ctx: rawptr, data: rawptr, size: c.size_t) -> c.int {
 		}
 	case .Exec_Map:
 		if size >= size_of(Map_Event) {
-			on_map_event(d, (^Map_Event)(data))
+			ev := (^Map_Event)(data)
+			on_map_event(d, ev, event_path(data, size, size_of(ev^), ev.path_len))
 		}
 	case .Process:
 		if size >= size_of(Process_Event) {
@@ -134,7 +135,7 @@ finish_with_actor :: proc(d: ^Daemon, session: u64, b: ^strings.Builder, actor: 
 	emit(d, session, strings.to_string(b^))
 }
 
-on_map_event :: proc(d: ^Daemon, ev: ^Map_Event) {
+on_map_event :: proc(d: ^Daemon, ev: ^Map_Event, path: string) {
 	emitf(
 		d, ev.session,
 		`{{"type":"event","seq":%d,"ts_boot_ns":%d,"kind":"exec_map","session":%d,"tgid":%d,"pid":%d,` +
@@ -146,7 +147,11 @@ on_map_event :: proc(d: ^Daemon, ev: ^Map_Event) {
 
 	// Only events that the kernel rate-limits can have hidden others.
 	rate_limited := ev.flags & {.Anonymous, .Mprotect} != {}
-	schedule_snapshot(d, track_process(d, ev.tgid, ev.session), rate_limited)
+	p := track_process(d, ev.tgid, ev.session)
+	if .Anonymous not_in ev.flags {
+		record_mapped_file(p, ev, path)
+	}
+	schedule_snapshot(d, p, rate_limited)
 }
 
 print_process_event :: proc(d: ^Daemon, ev: ^Process_Event) {
