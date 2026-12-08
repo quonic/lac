@@ -15,7 +15,7 @@ service. A game's [reports](verifying.md#reports) carry the same records.
 | `session` | lacd started, or a game registered | `session`, `tgid`, `uid`, `role` (`lacd` or `game`) |
 | `event` | The kernel side saw something | `seq`, `kind`, and the fields of that kind |
 | `actor` | A process first did something from the list below | `exe`, `sha256`, `ancestors` |
-| `mapping` | A file is newly mapped as executable in a game process | `path`, `sha256`, `deleted`, `memory_backed` |
+| `mapping` | A file is newly mapped as executable in a game process | `path`, `sha256`, `deleted`, `memory_backed`, `unmapped` |
 | `anon_exec` | A game process's executable memory without a file changed | `regions`, `bytes`, `writable_regions` |
 | `module` | After a `module_load` event | `name`, `path`, `sha256` |
 | `kernel_state` | The taint flags, the lockdown mode or the IOMMU groups changed | `tainted`, `lockdown`, `iommu` |
@@ -37,6 +37,7 @@ dropped. Their `kind` is one of:
 | `bpf_prog` | An eBPF program was loaded | `prog_type`, `attach_type`, `name`, `actor_*` |
 | `kernel_access` | A process opened a way into kernel or physical memory | `access`, `actor_*` |
 | `connect` | A process from outside a session connected to a unix socket that a process of the session listens on | `session`, `listener_tgid`, `actor_session`, `actor_*` |
+| `mapped_file_write` | A file that a process of the session mapped executable is being changed | `session`, `change`, `dev`, `ino`, `size`, `actor_session`, `actor_*` |
 
 In an `access_check`, `actor_session` is 0 unless the actor is itself part of
 a registered game; when it equals `session`, the game is touching its own
@@ -51,8 +52,24 @@ session can ask Wine's server to read and write the game's memory, and what
 LAC then sees is the server, which belongs to the game, doing so.
 
 An `actor` record follows the first attach-level `access_check` by a process,
-and its first `perf`, `module_load`, `bpf_prog`, `kernel_access` or `connect`
-event.
+and its first `perf`, `module_load`, `bpf_prog`, `kernel_access`, `connect`
+or `mapped_file_write` event.
+
+A file mapping shares the file's pages, so a write to a library that a game
+has mapped changes the code the game runs. A `mapped_file_write` says so,
+and goes only to the sessions that mapped the file. `change` is `open`
+(opened for writing), `write` (`write`, `pwrite`, `io_uring`, `splice`,
+`copy_file_range` or `fallocate`), `truncate`, `shared_mapping` (mapped
+writable and shared, after which writes need no system call), or
+`shared_mapping_before` (such a mapping already existed when the session
+mapped the file; the actor is then the session's own process). `dev`, `ino`
+and `size` are the file's before the change. Each process is reported once
+per file and kind of change, and again a second after its last report if it
+goes on. About 50 ms after each one, lacd hashes the file again in every
+process of those sessions that has it mapped, and prints a new `mapping`
+record if the hash changed. Replacing the file, by writing a new one and
+renaming it over the old, changes nothing that is mapped and is not
+reported.
 
 ## Order
 
@@ -71,6 +88,17 @@ mapped; `suppressed` counts the ones left out. After each one, lacd asks the
 kernel for the process's executable mappings and prints `mapping` and
 `anon_exec` records for what is new, and it looks once more after the limit
 has run out.
+
+An `exec_map` for a file also tells lacd which file it was and its path, as
+the process saw it. A file that is no longer mapped when lacd looks, about
+50 ms later, or whose process has exited by then, still gets a `mapping`
+record, with `"unmapped":true`; `deleted`, `memory_backed` and `writable`
+are then as they were when it was mapped. Its hash is of the file at that
+path, and only if it is still the file that was mapped, as for module files;
+otherwise `hash_error` is `gone` or `changed`. After an `mprotect` the event
+has no path, and such a record has `"path":null` and
+`"hash_error":"unreadable"`. Mappings that lacd found in the kernel's list
+have `"unmapped":false`.
 
 ## Events about the kernel
 
@@ -102,7 +130,7 @@ programs as a matter of routine.
 
 ```json
 {"type":"heartbeat","count":6,"uptime_ns":5072843346,"last_seq":42,"dropped":0,
- "hooks_checked":5,"hooks_silent":[],"links_checked":15,"links_lost":[],
+ "hooks_checked":5,"hooks_silent":[],"links_checked":21,"links_lost":[],
  "processes_checked":true,"modules_checked":true,"mismatches":0}
 ```
 
@@ -118,7 +146,7 @@ programs as a matter of routine.
 
 Before each heartbeat lacd does something harmless that must reach a hook,
 such as mapping a page nothing can use, and asks the kernel side whether its
-program ran. Five of the fifteen hooks can be set off this way:
+program ran. Five of the twenty-one hooks can be set off this way:
 `ptrace_access_check`, `mmap_file`, `file_mprotect`, `perf_event_alloc` and
 `bpf_prog_load`. The rest would need a process to be started or a module to
 be loaded, and are only covered by `links_lost`.
@@ -166,14 +194,19 @@ Nothing below reads the memory of a process.
 - **Not hashed:** files that only ever existed in memory (`memfd`, shared
   anonymous memory) and modules loaded from memory, since reading them would
   be reading memory; anything that is not an ordinary file; files over 4 GiB;
-  files that change while they are being read. The record then has
+  files that change while they are being read; module files whose path is
+  longer than 4095 bytes (`path-too-long`). The record then has
   `"sha256":null` and a `hash_error` saying which. Files are read one at a
   time; if 512 are already waiting when another is due, that one is not read,
   and its `hash_error` is `busy`.
 
-An `actor` whose process had already exited has `"exe":null` and
-`"hash_error":"gone"`. The kernel side recorded its parent at the time, so
-`ancestors` is still filled in.
+The kernel side records the program of an `actor` too: its path, as the
+actor saw it, and which file it was. If the process has exited, or runs
+another program, by the time lacd looks, lacd hashes the file at that path
+only if it is still the same one, unchanged, as for module files; `exe` is
+then that path, and the record has `"hash_error":"gone"` or `"changed"` if
+the file was deleted or replaced. The kernel side recorded the actor's parent
+as well, so `ancestors` is still filled in.
 
 ## Modules loaded before lacd
 

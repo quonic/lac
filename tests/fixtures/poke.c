@@ -24,11 +24,21 @@
  *
  *   poke initmod <module> [<decoy>]
  *
+ * Loading one from a file, as it is named, where insmod would first make
+ * the name absolute:
+ *
+ *   poke finitmod <module>
+ *
  * Joining a game's own server from outside, as a program does that has the
  * server reach into the game for it. It connects twice, to show that a
  * process is reported once:
  *
  *   poke connect <socket>
+ *
+ * Changing a file through a writable shared mapping, which needs no
+ * system call for the write itself:
+ *
+ *   poke mapwrite <file>
  *
  * It can also stand in for a process trying to keep games from registering:
  *
@@ -208,6 +218,39 @@ static int do_initmod(const char *module, const char *decoy)
 	return 0;
 }
 
+static int do_mapwrite(const char *path)
+{
+	char *page;
+	int fd = open(path, O_RDWR | O_CLOEXEC);
+
+	if (fd < 0) {
+		perror(path);
+		return 1;
+	}
+	page = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (page == MAP_FAILED) {
+		perror("mmap");
+		return 1;
+	}
+	page[16] ^= 0xff;
+	msync(page, 4096, MS_SYNC);
+	munmap(page, 4096);
+	close(fd);
+	return 0;
+}
+
+static int do_finitmod(const char *module)
+{
+	int fd = open(module, O_RDONLY | O_CLOEXEC);
+
+	if (fd < 0 || syscall(SYS_finit_module, fd, "", 0) < 0) {
+		perror(module);
+		return 1;
+	}
+	close(fd);
+	return 0;
+}
+
 static int do_idle(const char *socket_path)
 {
 	struct sockaddr_un addr = { .sun_family = AF_UNIX };
@@ -294,15 +337,21 @@ int main(int argc, char **argv)
 		return do_mapexec(argv[2]);
 	if (argc == 3 && !strcmp(argv[1], "forks"))
 		return do_forks(atoi(argv[2]));
+	if (argc == 3 && !strcmp(argv[1], "mapwrite"))
+		return do_mapwrite(argv[2]);
 	if (argc == 3 && !strcmp(argv[1], "uprobe"))
 		return do_uprobe(argv[2]);
 	if ((argc == 3 || argc == 4) && !strcmp(argv[1], "initmod"))
 		return do_initmod(argv[2], argc == 4 ? argv[3] : NULL);
+	if (argc == 3 && !strcmp(argv[1], "finitmod"))
+		return do_finitmod(argv[2]);
 	linger = argc == 4 && !strcmp(argv[3], "linger");
 	if ((argc != 3 && !linger) || (pid = atoi(argv[2])) <= 0) {
 		fprintf(stderr, "usage: poke vmread|procmem|ptrace|perf|watch <pid> [linger]\n"
 				"       poke uprobe <file>\n"
+				"       poke mapwrite <file>\n"
 				"       poke initmod <module> [<decoy>]\n"
+				"       poke finitmod <module>\n"
 				"       poke connect <socket>\n"
 				"       poke idle <socket>\n"
 				"       poke mapexec <file>\n"

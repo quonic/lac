@@ -29,15 +29,6 @@ File_Version :: struct {
 	ctime_nsec: u32,
 }
 
-// What the kernel side saw of a file at the moment the kernel used it.
-File_Identity :: struct {
-	ino:        u64,
-	size:       u64,
-	// Both 0 if the kernel side could not tell.
-	ctime_sec:  i64,
-	ctime_nsec: u32,
-}
-
 MAX_CACHED_DIGESTS :: 8192
 HASH_BUFFER_SIZE :: 1 << 20
 
@@ -58,6 +49,7 @@ HASH_MEMORY_BACKED :: "memory-backed" // lacd does not read memory, so it does n
 HASH_CHANGED :: "changed" // not, or no longer, the file that was used
 HASH_BUSY :: "busy" // too many files were already waiting to be hashed
 HASH_NO_FILE :: "no file" // lacd knows of no file this came from
+HASH_PATH_TOO_LONG :: "path-too-long" // the kernel side could not write down the path
 
 // What it takes to name a file's digest: the digest, or the reason there is
 // none, or a file still to be read.
@@ -100,8 +92,11 @@ Digest_Record :: struct {
 	text:      strings.Builder,
 	blanks:    [dynamic]Blank,
 	missing:   int,
-	// Called once the record is emitted, if set.
+	// Called once the record is done with, emitted or not, if set.
 	emitted:   proc(d: ^Daemon),
+	// For a `mapping` record whose digest was still to be worked out: what
+	// it is about (see settle_mapping in processes.odin).
+	mapping:   Maybe(Mapping_Note),
 }
 
 // Where in a record's text a digest goes, and what it turned out to be.
@@ -178,13 +173,12 @@ look_at_file :: proc(d: ^Daemon, path: cstring, expected: ^File_Identity = nil, 
 	return {pending = true, file = handle, version = version, build_id = build_id}
 }
 
+// The device is not compared: what the kernel side reads from the
+// superblock is not always what stat reports, on btrfs for one.
 @(private = "file")
 matches :: proc(st: ^linux.Statx, expected: ^File_Identity) -> bool {
-	if u64(st.ino) != expected.ino || st.size != expected.size {
-		return false
-	}
-	timed := expected.ctime_sec != 0 || expected.ctime_nsec != 0
-	return !timed || (st.ctime.sec == expected.ctime_sec && st.ctime.nsec == expected.ctime_nsec)
+	return u64(st.ino) == expected.ino && st.size == expected.size &&
+		st.ctime.sec == expected.ctime_sec && st.ctime.nsec == expected.ctime_nsec
 }
 
 // Lets go of a request that will not be used.
@@ -257,26 +251,33 @@ finish_record :: proc(d: ^Daemon, r: ^Digest_Record) {
 	if r.missing > 0 {
 		return
 	}
-	text := string(r.text.buf[:])
-	b := strings.builder_make(context.temp_allocator)
-	at := 0
-	for &blank in r.blanks {
-		strings.write_string(&b, text[at:blank.offset])
-		write_json_digest(&b, blank.digest, blank.problem)
-		if blank.compare {
-			strings.write_string(&b, `,"build_id_matches":`)
-			loaded, has_loaded := blank.loaded.?
-			found, has_found := blank.found.?
-			if has_loaded && has_found {
-				write_json_bool(&b, string(loaded.bytes[:loaded.len]) == string(found.bytes[:found.len]))
-			} else {
-				strings.write_string(&b, "null")
-			}
-		}
-		at = blank.offset
+	print := true
+	if note, ok := &r.mapping.?; ok {
+		print = settle_mapping(d, note, r.blanks[0].digest)
+		delete(note.previous)
 	}
-	strings.write_string(&b, text[at:])
-	emit(d, r.session, strings.to_string(b), r.retention)
+	if print {
+		text := string(r.text.buf[:])
+		b := strings.builder_make(context.temp_allocator)
+		at := 0
+		for &blank in r.blanks {
+			strings.write_string(&b, text[at:blank.offset])
+			write_json_digest(&b, blank.digest, blank.problem)
+			if blank.compare {
+				strings.write_string(&b, `,"build_id_matches":`)
+				loaded, has_loaded := blank.loaded.?
+				found, has_found := blank.found.?
+				if has_loaded && has_found {
+					write_json_bool(&b, string(loaded.bytes[:loaded.len]) == string(found.bytes[:found.len]))
+				} else {
+					strings.write_string(&b, "null")
+				}
+			}
+			at = blank.offset
+		}
+		strings.write_string(&b, text[at:])
+		emit(d, r.session, strings.to_string(b), r.retention)
+	}
 	emitted := r.emitted
 
 	for blank in r.blanks {
@@ -408,4 +409,31 @@ read_build_id :: proc(fd: linux.Fd, size: int) -> Maybe(buildid.Id) {
 		return id
 	}
 	return nil
+}
+
+// Looks at the file a process `tgid` used, from the path the kernel side
+// recorded as that process saw it, as look_at_file does; it is read only if
+// it is still the file `expected` describes. The process is tried first,
+// which matters if it runs in a container; if it is gone, the path is tried
+// as lacd sees it.
+look_at_recorded_file :: proc(d: ^Daemon, tgid: u32, path: string, expected: ^File_Identity) -> (request: Hash_Request) {
+	if path == "" {
+		return {problem = HASH_UNREADABLE}
+	}
+	// The kernel marks the path of a file that no longer has a name.
+	if strings.has_suffix(path, " (deleted)") {
+		return {problem = HASH_GONE}
+	}
+	request = look_at_file(d, fmt.ctprintf("/proc/%d/root%s", tgid, path), expected)
+	if no_digest_yet(request) {
+		request = look_at_file(d, fmt.ctprintf("%s", path), expected)
+	}
+	return
+}
+
+// Whether a file that gave `request` might yet be found another way: it was
+// not there, could not be read, or was not the one expected.
+no_digest_yet :: proc(request: Hash_Request) -> bool {
+	return !request.pending && request.digest == "" &&
+		request.problem != HASH_NOT_A_FILE && request.problem != HASH_TOO_LARGE
 }

@@ -74,7 +74,7 @@ reported() {
 
 # Three copies of one library, so that each way of loading it is a file of
 # its own with the same known hash.
-for name in libpreload.so libplugin.so libvanishing.so; do
+for name in libpreload.so libplugin.so libvanishing.so libbrief.so libbriefdeleted.so libbriefchanged.so libkept.so; do
 	cp "$build/libinject.so" "$work/$name"
 done
 inject_hash=$(sha256 "$build/libinject.so")
@@ -126,6 +126,7 @@ fi
 
 LD_PRELOAD=$work/libpreload.so "$build/game" "$socket" \
 	"$work/libplugin.so" "$work/libvanishing.so" "$work/device" \
+	"$work/libbrief.so" "$work/libbriefdeleted.so" "$work/libbriefchanged.so" "$work/libkept.so" \
 	>"$work/game.out" 2>"$work/game.err" &
 game=$!
 sleep 300 &
@@ -151,7 +152,7 @@ check "lacd's own program is reported with its hash" \
 	wait_for "\"type\":\"mapping\",\"session\":1,\"tgid\":$lacd,\"path\":\"[^\"]*/lacd\",.*\"sha256\":\"$(sha256 "$build/lacd")\""
 check "lacd prints heartbeats" wait_for '"type":"heartbeat","count":3,'
 check "a heartbeat says that the hooks and the lists were checked" \
-	seen '"type":"heartbeat",.*"hooks_checked":5,"hooks_silent":\[\],"links_checked":1[0-9],"links_lost":\[\],"processes_checked":true,"modules_checked":true,"mismatches":0}'
+	seen '"type":"heartbeat",.*"hooks_checked":5,"hooks_silent":\[\],"links_checked":2[0-9],"links_lost":\[\],"processes_checked":true,"modules_checked":true,"mismatches":0}'
 
 # --- Access from other processes ---
 
@@ -199,8 +200,20 @@ kill -STOP "$lacd"
 vanished=$!
 wait "$vanished"
 kill -CONT "$lacd"
-check "an actor that already exited is still reported, with its parent" \
-	wait_for "\"type\":\"actor\",\"tgid\":$vanished,.*\"exe\":null,\"sha256\":null,\"hash_error\":\"gone\",\"ancestors\":\[{\"tgid\":$$,\"exe\":\"[^\"]*/bash\""
+check "an actor that already exited is still reported, with its program and parent" \
+	wait_for "\"type\":\"actor\",\"tgid\":$vanished,.*\"exe\":\"[^\"]*/poke\",\"sha256\":\"$(sha256 "$build/poke")\",\"ancestors\":\[{\"tgid\":$$,\"exe\":\"[^\"]*/bash\""
+
+# One whose program is replaced by another file before lacd looks.
+cp "$build/poke" "$work/replaced"
+kill -STOP "$lacd"
+"$work/replaced" vmread "$pid" &
+replaced=$!
+wait "$replaced"
+cp "$build/game" "$work/replacement"
+mv "$work/replacement" "$work/replaced"
+kill -CONT "$lacd"
+check "an actor whose program was replaced afterwards is not hashed" \
+	wait_for "\"type\":\"actor\",\"tgid\":$replaced,.*\"exe\":\"$work/replaced\",\"sha256\":null,\"hash_error\":\"changed\","
 
 # --- Executable memory in the game ---
 
@@ -219,6 +232,14 @@ check "a file that exists only in memory is reported and not read" \
 	wait_for "$(mapping "$pid" memfd:lac-test "\"memory_backed\":true,.*\"sha256\":null,\"hash_error\":\"memory-backed\"")"
 check "a mapped device is reported and not opened" \
 	wait_for "$(mapping "$pid" /device "\"sha256\":null,\"hash_error\":\"not a regular file\"")"
+check "a file mapped and unmapped before lacd looks is reported with its hash" \
+	wait_for "$(mapping "$pid" /libbrief.so "\"unmapped\":true,\"sha256\":\"$inject_hash\"")"
+check "a file still mapped when lacd looks is reported once" \
+	[ "$(count "$(mapping "$pid" /libplugin.so "")")" -eq 1 ]
+check "a briefly mapped file that was deleted afterwards is not hashed" \
+	wait_for "$(mapping "$pid" /libbriefdeleted.so "\"unmapped\":true,\"sha256\":null,\"hash_error\":\"gone\"")"
+check "a briefly mapped file that changed afterwards is not hashed" \
+	wait_for "$(mapping "$pid" /libbriefchanged.so "\"unmapped\":true,\"sha256\":null,\"hash_error\":\"changed\"")"
 check "memory made executable after writing is reported" \
 	wait_for "\"kind\":\"exec_map\",\"session\":$session,\"tgid\":$pid,.*\"via\":\"mprotect\",\"anonymous\":true,\"writable\":false"
 check "executable memory without a file is counted" \
@@ -227,6 +248,40 @@ check "a change hidden by the rate limit is found afterwards" \
 	wait_for "\"type\":\"anon_exec\",\"session\":$session,\"tgid\":$pid,\"regions\":2,\"bytes\":8192,\"writable_regions\":1"
 check "the program a child switched to is reported" \
 	wait_for "$(mapping "$execed" "" "\"sha256\":\"$(sha256 "$(command -v sleep)")\"")"
+
+# --- Changes to a file the game has mapped executable ---
+
+kept=$work/libkept.so
+check "a library kept mapped is reported" \
+	wait_for "$(mapping "$pid" /libkept.so "\"unmapped\":false,\"sha256\":\"$inject_hash\"")"
+kept_ino=$(stat -c %i "$kept")
+file_write() { # file_write <change> <writer's name>
+	echo "\"kind\":\"mapped_file_write\",\"session\":$session,\"change\":\"$1\",\"dev\":[0-9]*,\"ino\":$kept_ino,.*\"actor_comm\":\"$2\"}"
+}
+rehashed() { wait_for "$(mapping "$pid" /libkept.so "\"sha256\":\"$(sha256 "$kept")\"")"; }
+
+printf 'x' | dd of="$kept" oflag=append conv=notrunc status=none
+check "opening a mapped library for writing is reported" wait_for "$(file_write open dd)"
+check "writing to a mapped library is reported with the writer" wait_for "$(file_write write dd)"
+check "lacd hashes a mapped library again after a write" rehashed
+fallocate -l 65536 "$kept"
+check "fallocate on a mapped library is reported" wait_for "$(file_write write fallocate)"
+check "lacd hashes it again after fallocate" rehashed
+truncate -s 32768 "$kept"
+check "truncating a mapped library is reported" wait_for "$(file_write truncate truncate)"
+"$build/poke" mapwrite "$kept" || not_ok "fixture: poke mapwrite"
+check "a writable shared mapping of a mapped library is reported" \
+	wait_for "$(file_write shared_mapping poke)"
+check "lacd hashes it again after a write through a mapping" rehashed
+# What a package manager does: write a new file and rename it over the old.
+cp "$build/libinject.so" "$work/libkept.new"
+mv "$work/libkept.new" "$kept"
+sleep 0.3
+if seen "\"kind\":\"mapped_file_write\",.*\"actor_comm\":\"\(cp\|mv\)\"}"; then
+	not_ok "replacing a mapped library by rename is not reported"
+else
+	ok "replacing a mapped library by rename is not reported"
+fi
 
 # Its threads are named lacd-hash and lacd-tpm.
 if seen '"kind":"access_check".*"actor_comm":"lacd'; then
@@ -270,8 +325,17 @@ module_load() { # module_load <name> <taints> <from file> <path, quoted, or null
 module() { # module <name> <path, quoted, or null> <rest of the record>
 	echo "\"type\":\"module\",\"name\":\"$1\",\"path\":$2,$3"
 }
-xz -dc "$modules/dummy.ko.xz" >"$work/dummy.ko"
-xz -dc "$modules/nlmon.ko.xz" >"$work/nlmon.ko"
+# Distributions compress modules with xz or zstd.
+module_file() { ls "$modules/$1.ko"* | head -n 1; }
+decompress() {
+	case $1 in
+	*.xz) xz -dc "$1" ;;
+	*.zst) zstd -dcq "$1" ;;
+	*) cat "$1" ;;
+	esac
+}
+decompress "$(module_file dummy)" >"$work/dummy.ko"
+decompress "$(module_file nlmon)" >"$work/nlmon.ko"
 # Without the marker at its very end, the kernel does not take a module as
 # signed.
 head -c -28 "$work/dummy.ko" >"$work/unsigned.ko"
@@ -286,11 +350,12 @@ rmmod dummy
 check "a module being removed is reported" \
 	wait_for '"kind":"module_free","name":"dummy",.*"actor_comm":"rmmod"}'
 
-insmod "$modules/ifb.ko.xz" || not_ok "fixture: insmod ifb.ko.xz"
+ifb=$(module_file ifb)
+insmod "$ifb" || not_ok "fixture: insmod $ifb"
 check "a compressed module is reported with the file as it is on disk" \
-	wait_for "$(module_load ifb 0 true "\"$modules/ifb.ko.xz\"" insmod)"
+	wait_for "$(module_load ifb 0 true "\"$ifb\"" insmod)"
 check "a compressed module's file is hashed" \
-	wait_for "$(module ifb "\"$modules/ifb.ko.xz\"" "\"sha256\":\"$(sha256 "$modules/ifb.ko.xz")\"")"
+	wait_for "$(module ifb "\"$ifb\"" "\"sha256\":\"$(sha256 "$ifb")\"")"
 rmmod ifb
 
 # An unsigned module, whose file changes before lacd gets to look at it.
@@ -313,6 +378,45 @@ else
 	not_ok "a change in the kernel's taint flags is reported (tainted=${tainted:-none})"
 fi
 rmmod dummy
+
+# One rewritten in place, keeping its inode and size.
+cp "$work/dummy.ko" "$work/rewritten.ko"
+kill -STOP "$lacd"
+insmod "$work/rewritten.ko" || not_ok "fixture: insmod rewritten.ko"
+# Later than the copy by more than the kernel's clock tick for file times.
+sleep 0.1
+printf 'X' | dd of="$work/rewritten.ko" bs=1 seek=64 conv=notrunc status=none
+kill -CONT "$lacd"
+check "a module file rewritten in place after loading is not hashed" \
+	wait_for "$(module dummy "\"$work/rewritten.ko\"" '"sha256":null,"hash_error":"changed"')"
+rmmod dummy
+
+# From a path longer than 255 bytes.
+long=$work/$(printf 'a%.0s' {1..100})/$(printf 'b%.0s' {1..100})/$(printf 'c%.0s' {1..100})
+mkdir -p "$long"
+cp "$work/dummy.ko" "$long/dummy.ko"
+insmod "$long/dummy.ko" || not_ok "fixture: insmod from a long path"
+check "a module from a path longer than 255 bytes is reported with its path" \
+	wait_for "$(module_load dummy 0 true "\"$long/dummy.ko\"" insmod)"
+check "a module file at a path longer than 255 bytes is hashed" \
+	wait_for "$(module dummy "\"$long/dummy.ko\"" "\"sha256\":\"$(sha256 "$work/dummy.ko")\"")"
+rmmod dummy
+
+# From a path longer than PATH_MAX, which is reached one directory at a time.
+poke=$(realpath "$build/poke")
+(
+	mkdir "$work/deep" && cd "$work/deep" || exit 1
+	for _ in $(seq 17); do
+		mkdir "$(printf 'd%.0s' {1..250})" && cd "$(printf 'd%.0s' {1..250})" || exit 1
+	done
+	cp "$work/dummy.ko" dummy.ko && "$poke" finitmod dummy.ko
+) || not_ok "fixture: poke finitmod from a path longer than PATH_MAX"
+check "a module from a path longer than PATH_MAX is reported without it" \
+	wait_for "$(module_load dummy 0 true null poke)"
+check "a module file whose path is too long says so" \
+	wait_for "$(module dummy null '"sha256":null,"hash_error":"path-too-long"')"
+rmmod dummy
+rm -rf "$work/deep"
 
 # From memory, after offering the kernel a file that is not the module.
 "$build/poke" initmod "$work/nlmon.ko" "$work/decoy" || not_ok "fixture: poke initmod"
