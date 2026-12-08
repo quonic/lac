@@ -729,6 +729,9 @@ if [ -e /dev/tpmrm0 ]; then
 		grep -q "\"$register\":\"$kernel\"" "$work/verdict" || same=0
 	done
 	check "the attested register values are the ones the kernel shows" [ "$same" -eq 1 ]
+	check "an attestation is of version 4" grep -q '"type":"attestation","version":4,' "$work/attestation"
+	check "an attestation carries the kernel command line" \
+		[ "$(field cmdline "$work/attestation")" = "$(head -c -1 /proc/cmdline | od -An -v -tx1 | tr -d ' \n')" ]
 
 	check "an attestation is not valid for another key" \
 		eval '! attested --nonce "$nonce" --key "$(new_nonce)$(new_nonce)" <"$work/attestation"'

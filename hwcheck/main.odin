@@ -162,7 +162,7 @@ check_tpm :: proc() {
 	b := strings.builder_make()
 	evidence.write_attestation(
 		&b, nonce, key[:], checkpoint, t.ak[:], quote, signature[:], values,
-		t.endorsement.keys[:], t.endorsement.chain[:],
+		t.endorsement.keys[:], t.endorsement.chain[:], tpm.read_kernel_cmdline(),
 	)
 	attestation := strings.to_string(b)
 	saved["attestation.json"] = attestation
@@ -386,7 +386,7 @@ check_event_log :: proc(result: evidence.Attestation) {
 		note("problem: %s", parse_problem)
 		return
 	}
-	boot := evidence.read_boot(log, result.pcr_mask, result.pcr_values)
+	boot := evidence.read_boot(log, result.pcr_mask, result.pcr_values, cmdline = result.cmdline)
 	check(boot.problem == "", "the event log can be replayed")
 	check(boot.unexplained & 0xff == 0, "the firmware's registers (0 to 7) replay to the quoted values")
 	check(boot.mismatched == 0, "every event read from the log agrees with its digest")
@@ -412,8 +412,11 @@ check_event_log :: proc(result: evidence.Attestation) {
 	for application in boot.boot_applications {
 		note("boot application: %s %s", application.digest, application.claimed_path)
 	}
-	if cmdline, known := boot.kernel_cmdline.?; known {
-		note("kernel command line: %s", cmdline)
+	for cmdline in boot.kernel_cmdlines {
+		note("kernel command line, register %d, from %s: %s", cmdline.register, cmdline.source, cmdline.text)
+	}
+	if _, known := boot.kernel_cmdline.?; !known {
+		note("kernel command line: none that the log shows (the kernel's: %s)", result.cmdline)
 	}
 
 	// Which kinds of event there are, for working out what else is worth

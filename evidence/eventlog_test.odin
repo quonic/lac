@@ -154,13 +154,207 @@ make_uefi_log :: proc(locality: u8 = 0) -> (u: Uefi_Log) {
 
 	mok_digest: Digest = 0x22
 	add_event(&u, 14, EV_IPL, transmute([]u8)string("MokList\x00"), mok_digest)
+	finish_log(&u)
+	return
+}
 
+// Sets the register values the log replays to.
+@(private = "file")
+finish_log :: proc(u: ^Uefi_Log) {
 	events, problem := parse_event_log(u.log[:], context.temp_allocator)
 	assert(problem == "")
 	replay, _ := replay_event_log(events)
 	u.values = make([]Digest, PCR_COUNT, context.temp_allocator)
 	copy(u.values, replay.values[:])
+}
+
+// A log with only the firmware's first event, for the boot stages to add to.
+@(private = "file")
+start_log :: proc() -> (u: Uefi_Log) {
+	u.log = make([dynamic]u8, context.temp_allocator)
+	u.starts = make([dynamic]int, context.temp_allocator)
+	add_header(&u.log)
+	add_event(&u, 0, 0x8, transmute([]u8)string("firmware"))
 	return
+}
+
+@(private = "file")
+utf16z :: proc(text: string) -> []u8 {
+	b := make([dynamic]u8, context.temp_allocator)
+	for ch in text {
+		assert(ch < 0x10000)
+		append(&b, u8(ch), u8(ch >> 8))
+	}
+	append(&b, 0, 0)
+	return b[:]
+}
+
+@(private = "file")
+digest_of_text :: proc(text: string) -> (digest: Digest) {
+	hash.hash_string_to_buffer(.SHA256, text, digest[:])
+	return
+}
+
+// How systemd-boot and systemd-stub measure a command line they were given.
+@(private = "file")
+add_systemd_cmdline :: proc(u: ^Uefi_Log, pcr: u32, cmdline: string) {
+	add_event(u, pcr, EV_IPL, utf16z(cmdline))
+}
+
+// How systemd-stub measures a section of its image: the name, then the
+// contents, both described by the name.
+@(private = "file")
+add_uki_section :: proc(u: ^Uefi_Log, name: string, contents: string) {
+	add_event(u, 11, EV_IPL, utf16z(name), digest_of_text(strings.concatenate({name, "\x00"}, context.temp_allocator)))
+	add_event(u, 11, EV_IPL, utf16z(name), digest_of_text(contents))
+}
+
+// How Linux's EFI stub measures its load options, which a loader gives it in
+// UTF-16.
+@(private = "file")
+add_linux_load_options :: proc(u: ^Uefi_Log, options: []u8) {
+	description := "LOADED_IMAGE::LoadOptions\x00"
+	data := make([dynamic]u8, context.temp_allocator)
+	put_le(&data, LOAD_OPTIONS_EVENT_TAG_ID, 4)
+	put_le(&data, u64(len(description)), 4)
+	append(&data, description)
+	digest: Digest
+	hash.hash_bytes_to_buffer(.SHA256, options, digest[:])
+	add_event(u, 9, EV_EVENT_TAG, data[:], digest)
+}
+
+@(private = "file")
+utf16 :: proc(text: string) -> []u8 {
+	z := utf16z(text)
+	return z[:len(z) - 2]
+}
+
+@(private = "file")
+expect_cmdlines :: proc(t: ^testing.T, boot: Boot, expected: []Kernel_Cmdline, loc := #caller_location) {
+	testing.expect_value(t, len(boot.kernel_cmdlines), len(expected), loc)
+	for cmdline, i in boot.kernel_cmdlines {
+		if i < len(expected) {
+			testing.expect_value(t, cmdline, expected[i], loc)
+		}
+	}
+	last, known := boot.kernel_cmdline.?
+	testing.expect_value(t, known, len(expected) > 0, loc)
+	if known && len(expected) > 0 {
+		testing.expect_value(t, last, expected[len(expected) - 1].text, loc)
+	}
+}
+
+@(private = "file")
+LOADER_CMDLINE :: "initrd=\\EFI\\Linux\\initrd root=UUID=1234 rw quiet caf\u00e9"
+
+@(test)
+systemd_boot_measures_the_command_line_into_register_12 :: proc(t: ^testing.T) {
+	u := start_log()
+	add_event(&u, 4, EV_EFI_BOOT_SERVICES_APPLICATION, image_load_event("\\EFI\\systemd\\systemd-bootx64.efi"), Digest(0x31))
+	add_event(&u, 4, EV_EFI_BOOT_SERVICES_APPLICATION, image_load_event("\\vmlinuz"), Digest(0x32))
+	add_systemd_cmdline(&u, 12, LOADER_CMDLINE)
+	add_linux_load_options(&u, utf16z(LOADER_CMDLINE))
+	finish_log(&u)
+
+	// Without the kernel's word for it, only what the log carries.
+	boot := read_boot(u.log[:], ALL_REGISTERS, u.values, context.temp_allocator)
+	testing.expect_value(t, boot.mismatched, 0)
+	expect_cmdlines(t, boot, {{12, "systemd-boot", LOADER_CMDLINE}})
+
+	// With it, also what the kernel's stub measured.
+	boot = read_boot(u.log[:], ALL_REGISTERS, u.values, context.temp_allocator, cmdline = LOADER_CMDLINE)
+	expect_cmdlines(t, boot, {{12, "systemd-boot", LOADER_CMDLINE}, {9, "linux", LOADER_CMDLINE}})
+
+	b := strings.builder_make(context.temp_allocator)
+	write_boot(&b, boot)
+	testing.expect(
+		t,
+		strings.contains(
+			strings.to_string(b),
+			`"kernel_cmdline":"initrd=\u005cEFI\u005cLinux\u005cinitrd root=UUID=1234 rw quiet caf\u00c3\u00a9",` +
+			`"kernel_cmdlines":[{"register":12,"source":"systemd-boot","text":"initrd=`,
+		),
+	)
+}
+
+@(test)
+systemd_stub_measures_the_loader_command_line_into_register_12 :: proc(t: ^testing.T) {
+	u := start_log()
+	add_uki_section(&u, ".linux", "a kernel")
+	add_uki_section(&u, ".initrd", "an initrd")
+	add_systemd_cmdline(&u, 12, LOADER_CMDLINE)
+	// What the stub measures of the credentials it passes on.
+	add_event(&u, 12, EV_IPL, utf16z("Credentials initrd"), Digest(0x44))
+	finish_log(&u)
+
+	boot := read_boot(u.log[:], ALL_REGISTERS, u.values, context.temp_allocator)
+	testing.expect_value(t, boot.replayed, u32(1 << 0 | 1 << 11 | 1 << 12))
+	testing.expect_value(t, boot.mismatched, 0)
+	expect_cmdlines(t, boot, {{12, "systemd-stub", LOADER_CMDLINE}})
+}
+
+@(private = "file")
+UKI_CMDLINE :: "root=UUID=5678 ro quiet"
+
+@(test)
+a_uki_command_line_is_reported_if_its_digest_is_of_the_one_the_kernel_shows :: proc(t: ^testing.T) {
+	// ukify ends the section with a newline, which the stub trims.
+	for contents in ([]string{UKI_CMDLINE, UKI_CMDLINE + "\n", UKI_CMDLINE + "\x00"}) {
+		u := start_log()
+		add_uki_section(&u, ".linux", "a kernel")
+		add_uki_section(&u, ".cmdline", contents)
+		add_uki_section(&u, ".initrd", "an initrd")
+		add_linux_load_options(&u, utf16z(UKI_CMDLINE))
+		finish_log(&u)
+
+		boot := read_boot(u.log[:], ALL_REGISTERS, u.values, context.temp_allocator, cmdline = UKI_CMDLINE)
+		testing.expect_value(t, boot.mismatched, 0)
+		expect_cmdlines(t, boot, {{11, "uki", UKI_CMDLINE}, {9, "linux", UKI_CMDLINE}})
+
+		// The log has only digests, so nothing without the kernel's word.
+		boot = read_boot(u.log[:], ALL_REGISTERS, u.values, context.temp_allocator)
+		expect_cmdlines(t, boot, {})
+
+		// Nor with a word that does not match them; that is no mismatch
+		// in the log.
+		boot = read_boot(u.log[:], ALL_REGISTERS, u.values, context.temp_allocator, cmdline = "root=UUID=5678 rw")
+		expect_cmdlines(t, boot, {})
+		testing.expect_value(t, boot.mismatched, 0)
+
+		// Nor from a register that does not replay.
+		u.values[11][0] ~= 1
+		boot = read_boot(u.log[:], ALL_REGISTERS, u.values, context.temp_allocator, cmdline = UKI_CMDLINE)
+		expect_cmdlines(t, boot, {{9, "linux", UKI_CMDLINE}})
+	}
+}
+
+@(test)
+grub_and_the_kernel_both_measure_a_command_line :: proc(t: ^testing.T) {
+	u := make_uefi_log()
+	add_linux_load_options(&u, utf16(CMDLINE))
+	finish_log(&u)
+	boot := read_boot(u.log[:], ALL_REGISTERS, u.values, context.temp_allocator, cmdline = CMDLINE)
+	expect_cmdlines(t, boot, {{8, "grub", CMDLINE}, {9, "linux", CMDLINE}})
+}
+
+@(test)
+a_command_line_that_does_not_match_its_digest_is_left_out :: proc(t: ^testing.T) {
+	// systemd-boot's, with its digest of another line.
+	u := start_log()
+	add_event(&u, 12, EV_IPL, utf16z(LOADER_CMDLINE), digest_of_text("root=/dev/evil"))
+	finish_log(&u)
+	boot := read_boot(u.log[:], ALL_REGISTERS, u.values, context.temp_allocator, cmdline = LOADER_CMDLINE)
+	testing.expect(t, boot.replayed & (1 << 12) != 0)
+	testing.expect_value(t, boot.mismatched, 1)
+	expect_cmdlines(t, boot, {})
+
+	// GRUB's.
+	u = start_log()
+	add_event(&u, 8, EV_IPL, transmute([]u8)string("kernel_cmdline: " + CMDLINE + "\x00"), digest_of_text("root=/dev/evil"))
+	finish_log(&u)
+	boot = read_boot(u.log[:], ALL_REGISTERS, u.values, context.temp_allocator, cmdline = CMDLINE)
+	testing.expect_value(t, boot.mismatched, 1)
+	expect_cmdlines(t, boot, {})
 }
 
 @(test)

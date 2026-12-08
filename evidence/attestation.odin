@@ -26,8 +26,8 @@ import "core:strings"
 // records after the receiver's last attestation can be forged that way.
 
 // Version 2 adds the TPM's endorsement keys and their certificates; version
-// 3 the checkpoint.
-ATTESTATION_VERSION :: 3
+// 3 the checkpoint; version 4 the kernel command line.
+ATTESTATION_VERSION :: 4
 
 PCR_COUNT :: 24
 
@@ -185,6 +185,9 @@ Attestation :: struct {
 	// as sent along; nothing vouches for these. See ek.odin.
 	ek:               []Ek,
 	ek_chain:         [][]u8,
+	// The kernel command line as the machine says it is, which nothing
+	// vouches for; see read_boot.
+	cmdline:          string,
 }
 
 @(private)
@@ -202,6 +205,7 @@ Attestation_Record :: struct {
 	pcrs:      []string,
 	ek:        []Ek_Record,
 	ek_chain:  []string,
+	cmdline:   string,
 }
 
 @(private)
@@ -222,6 +226,7 @@ write_attestation :: proc(
 	pcrs: []Digest,
 	ek: []Ek,
 	ek_chain: [][]u8,
+	cmdline: []u8,
 ) {
 	checkpoint := checkpoint
 	fmt.sbprintf(
@@ -251,7 +256,9 @@ write_attestation :: proc(
 	for certificate, i in ek_chain {
 		fmt.sbprintf(b, `%s"%s"`, "," if i > 0 else "", to_hex(certificate))
 	}
-	strings.write_string(b, "]}\n")
+	// In hex, since it can be any bytes.
+	fmt.sbprintf(b, `],"cmdline":"%s"}}`, to_hex(cmdline))
+	strings.write_byte(b, '\n')
 }
 
 // Checks an attestation record: that the quote is signed by the TPM key it
@@ -367,7 +374,12 @@ verify_attestation :: proc(
 			return {problem = "malformed"}
 		}
 	}
+	cmdline := make([]u8, len(record.cmdline) / 2, allocator)
+	if !from_hex(record.cmdline, cmdline) {
+		return {problem = "malformed"}
+	}
 	result.ek = keys
 	result.ek_chain = chain
+	result.cmdline = string(cmdline)
 	return
 }

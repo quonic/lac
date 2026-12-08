@@ -30,6 +30,11 @@ Tpm :: struct {
 	next_allowed: i64, // in now_ns() time
 	// A client's request is with the worker.
 	busy:         bool,
+	// The kernel command line, without its newline, which goes into every
+	// attestation: some boot loaders log only its digest, and the receiver
+	// checks it against that. Read once, before the worker starts, and not
+	// changed after, so the worker reads it too.
+	cmdline:      []u8,
 }
 
 // The endorsement hierarchy's password, which the TPM wants for making EKs
@@ -75,8 +80,10 @@ Tpm_Job :: struct {
 	// The nonce, or the challenge's bytes. The worker frees it.
 	argument:   string,
 	public_key: [evidence.KEY_SIZE]u8,
-	// For an attestation: where the asking session's log stood.
+	// For an attestation: where the asking session's log stood, and the
+	// kernel command line (Tpm.cmdline, not the worker's to free).
 	checkpoint: evidence.Checkpoint,
+	cmdline:    []u8,
 }
 
 Tpm_Reply :: struct {
@@ -88,6 +95,7 @@ tpm_start :: proc(d: ^Daemon) {
 	// Read before the worker starts, which then has the device, the password
 	// with it, to itself.
 	d.tpm.device.endorsement_auth = read_endorsement_auth()
+	d.tpm.cmdline = tpm.read_kernel_cmdline()
 	d.tpm.worker.run = run_tpm_job
 	d.tpm.worker.state = &d.tpm.device
 	worker_start(d, &d.tpm.worker, "lacd-tpm", TAG_TPM)
@@ -121,6 +129,7 @@ ask_tpm :: proc(
 			argument = strings.clone(argument),
 			public_key = d.reports.public_key,
 			checkpoint = checkpoint,
+			cmdline = t.cmdline,
 		},
 	)
 	return ""
@@ -188,7 +197,7 @@ run_tpm_job :: proc(state: rawptr, job: ^Tpm_Job) -> Tpm_Reply {
 	case .Open:
 		tpm.open(device)
 	case .Attest:
-		reply = attest(device, job.argument, job.public_key[:], job.checkpoint)
+		reply = attest(device, job.argument, job.public_key[:], job.checkpoint, job.cmdline)
 	case .Activate:
 		reply = activate(device, transmute([]u8)job.argument)
 	}
@@ -196,7 +205,13 @@ run_tpm_job :: proc(state: rawptr, job: ^Tpm_Job) -> Tpm_Reply {
 }
 
 @(private = "file")
-attest :: proc(device: ^tpm.Tpm, nonce: string, public_key: []u8, checkpoint: evidence.Checkpoint) -> string {
+attest :: proc(
+	device: ^tpm.Tpm,
+	nonce: string,
+	public_key: []u8,
+	checkpoint: evidence.Checkpoint,
+	cmdline: []u8,
+) -> string {
 	if !tpm.open(device) {
 		return "error no tpm"
 	}
@@ -208,7 +223,7 @@ attest :: proc(device: ^tpm.Tpm, nonce: string, public_key: []u8, checkpoint: ev
 	b := strings.builder_make(context.temp_allocator)
 	evidence.write_attestation(
 		&b, nonce, public_key, checkpoint, device.ak[:], quote, signature[:], values,
-		device.endorsement.keys[:], device.endorsement.chain[:],
+		device.endorsement.keys[:], device.endorsement.chain[:], cmdline,
 	)
 	return strings.to_string(b)
 }

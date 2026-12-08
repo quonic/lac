@@ -130,7 +130,13 @@ nothing else could have asked, and judging that from the register values is
 the receiver's job, as is deciding which states it accepts. lac-verify checks
 the signatures and that everything matches; it does not judge.
 
-lacd asks the TPM at most once a second.
+The attestation also carries the kernel command line as the machine says
+it is (`/proc/cmdline`), which nothing vouches for; see
+[the event log](#the-event-log) for where it is used.
+
+lacd asks the TPM at most once a second. The attestation record is version 4
+(version 3 had no command line, and 2 no checkpoint either); lac-verify
+takes only that version and answers others with `unsupported version`.
 
 ### The checkpoint
 
@@ -382,7 +388,10 @@ lac-verify attest --nonce <nonce> --key <key> [--ak <tpm key>] --event-log <piec
  "secure_boot":true,"pk":["x509:…"],"kek":[…],"db":[…],"dbx":[…],
  "authorities":[{"variable":"db","key":"x509:…"},{"variable":"Shim","key":"x509:…"},{"variable":"MokList","key":"x509:…"}],
  "boot_applications":[{"digest":"…","claimed_path":"\\EFI\\fedora\\shimx64.efi"},…],
- "kernel_cmdline":"BOOT_IMAGE=(hd0,gpt2)/vmlinuz-… root=… ro","shim_variables":{"MokList":"…","MokListX":"…"}}}
+ "kernel_cmdline":"BOOT_IMAGE=(hd0,gpt2)/vmlinuz-… root=… ro",
+ "kernel_cmdlines":[{"register":8,"source":"grub","text":"BOOT_IMAGE=(hd0,gpt2)/vmlinuz-… root=… ro"},
+                    {"register":9,"source":"linux","text":"BOOT_IMAGE=(hd0,gpt2)/vmlinuz-… root=… ro"}],
+ "shim_variables":{"MokList":"…","MokListX":"…"}}}
 ```
 
 The log is not signed. lac-verify extends each register with the log's
@@ -400,17 +409,44 @@ From registers that replayed, lac-verify reads:
 | `pk`, `kek`, `db`, `dbx` | register 7 | The Secure Boot keys and hashes as measured, written as in the platform record; `null` if not measured |
 | `authorities` | register 7 | Each key that vouched for something loaded at boot, and where it was found: `db`, `Shim` for the key built into shim, `MokList` for one the machine's owner enrolled. Data that is not a certificate is `data:<SHA-256>` |
 | `boot_applications` | register 4 | Each program the firmware started, by the Authenticode digest it was measured by |
-| `kernel_cmdline` | register 8 | The kernel command line, as GRUB measures it |
+| `kernel_cmdlines` | registers 8, 9, 11, 12 | Each kernel command line measured, in the order it was, with its register and who measured it; see below |
+| `kernel_cmdline` | | The last of them, which is the one the kernel was given; `null` if there is none |
 | `shim_variables` | register 14 | The digests of the variables shim measures there, by name |
 
 `authorities` is what answers whether the kernel was signed by a key the
 owner enrolled: a Microsoft key in `db` says little when a `MokList` key is
 what vouched for the kernel.
 
+Each stage of the boot measures the command line its own way, and some
+measure only its digest:
+
+| `source` | Register | What is in the log |
+|---|---|---|
+| `grub` | 8 | The text, after `kernel_cmdline: `, and its digest |
+| `systemd-boot` | 12 (8 in older versions) | The text in UTF-16, and its digest; the options of the entry it started |
+| `systemd-stub` | 12 | The same, for the command line a unified kernel image was given by the loader; the stub uses it only when Secure Boot is off or the image has none built in |
+| `uki` | 11 | Only the digest of the image's built-in `.cmdline` section |
+| `linux` | 9 | Only the digest of the options the kernel's own EFI stub was started with, which is the command line it uses, on kernels recent enough to measure it |
+
+`systemd-boot` and `systemd-stub` share the register and the form; they are
+told apart by when, since the stub measures its image's sections into
+register 11 before it measures a command line. An add-on's or SMBIOS's extra
+command line that the stub appends is measured the same way, and shows up as
+an entry of its own.
+
+For the last two, every attestation carries the command line the kernel
+says it was booted with (`/proc/cmdline`), and lac-verify reports it only
+where one of those digests is of it: as it is or in UTF-16, with or without
+a newline or NUL at the end, and with or without the spaces at its end. The
+text is then as good as measured. Where nothing matches, as when the kernel
+adds to its command line itself (a built-in `CONFIG_CMDLINE` or bootconfig),
+nothing is reported for that event.
+
 What an event says besides its digest is believed only where the digest is a
 digest of it, as for the Secure Boot variables and the command line. An event
 whose data does not match its digest is left out and counted in
-`mismatched`. A program's `claimed_path` is not part of what was measured;
+`mismatched`; for the command line, that is a `grub`, `systemd-boot` or
+`systemd-stub` one. A program's `claimed_path` is not part of what was measured;
 the log can say anything there, and only the digest is evidence.
 
 A log that cannot be put together or read leaves the attestation valid, with
