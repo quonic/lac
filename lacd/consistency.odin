@@ -7,7 +7,8 @@ package main
 // is being kept out of them. The comparing itself is in lacd/crosscheck.
 //
 // It also lists, once at startup, the eBPF programs that were loaded before
-// lacd was; an ordinary user cannot see those.
+// lacd was, which an ordinary user cannot see, and the modules, with the
+// files they were most likely loaded from.
 
 import "core:fmt"
 import "core:os"
@@ -15,6 +16,8 @@ import "core:strconv"
 import "core:strings"
 import "core:sys/linux"
 
+import "../evidence"
+import "buildid"
 import "crosscheck"
 
 MAX_REPORTED_MISMATCHES :: 4096
@@ -184,16 +187,29 @@ list_sysfs_modules :: proc() -> (names: []string, ok: bool) {
 	return result[:], true
 }
 
+// The modules whose symbols are in the kernel's symbol table, as the kernel
+// side lists them.
+list_kernel_modules :: proc(d: ^Daemon) -> (names: []string, ok: bool) {
+	data := read_iterator(d.module_iterator) or_return
+	result := make([dynamic]string, context.temp_allocator)
+	for offset := 0; offset + size_of(Listed_Module) <= len(data); offset += size_of(Listed_Module) {
+		record := (^Listed_Module)(&data[offset])
+		append(&result, strings.clone(string(cstring(raw_data(record.name[:]))), context.temp_allocator))
+	}
+	return result[:], true
+}
+
 // Compares the lists of modules. False if they could not be had.
 check_modules :: proc(d: ^Daemon) -> bool {
 	proc_modules := list_proc_modules() or_return
 	sysfs := list_sysfs_modules() or_return
+	kernel := list_kernel_modules(d) or_return
 	loaded := make([dynamic]string, context.temp_allocator)
 	for name in d.loaded_modules {
 		append(&loaded, name)
 	}
 
-	found := crosscheck.module_mismatches(proc_modules, sysfs, loaded[:], context.temp_allocator)
+	found := crosscheck.module_mismatches(proc_modules, sysfs, kernel, loaded[:], context.temp_allocator)
 	for mismatch in crosscheck.persisting(d.module_mismatches[:], found, context.temp_allocator) {
 		problem := ""
 		switch mismatch.problem {
@@ -201,6 +217,8 @@ check_modules :: proc(d: ^Daemon) -> bool {
 			problem = "not_in_proc_modules"
 		case .Not_In_Sysfs:
 			problem = "not_in_sysfs"
+		case .Not_In_Kernel_List:
+			problem = "not_in_kernel_list"
 		case .Loaded_But_Unlisted:
 			problem = "loaded_but_unlisted"
 		}
@@ -248,4 +266,121 @@ print_existing_bpf_progs :: proc(d: ^Daemon) {
 		emit(d, 0, strings.to_string(b), .Pinned)
 	}
 	emit(d, 0, fmt.tprintf(`{{"type":"existing_bpf_progs","listed":true,"count":%d}}`, count), .Pinned)
+}
+
+// Prints one record for each module that is loaded, with the file of that
+// name under /lib/modules, the file's hash, and whether the file's build ID
+// is the one the kernel has for the module. Run once at startup; later loads
+// arrive as module_load events. The modules join those lacd saw being
+// loaded, which the lists are compared with.
+print_existing_modules :: proc(d: ^Daemon) {
+	proc_modules, listed := list_proc_modules()
+	if !listed {
+		emit(d, 0, `{"type":"existing_modules","listed":false}`, .Pinned)
+		return
+	}
+	// Whatever any of the lists has: a module missing from one is not left
+	// out here.
+	names := make([dynamic]string, context.temp_allocator)
+	seen := make(map[string]struct{}, context.temp_allocator)
+	sysfs, _ := list_sysfs_modules()
+	kernel, _ := list_kernel_modules(d)
+	for list in ([][]string{proc_modules, sysfs, kernel}) {
+		for name in list {
+			if name not_in seen {
+				seen[name] = {}
+				append(&names, name)
+			}
+		}
+	}
+
+	files := module_files()
+	d.modules_unprinted = len(names)
+	d.modules_listed = len(names)
+	if len(names) == 0 {
+		existing_modules_printed(d)
+	}
+	for name in names {
+		remember_loaded_module(d, name)
+
+		path := files[name] or_else ""
+		request := Hash_Request{problem = HASH_NO_FILE}
+		if path != "" {
+			request = look_at_file(d, fmt.ctprintf("%s", path), nil, build_id = true)
+		}
+		taint, _ := os.read_entire_file(fmt.tprintf("/sys/module/%s/taint", name), context.temp_allocator)
+		loaded := loaded_build_id(name)
+
+		r := begin_record(0, .Pinned)
+		r.emitted = existing_modules_printed
+		b := &r.text
+		strings.write_string(b, `{"type":"existing_module","name":`)
+		write_json_string(b, transmute([]u8)name)
+		strings.write_string(b, `,"taint":`)
+		write_json_string(b, transmute([]u8)strings.trim_space(string(taint)))
+		strings.write_string(b, `,"build_id":`)
+		if id, ok := loaded.?; ok {
+			fmt.sbprintf(b, `"%s"`, evidence.to_hex(id.bytes[:id.len]))
+		} else {
+			strings.write_string(b, "null")
+		}
+		strings.write_string(b, `,"path":`)
+		write_json_string_or_null(b, path)
+		strings.write_byte(b, ',')
+		write_digest_and_build_id(d, r, request, loaded)
+		strings.write_byte(b, '}')
+		finish_record(d, r)
+	}
+}
+
+// Once the last existing_module record is out, says how many there were.
+@(private = "file")
+existing_modules_printed :: proc(d: ^Daemon) {
+	d.modules_unprinted -= 1
+	if d.modules_unprinted <= 0 {
+		emit(d, 0, fmt.tprintf(`{{"type":"existing_modules","listed":true,"count":%d}}`, d.modules_listed), .Pinned)
+	}
+}
+
+// The build ID of a loaded module, as the kernel shows it.
+@(private = "file")
+loaded_build_id :: proc(name: string) -> Maybe(buildid.Id) {
+	notes, err := os.read_entire_file(fmt.tprintf("/sys/module/%s/notes/.note.gnu.build-id", name), context.temp_allocator)
+	if err != nil {
+		return nil
+	}
+	if id, ok := buildid.from_notes(notes); ok {
+		return id
+	}
+	return nil
+}
+
+// The module files of the running kernel, by module name, as modules.dep
+// names them: the files modprobe would load.
+@(private = "file")
+module_files :: proc() -> map[string]string {
+	files := make(map[string]string, context.temp_allocator)
+	uts: linux.UTS_Name
+	if linux.uname(&uts) != .NONE {
+		return files
+	}
+	release := string(cstring(raw_data(uts.release[:])))
+	directory := strings.concatenate({"/lib/modules/", release, "/"}, context.temp_allocator)
+	data, err := os.read_entire_file(strings.concatenate({directory, "modules.dep"}, context.temp_allocator), context.temp_allocator)
+	if err != nil {
+		return files
+	}
+	text := string(data)
+	for line in strings.split_lines_iterator(&text) {
+		file, _, _ := strings.partition(line, ":")
+		if file == "" {
+			continue
+		}
+		name := file[strings.last_index_byte(file, '/') + 1:]
+		name = name[:strings.index(name, ".ko") if strings.contains(name, ".ko") else len(name)]
+		// Module names have "_" where file names may have "-".
+		name, _ = strings.replace_all(name, "-", "_", context.temp_allocator)
+		files[name] = file if strings.has_prefix(file, "/") else strings.concatenate({directory, file}, context.temp_allocator)
+	}
+	return files
 }

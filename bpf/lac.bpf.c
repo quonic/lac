@@ -873,3 +873,49 @@ int lac_dump_bpf_progs(struct bpf_iter__bpf_prog *ctx)
 	bpf_seq_write(seq, &record, sizeof(record));
 	return 0;
 }
+
+/* The module whose symbols lac_dump_modules went through last. */
+static char last_module[LAC_MODULE_NAME_LEN];
+
+/*
+ * Writes one lac_module_record for each loaded module that has symbols, which
+ * every module has. The kernel's symbol table goes through the same list of
+ * modules /proc/modules does, but by other code, so lacd compares the two.
+ */
+SEC("iter/ksym")
+int lac_dump_modules(struct bpf_iter__ksym *ctx)
+{
+	struct seq_file *seq = ctx->meta->seq;
+	struct kallsym_iter *iter = ctx->ksym;
+	struct lac_module_record record = {};
+	bool same = true;
+	int i;
+
+	if (ctx->meta->seq_num == 0)
+		__builtin_memset(last_module, 0, sizeof(last_module));
+	/*
+	 * The kernel's own symbols have no module name. After the modules'
+	 * come those of eBPF programs, ftrace and kprobes, under names such as
+	 * "bpf" that are not modules.
+	 */
+	if (!iter || (iter->pos_mod_end && iter->pos >= iter->pos_mod_end))
+		return 0;
+	__builtin_memcpy(record.name, iter->module_name, sizeof(record.name));
+	if (!record.name[0])
+		return 0;
+
+	/* A module's symbols come one after the other. */
+	for (i = 0; i < LAC_MODULE_NAME_LEN; i++) {
+		if (record.name[i] != last_module[i]) {
+			same = false;
+			break;
+		}
+		if (!record.name[i])
+			break;
+	}
+	if (same)
+		return 0;
+	__builtin_memcpy(last_module, record.name, sizeof(last_module));
+	bpf_seq_write(seq, &record, sizeof(record));
+	return 0;
+}

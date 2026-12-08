@@ -53,16 +53,21 @@ on_module_event :: proc(d: ^Daemon, ev: ^Module_Event) {
 	// Loading a module is the usual way the taint flags change.
 	check_kernel_state(d)
 
-	// Remembered until it is removed, to compare with the kernel's lists.
-	if name := string(cstring(raw_data(ev.name[:]))); name not_in d.loaded_modules {
-		if len(d.loaded_modules) >= MAX_TRACKED_MODULES {
-			for old in d.loaded_modules {
-				delete(old)
-			}
-			clear(&d.loaded_modules)
-		}
-		d.loaded_modules[strings.clone(name)] = {}
+	remember_loaded_module(d, string(cstring(raw_data(ev.name[:]))))
+}
+
+// Remembered until it is removed, to compare with the kernel's lists.
+remember_loaded_module :: proc(d: ^Daemon, name: string) {
+	if name in d.loaded_modules {
+		return
 	}
+	if len(d.loaded_modules) >= MAX_TRACKED_MODULES {
+		for old in d.loaded_modules {
+			delete(old)
+		}
+		clear(&d.loaded_modules)
+	}
+	d.loaded_modules[strings.clone(name)] = {}
 }
 
 on_module_free_event :: proc(d: ^Daemon, ev: ^Module_Free_Event) {

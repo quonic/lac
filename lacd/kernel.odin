@@ -230,6 +230,13 @@ Vma_Record :: struct {
 #assert(size_of(Listed_Prog) == 40)
 #assert(size_of(Vma_Record) == 32)
 
+// struct lac_module_record: one module, from the lac_dump_modules iterator.
+Listed_Module :: struct {
+	name: [MODULE_NAME_LEN]u8,
+}
+
+#assert(size_of(Listed_Module) == 56)
+
 // lacd is itself the first session, so that what is done to it is reported
 // like what is done to a game. Games are numbered from 2.
 LACD_SESSION :: 1

@@ -5,7 +5,7 @@
 - Linux 6.9 or later, built with BTF and with the BPF LSM active (`bpf` in
   `/sys/kernel/security/lsm`).
 - To build: `clang`, `llvm-objdump`, `bpftool`, `odin`, a C compiler, and the
-  development files for libelf and zlib.
+  development files for libelf, zlib and zstd.
 - To test: `virtme-ng`, QEMU, and access to `/dev/kvm`. No root on the host.
   With `swtpm` installed the guest gets a software TPM and the attestation
   tests run; without it they are skipped. Those tests also use `openssl` and
@@ -21,7 +21,7 @@ git submodule update --init
 make
 ```
 
-`make` also runs the unit tests of `lacd/crosscheck` and `evidence`, which
+`make` also runs the unit tests of `lacd/crosscheck`, `lacd/buildid` and `evidence`, which
 need no VM.
 
 ## Testing in a VM
