@@ -1,0 +1,190 @@
+#!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# Makes a test chain in this directory shaped like the one an AMD Pluton TPM
+# holds, with a throwaway local authority: a root, an authority below it, a
+# per-device authority and a firmware authority ("SVN07"), both starting
+# after the EK certificate does, and an EK certificate that names its issuer
+# "SVN04" but was signed with the SVN07 authority's key, whose key
+# identifier it gives. The firmware authority was certified again under a
+# new name; the EK certificate was not issued again. Like the real one, the
+# authorities are ECDSA P-384 signing with SHA-384, and the EK is RSA.
+#
+# Also variants that break one rule each, and CRLs from each authority.
+# Nothing here comes from a real TPM. The keys are thrown away; running this
+# again makes different files, which the tests do not mind.
+#
+# Needs openssl 3.4 or later. Writes DER certificates (.der) and CRLs (.crl).
+set -euo pipefail
+cd "$(dirname "$0")"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+FROM=20200101000000Z
+UNTIL=20491231235959Z
+# The EK certificate's start, and the later starts of the authorities the
+# TPM holds.
+EK_FROM=20210915000000Z
+SVN07_FROM=20231109000000Z
+DEVICE_FROM=20251126000000Z
+
+cat >"$work/ext" <<'CONF'
+[root]
+basicConstraints = critical, CA:TRUE
+keyUsage = critical, keyCertSign, cRLSign
+subjectKeyIdentifier = hash
+[ca]
+basicConstraints = critical, CA:TRUE
+keyUsage = critical, keyCertSign, cRLSign
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid
+[ca_pathlen0]
+basicConstraints = critical, CA:TRUE, pathlen:0
+keyUsage = critical, keyCertSign, cRLSign
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid
+[firmware]
+basicConstraints = critical, CA:TRUE, pathlen:1
+keyUsage = critical, keyCertSign, cRLSign
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid
+[firmware_not_ca]
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, digitalSignature
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid
+[ca_name_constraints]
+basicConstraints = critical, CA:TRUE
+keyUsage = critical, keyCertSign, cRLSign
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid
+nameConstraints = critical, permitted;DNS:example.com
+[ek]
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, keyEncipherment
+authorityKeyIdentifier = keyid
+CONF
+
+key() { # key <name> <rsa|p384>
+	case $2 in
+	rsa) openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$work/$1.key" 2>/dev/null ;;
+	p384) openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -out "$work/$1.key" ;;
+	esac
+}
+
+# issue <name> <key> <subject> <issuer> <extensions> <serial> [<from> [<until>]]
+# The issuer is a certificate made before, by name; "-" issues it to itself.
+issue() {
+	local name=$1 key=$2 subject=$3 issuer=$4 extensions=$5 serial=$6
+	if [ "$issuer" = - ]; then
+		openssl req -new -x509 -key "$work/$key.key" -subj "$subject" -sha384 \
+			-not_before "${7:-$FROM}" -not_after "${8:-$UNTIL}" -set_serial "$serial" \
+			-config "$work/ext" -extensions "$extensions" -out "$work/$name.pem"
+	else
+		openssl req -new -key "$work/$key.key" -subj "$subject" -out "$work/$name.csr"
+		openssl x509 -req -in "$work/$name.csr" -CA "$work/$issuer.pem" -CAkey "$work/$issuer.key" -sha384 \
+			-not_before "${7:-$FROM}" -not_after "${8:-$UNTIL}" -set_serial "$serial" \
+			-extfile "$work/ext" -extensions "$extensions" -out "$work/$name.pem" 2>/dev/null
+	fi
+	[ "$key" = "$name" ] || cp "$work/$key.key" "$work/$name.key"
+	openssl x509 -in "$work/$name.pem" -outform DER -out "$work/$name.der"
+}
+
+# Writes the certificates made, of those named, to this directory.
+keep() {
+	for name in "$@"; do
+		cp "$work/$name.der" "$name.der"
+	done
+}
+
+# crl <name> <issuer> <this update> <next update> [<serial in hex>...]
+crl() {
+	local name=$1 issuer=$2 last=$3 next=$4
+	shift 4
+	: >"$work/index.txt"
+	for serial in "$@"; do
+		printf 'R\t491231235959Z\t250601000000Z,keyCompromise\t%s\tunknown\t/CN=revoked\n' "$serial" >>"$work/index.txt"
+	done
+	cat >"$work/ca.cnf" <<-CONF
+		[ca]
+		default_ca = test
+		[test]
+		database = $work/index.txt
+		crl_extensions = plain
+		[plain]
+		authorityKeyIdentifier = keyid:always
+	CONF
+	openssl ca -batch -gencrl -config "$work/ca.cnf" -cert "$work/$issuer.pem" -keyfile "$work/$issuer.key" \
+		-md sha384 -crl_lastupdate "$last" -crl_nextupdate "$next" -out "$work/$name.pem" 2>/dev/null
+	openssl crl -in "$work/$name.pem" -outform DER -out "$name.crl"
+}
+
+key root p384
+key ica p384
+key device p384
+key firmware p384
+key other p384
+key ek rsa
+
+ORG="/O=LAC test"
+FIRMWARE_OU="/OU=FIRMWARE EKICA TEST0000"
+DEVICE="/CN=LAC test device 0123456789/OU=DEVICE EKICA TEST0000$ORG"
+
+# Serials in hex: 3 is 3, a is 10, b is 11.
+issue root root "/CN=LAC test Pluton root$ORG" - root 1
+issue ica ica "/CN=LAC test Pluton EK ICA TEST0000$ORG" root ca 2
+issue device-ca device "$DEVICE" ica ca 3 $DEVICE_FROM
+issue svn07 firmware "/CN=LAC test PLUTON Firmware SVN07$FIRMWARE_OU$ORG" device-ca firmware 4 $SVN07_FROM
+# The firmware authority's earlier name, with the same key. The TPM holds
+# only the later one; this one is for a test with both names, and to issue
+# the EK certificate with.
+issue svn04 firmware "/CN=LAC test PLUTON Firmware SVN04$FIRMWARE_OU$ORG" device-ca firmware 5 $FROM
+issue ek ek "/CN=LAC test PlutonId 0123456789" svn04 ek 6 $EK_FROM
+keep root ica device-ca svn07 svn04 ek
+
+# The firmware authority's name and key identifier with another key, which
+# cannot have signed the EK certificate.
+ski=$(openssl x509 -in "$work/svn07.pem" -noout -ext subjectKeyIdentifier | tail -1 | tr -d ' ')
+cat >>"$work/ext" <<CONF
+[firmware_other_key]
+basicConstraints = critical, CA:TRUE, pathlen:1
+keyUsage = critical, keyCertSign, cRLSign
+subjectKeyIdentifier = $ski
+authorityKeyIdentifier = keyid
+CONF
+issue svn07-other-key other "/CN=LAC test PLUTON Firmware SVN07$FIRMWARE_OU$ORG" device-ca firmware_other_key 7 $SVN07_FROM
+# The firmware authority, issued by the device authority's key under a name
+# no certificate has: above the EK certificate, issuers are found by name.
+issue device-renamed device "/CN=LAC test device renamed/OU=DEVICE EKICA TEST0000$ORG" ica ca 8 $DEVICE_FROM
+issue svn07-renamed-issuer firmware "/CN=LAC test PLUTON Firmware SVN07$FIRMWARE_OU$ORG" device-renamed firmware 9 $SVN07_FROM
+# The device authority valid from after the EK certificate's start until
+# before now: valid at neither.
+issue device-ca-expired device "$DEVICE" ica ca 10 20220101000000Z 20241231235959Z
+# The authority above it valid when the EK certificate was issued, expired
+# now.
+issue ica-expired ica "/CN=LAC test Pluton EK ICA TEST0000$ORG" root ca 11 $FROM 20231231235959Z
+# The device authority with a path length of 0, which the firmware authority
+# below it uses up.
+issue device-ca-pathlen0 device "$DEVICE" ica ca_pathlen0 12 $DEVICE_FROM
+# The firmware authority's name and key in a certificate that is not an
+# authority's.
+issue svn07-not-ca firmware "/CN=LAC test PLUTON Firmware SVN07$FIRMWARE_OU$ORG" device-ca firmware_not_ca 13 $SVN07_FROM
+# The device authority with name constraints, which a chain whose first
+# link is by key identifier may not have.
+issue device-ca-name-constraints device "$DEVICE" ica ca_name_constraints 14 $DEVICE_FROM
+keep svn07-other-key svn07-renamed-issuer device-ca-expired ica-expired device-ca-pathlen0 svn07-not-ca device-ca-name-constraints
+
+# CRLs, current from June 2025 (all but the device authority's, which is
+# from the device authority's own start) to 2049.
+NOW=20250601000000Z
+LATER=20490101000000Z
+crl root-empty root $NOW $LATER
+crl ica-empty ica $NOW $LATER
+crl device-ca-empty device-ca 20251201000000Z $LATER
+crl device-ca-revokes-svn07 device-ca 20251201000000Z $LATER 04
+# Lists for the EK certificate signed with the firmware key, in the name the
+# EK certificate gives and in the name of the certificate the TPM holds.
+crl svn04-empty svn04 $NOW $LATER
+crl svn04-revokes-ek svn04 $NOW $LATER 06
+crl svn07-revokes-ek svn07 $NOW $LATER 06
+crl svn07-empty svn07 $NOW $LATER

@@ -3,16 +3,20 @@
 This is for whoever receives what a game fetches from lacd, typically the
 game's server. The game's side is in [game-integration.md](game-integration.md).
 
-`lac-verify` checks one reply at a time and keeps nothing; remembering keys
-and chain values, issuing nonces and noticing that heartbeats stopped is up
-to the receiver. It checks signatures and that everything matches; it does
-not judge. What counts as cheating is the receiver's decision.
+`lac-verify` checks one reply at a time. What has to be remembered from one
+reply to the next, such as keys, chain values, the nonces handed out and
+when the last heartbeat came, it keeps in a file of its own if the receiver
+names one ([keeping state](#keeping-state)); otherwise that is up to the
+receiver. It checks signatures and that everything matches; it does not
+judge. What counts as cheating is the receiver's decision.
 
 ## Reports
 
 lacd keeps a log for each session: the records about that session, and the
 records about the machine, including those from before the game registered.
-Records about other games are not in it. The game fetches the log in pieces
+Records about other games are not in it, nor the `actor` records of the
+processes that reached into them; [Who receives
+what](records.md#who-receives-what) lists which records go where. The game fetches the log in pieces
 and passes each piece on:
 
 ```c
@@ -42,11 +46,12 @@ It prints a verdict, then the records if the reply is valid, and exits 0 only
 then:
 
 ```json
-{"valid":true,"session":3,"first":75,"last":80,"latest":80,"lost":0,"continuous":true,"key":"e104…","chain":"bdd6…"}
+{"valid":true,"session":3,"first":75,"last":80,"latest":80,"lost":0,"continuous":true,"checkpoint":false,"key":"e104…","chain":"bdd6…"}
 ```
 
 The receiver keeps `last`, `key` and `chain` and passes them as `--after`,
-`--key` and `--chain` the next time. That is what makes a later reply have to
+`--key` and `--chain` the next time, or has lac-verify keep them with
+[`--state`](#keeping-state). That is what makes a later reply have to
 continue the earlier one. It asks again while `last` is below `latest`.
 
 - `lost` counts records lacd no longer had. A session's log holds the newest
@@ -54,8 +59,11 @@ continue the earlier one. It asks again while `last` is below `latest`.
   sees how many.
 - `continuous` is false when the reply could not be tied to the previous one
   or to the start of the log: records were lost, or no `--chain` was given.
-- The key is made when lacd starts and exists only in its memory. A new key
-  means lacd was restarted, and every game has to register again.
+- The key is made when lacd starts and exists only in its memory (the `key`
+  record says `"in_tpm":false`). A new key means lacd was restarted, and
+  every game has to register again.
+- `checkpoint` is true when the records reached a checkpoint from an
+  attestation and agreed with it; see [below](#the-checkpoint).
 
 A valid report says the records are what the holder of that key recorded,
 complete and in order. It does not say who holds the key.
@@ -80,6 +88,7 @@ status is 3 if there are any. The reply is still valid, and `last`, `key` and
 | Requirement | Met when |
 |---|---|
 | `iommu` | The machine has an IOMMU, every group of devices it has is translated (`DMA` or `DMA-FQ`), blocked or managed by a virtual machine, and none is in passthrough. |
+| `heartbeat` | lacd's heartbeats keep coming; needs [`--state`](#keeping-state), where it is described. |
 
 A requirement is unmet if any record in the reply says otherwise, which
 includes a `kernel_state` record from while the receiver was not asking, or if
@@ -106,13 +115,14 @@ lac-verify attest --nonce <nonce> --key <key> [--ak <tpm key>] < reply
 ```
 
 ```json
-{"valid":true,"ak":"04c4…","reset_count":1,"restart_count":0,"firmware_version":"2024…","pcrs":{"0":"e21b…","1":"4ad4…"},
- "ek":{"verified":true,"template":"L-1",…}}
+{"valid":true,"session":3,"last":80,"chain":"bdd6…","ak":"04c4…","reset_count":1,"restart_count":0,"firmware_version":"2024…",
+ "pcrs":{"0":"e21b…","1":"4ad4…"},"ek":{"verified":true,"template":"L-1",…}}
 ```
 
 The TPM signs a quote of its platform configuration registers, which the
 firmware, boot loader and kernel extend with what they load, together with a
-hash of lacd's key and the nonce. `ak` is the TPM's signing key; it is the
+hash of lacd's key, the nonce and a [checkpoint](#the-checkpoint) of the
+game's log. `ak` is the TPM's signing key; it is the
 same every time on the same TPM, so the receiver remembers it per machine and
 passes it as `--ak` from then on.
 
@@ -124,7 +134,53 @@ nothing else could have asked, and judging that from the register values is
 the receiver's job, as is deciding which states it accepts. lac-verify checks
 the signatures and that everything matches; it does not judge.
 
-lacd asks the TPM at most once a second.
+The attestation also carries the kernel command line as the machine says
+it is (`/proc/cmdline`), which nothing vouches for, and how large each event
+log was when the quote was made; see [the event log](#the-event-log) for
+where they are used.
+
+lacd asks the TPM at most once a second. The attestation record is version 5
+(version 4 had no sizes of the logs, 3 no command line either, and 2 no
+checkpoint either); lac-verify takes only that version and answers others
+with `unsupported version`.
+
+### The checkpoint
+
+lacd's signing key is in its memory, where root on the machine can read it
+(an access to lacd's session, which lacd reports, if it is still honest). A
+copy of the key signs whatever its holder likes, elsewhere and for as long
+as the receiver accepts the key. The checkpoint limits what it can sign that
+the receiver believes: each attestation also covers where the asking game's
+log stood when the game asked for the attestation, `session`, `last` (the
+number of its newest record) and `chain` (the chain value after that
+record); records added while the TPM is busy with it come after it. Records up
+to that point have to chain to the value the TPM signed; a copied key can
+make up only records after the last attestation the receiver saw.
+
+The receiver fetches reports until `last` reaches `latest`, then asks for an
+attestation, and keeps its `last` and `chain`. Records are only ever added,
+so the checkpoint is at or after the last record the receiver has. On the
+next report it passes them on:
+
+```sh
+lac-verify report --nonce <nonce> --after <after> --key <key> --chain <chain> \
+    --checkpoint <attested last>:<attested chain> < reply
+```
+
+A report whose records reach the checkpoint has to agree with it, or it is
+not valid (`records do not match the attested checkpoint`); one that agrees
+says `"checkpoint":true`. One that stops short says `"checkpoint":false`,
+and the receiver passes the checkpoint again next time. Attesting more often
+narrows the stretch a copied key could forge, at the cost of a TPM quote
+each time.
+
+The checkpoint vouches for the log only as far as the attestation vouches
+for lacd. Root that can read lacd's memory can usually also ask the TPM for
+quotes itself, with whatever checkpoint it likes; what stops that is the
+same as for the rest of the attestation: a boot state in which nothing but
+lacd could have asked, which is for the receiver to judge from the register
+values. What the checkpoint stops is a key copied and used where this TPM
+cannot be asked, such as on another machine.
 
 ## The TPM's maker
 
@@ -137,40 +193,118 @@ attestation. lac-verify checks that a certificate is for one of those keys
 and chains to a TPM maker's root:
 
 ```sh
-lac-verify attest … [--ek-roots <directory>] [--ek-cert <file>] < attestation
+lac-verify attest … [--ek-roots <directory>] [--ek-roots-add <directory>] [--ek-cert <file>]
+                   [--crl <file or directory>] < attestation
 ```
 
 ```json
 "ek":{"verified":true,"template":"L-1","certificate":"x509:9f2c…","manufacturer":"id:49465800","model":"…","version":"…",
-      "issuer":"CN=Infineon OPTIGA(TM) RSA Manufacturing CA …","root":"CN=Infineon OPTIGA(TM) RSA Root CA,…",
-      "not_before":"…","not_after":"…","public":"0001000b…"}
+      "issuer":"CN=Infineon OPTIGA(TM) RSA Manufacturing CA …","issuer_matched_by":"name","root":"CN=Infineon OPTIGA(TM) RSA Root CA,…","roots_as_of":"2026-11-17",
+      "revocation":"good","not_before":"…","not_after":"…","public":"0001000b…"}
 ```
 
 | Field | Meaning |
 |---|---|
-| `verified` | The certificate is for the TPM's EK and chains to a known root |
-| `problem` | Why not: `no endorsement key`, `no certificate`, `certificate not readable`, `malformed endorsement key`, `key does not match`, `unknown issuer`, `unsupported signature algorithm`, `bad signature`, `unhandled critical extension` |
+| `verified` | The certificate is for the TPM's EK, chains to a known root, and is not revoked |
+| `problem` | Why not: `no endorsement key`, `no certificate`, `certificate not readable`, `malformed endorsement key`, `key does not match`, `unknown issuer`, `unsupported signature algorithm`, `bad signature`, `unhandled critical extension`, `revoked` |
 | `template` | Which TCG template the key was made from: `L-1` (RSA 2048), `L-2` (ECC P-256), `H-3` (ECC P-384) |
 | `certificate` | `x509:` and the SHA-256 of the certificate |
 | `manufacturer`, `model`, `version` | What the certificate says the TPM is, as the TCG's attributes write it |
 | `issuer`, `root` | The authority that issued the certificate, and the root it chains to |
+| `issuer_matched_by` | Where the chain verified, how the certificate's issuer was found: `name`, or `key_id` for a certificate the TPM holds (see below) |
+| `roots_as_of` | The date of the collection the built-in roots come from; absent with `--ek-roots` |
+| `weak` | `sha1` if the chain verified only by accepting a signature made with SHA-1, or a revocation list signed with SHA-1 was relied on; absent otherwise |
+| `revocation` | Where the chain verified: `revoked`, `good` or `unknown`; see below |
 | `not_before`, `not_after` | The certificate's validity |
 | `public` | The EK's public area, as the TPM gives it |
 
 What could be read is said even when the check fails, so that `issuer` names
-an authority missing from the roots. The chain is checked as of the
-certificate's `not_before`: EK certificates outlive the authorities that
-issued them, and a TPM is not less genuine when they expire. A failed check
-leaves the attestation valid; whether to accept a TPM without a verified EK
-is for the receiver to decide.
+an authority missing from the roots. A failed check leaves the attestation
+valid; whether to accept a TPM without a verified EK is for the receiver to
+decide.
+
+The chain is made of the built-in authorities (and those of `--ek-roots-add`
+or `--ek-roots`) and the certificates of its chain the TPM holds, which lacd
+reads along with the EK certificates. Its dates are checked like this:
+
+- The EK certificate is checked as of its own `not_before`. It is a maker's
+  statement about a key it made, which does not stop being true when an
+  authority above it expires.
+- Each authority above it, the root too, must be valid either as of the EK
+  certificate's `not_before` or now; each is judged by itself, so a chain
+  can have both kinds. EK certificates outlive the authorities that issued
+  them, and a TPM is not less genuine when they expire; and an authority a
+  TPM holds may have been certified again after the TPM was made, so that
+  it starts after the EK certificate.
+
+Everything else about the chain is checked as RFC 5280 has it: each
+signature, that each issuer is an authority allowed to sign certificates,
+path lengths, and critical extensions. Each certificate's issuer is found by
+name, with one exception. Where no certificate at all has the name the EK
+certificate gives as its issuer, a certificate the TPM holds (never a
+built-in or added one) is taken as its issuer if its subject key identifier
+is the EK certificate's authority key identifier and its key verifies the EK
+certificate's signature. The chain above it is found by name, as always,
+and must have no name constraints. The verdict then says
+`"issuer_matched_by":"key_id"`, where it otherwise says `"name"`. This is
+for AMD Pluton TPMs: their firmware authority was certified again under a
+new name ("PLUTON Firmware SVN07" for "SVN04", say) with the same key, and
+the TPM holds the new certificate, while its EK certificates still give the
+old name.
+
+Some makers' older authorities sign with SHA-1, and some sign on the P-521
+curve; core:crypto/x509 checks neither, so for those chains lac-verify walks
+the chain itself by the same rules (evidence/chain.odin). A chain that holds
+only because a SHA-1 signature was accepted says `"weak":"sha1"`: SHA-1 is
+broken for collisions, though forging such a certificate would have taken a
+collision against the maker's authority at the time it signed. A receiver
+that does not want that can refuse it. P-521 is not weak and is not flagged.
+
+Makers withdraw EK certificates, and the authorities below their roots, in
+certificate revocation lists (CRLs), which they publish at the addresses in
+their certificates. lac-verify fetches nothing, so the receiver fetches them
+and passes them with `--crl`: a file of CRLs, DER one after another or PEM,
+or a directory of such files. lac-verify then looks up every certificate of
+the chain but the root:
+
+- `revoked`: a CRL lists one of them. `verified` is then false and `problem`
+  `revoked`. A revocation counts whatever its date and however old the CRL
+  is: the maker has withdrawn what the certificate said.
+- `good`: each of them is valid now, and for each, a CRL from its issuer is
+  current (its `thisUpdate` has passed and its `nextUpdate` has not) and does
+  not list it. A certificate that has expired is never `good`, since
+  authorities drop expired certificates from their CRLs; nor is a CRL with
+  no planned next update (`nextUpdate` 99991231235959Z) current.
+- `unknown`: otherwise, as always without `--crl`. `verified` is not changed.
+
+A CRL counts only if its signature checks with the key of the certificate's
+issuer, whose certificate, if it says what its key may be used for, allows
+signing CRLs, and if it names that issuer as the certificate does. For an
+issuer found by key identifier, that is the name the EK certificate gives,
+not the one in the certificate the TPM holds. A CRL with
+a critical extension lac-verify does not know is not used: that rules out
+delta CRLs, indirect CRLs and CRLs that cover only part of what an
+authority issued. If such a CRL is signed by the issuer and lists the
+certificate, the answer is `unknown`, not `good` (and not `revoked`, since a
+delta CRL can list a certificate to take it off the list). How fresh the answer is depends on how fresh the CRLs
+are, which is the receiver's to keep.
 
 The roots are those of the TPM makers in the collection Microsoft publishes
 for Windows (`TrustedTpm.cab`), plus AMD's, built into lac-verify from
 `ekroots/`. `tools/update-ek-roots` fetches them again; `ekroots/MANIFEST`
-lists each certificate and where it came from. `--ek-roots` checks against the
-certificates in a directory instead. Some firmware TPMs keep no certificate;
-their makers hand it out online, and `--ek-cert` passes one in. lac-verify
-fetches nothing itself.
+lists each certificate and where it came from, the intermediates that do not
+chain to a root and why, and the certificates of the collection that are
+left out and why. A job run once a month proposes a refresh when Microsoft's
+collection changed, and one is made before each release
+([building.md](building.md#refreshing-the-ek-roots)); a receiver has the new
+roots once it builds lac-verify again, and `roots_as_of` says how old the
+ones it has are. A TPM whose authority is newer than them fails with
+`unknown issuer`, and the receiver can add that authority meanwhile:
+`--ek-roots-add` checks against the certificates in a directory as well as
+the built-in ones, and `--ek-roots` against those in a directory instead.
+Both read DER or PEM, and take those that issued themselves as roots. Some
+firmware TPMs keep no certificate; their makers hand it out online, and
+`--ek-cert` passes one in. lac-verify fetches nothing itself.
 
 A verified EK says that a TPM maker made a TPM with this key. That the TPM
 that signed the quote is that TPM takes one more round trip.
@@ -214,26 +348,146 @@ and a valid activation together say that a TPM its maker certified signed
 the quote.
 
 The signing key is the same every time on the same TPM, so a receiver that
-remembers which `ak` it has activated need not do it again. lacd answers a
-challenge at most once a second, together with `attest`. `-ENOKEY` means the
-challenge is for a kind of EK lacd does not make, and `-EKEYREJECTED` that
-the TPM refused it: it was made for another TPM or another key.
+remembers which `ak` it has activated need not do it again. lacd makes it
+under the TPM's endorsement hierarchy, or under the owner hierarchy where
+the endorsement hierarchy has a password lacd was not given; if both have
+passwords, it makes it under the null hierarchy, which no password locks but
+whose secret the TPM replaces at every reboot. Then `ak` is a new key after
+every reboot, and is to be activated again. Activation binds the key to the
+EK by its name, whatever the hierarchy, so it shows the same thing.
+
+lacd answers a challenge at most once a second, together with `attest`.
+`-ENOKEY` means the challenge is for a kind of EK lacd does not make,
+`-EKEYREJECTED` that the TPM refused it: it was made for another TPM or
+another key, and `-EACCES` (`error endorsement auth required`) that the TPM
+wants its endorsement hierarchy's password, which the machine's owner set and
+did not give lacd. A low-range EK (`L-1`, `L-2`) always needs that password
+to answer; a high-range one (`H-3`) needs it only to be made. Where the
+owner set a password and gave lacd none, an attestation carries only the EKs
+kept in the TPM at the TCG's handles, which need no password to read, and
+otherwise none (`"problem":"no endorsement key"`). How the owner gives lacd
+the password is in
+[installing.md](installing.md#a-tpm-whose-endorsement-hierarchy-has-a-password).
+
+## Keeping state
+
+```sh
+lac-verify nonce --state <file>
+```
+
+```json
+{"nonce":"5e0b…","after":80}
+```
+
+hands out a nonce and says which record the receiver has up to. The receiver
+sends both to the game, which asks lacd for the records after `after` with
+that nonce, and checks the reply with:
+
+```sh
+lac-verify report --state <file> [--require iommu,heartbeat] < reply
+```
+
+The file holds what the flags would otherwise carry from one call to the
+next: lacd's key, the game's session, the last record and chain value, an
+attested [checkpoint](#the-checkpoint) not reached yet, what the records said about the IOMMU, the last heartbeat, what the last
+attestation said, and the nonces and challenges handed out. One file
+follows one game on one machine; a receiver that checks many players keeps
+one for each. lac-verify makes the file if there is none, readable by its
+owner only. A call holds an exclusive lock on it (`flock`), so calls on the
+same file take turns, and replaces it, by writing `<file>.tmp` and renaming
+it, only if the input was valid. A file that cannot be read, locked or
+replaced is exit status 2.
+
+With a state:
+
+- A report or attestation must answer a nonce that `nonce` handed out for
+  this file, not more than 10 minutes before, and not answered before.
+  Otherwise it is invalid: `nonce not issued`, `nonce expired` or `nonce
+  already used`. The file keeps the 64 newest. `--nonce` may still be given,
+  and the reply must then answer it.
+- `--after`, `--key` and `--chain` are not needed. If given, they must say
+  what the state says. A reply that does not continue the last one is
+  invalid, as without a state. `--checkpoint` is not taken: the state
+  keeps the checkpoint of the attestations checked with it.
+- A reply signed with another key is from a lacd that was restarted. The
+  game has had to register again, and asks from 0; that reply is valid, and
+  its verdict says so, with both keys:
+  `"restarted":{"previous_key":"e104…","key":"9a3c…"}`. A reply from the new
+  key that does not start at 0 is invalid with `lacd restarted, ask from 0`,
+  and names both keys as well. A new session with the same key (the game
+  registered again) is followed the same way and named `"new_session"`.
+- The verdict says what the heartbeats seen so far show:
+
+  ```json
+  "heartbeat":{"count":42,"interval_s":10,"gap":0,"longest_ms":10003,"seconds_since":4}
+  ```
+
+  | Field | Meaning |
+  |---|---|
+  | `count` | The last heartbeat seen from this run of lacd; `null` if none |
+  | `interval_s` | How often lacd says it sends one |
+  | `gap` | Heartbeats missing since the one seen before this reply, because their records were lost |
+  | `longest_ms` | The longest time between two heartbeats seen one after the other, on lacd's clock, per heartbeat between them; `null` with fewer than two |
+  | `seconds_since` | How long ago the last one was seen, on the receiver's clock |
+
+- `--require heartbeat`, which needs a state, is unmet if no heartbeat of
+  this run of lacd has been seen, lacd did not say its interval, the last
+  one was seen more than two intervals ago, or two came more than two
+  intervals apart. A lacd that was paused or held up shows here. One that
+  stopped answers nothing at all; the game then cannot fetch a report, which
+  the receiver notices by itself.
+- `--require iommu` remembers what the last record about the IOMMU said: a
+  later reply that says nothing new is unmet if that was.
+- `attest --state` takes the report key from the state, so a report must have
+  been checked first, and the TPM key from the first attestation. The verdict
+  adds `"activated"`, whether this TPM key has answered a challenge made with
+  this state, and, after the first, `"previous"`: the `reset_count`,
+  `restart_count` and EK `certificate` and `verified` of the attestation
+  before. `--event-log`, `--ek-roots`, `--ek-roots-add`, `--ek-cert` and
+  `--crl` are taken as without a state.
+- The attestation's verdict also says what became of its checkpoint, as
+  `"checkpoint"`. `"agreed"`: it is of the last record the state has, and
+  its chain value is the one the reports gave; if it is not, the
+  attestation is invalid with `records do not match the attested
+  checkpoint`. `"pending"`: it is of a later record, and the state keeps it;
+  the reports after are checked against it as `--checkpoint` would, and it
+  is forgotten once one reaches it (the report's `"checkpoint":true`).
+  `"unchecked"`: it is of another session, or of a record before the last
+  one the state has, whose chain value the state no longer keeps; ask for
+  the attestation after the reports are fetched, not before.
+- `challenge --state` makes the challenge for the state's TPM key and the EK
+  checked last, keeps the answer in the file and prints only
+  `{"challenge":"…"}`. `activation --state < reply` checks lacd's reply
+  against the challenges outstanding (the 8 newest, for 10 minutes) and
+  prints `{"valid":true,"ak":"04c4…"}`. An answer counts once.
 
 ## The event log
 
 The register values say what the machine booted only to someone who knows
-what values to expect. The TPM event log says how they came about: each
-thing the firmware and the boot loader measured, with its digest, in order.
-A game fetches it from lacd in pieces and passes them on:
+what values to expect. The event logs say how they came about: each thing
+measured, with its digest, in order. There are up to three:
+
+| Log | What is in it | Registers |
+|---|---|---|
+| `firmware` | What the firmware, the boot loader and the kernel's stub measured before the kernel took over (`/sys/kernel/security/tpm0/binary_bios_measurements`) | 0 to 9, and 11 to 14 on machines that boot a unified kernel image |
+| `systemd` | What systemd measured after that: boot phases, the machine ID, file systems, volume keys (`/run/log/systemd/tpm2-measure.log`) | 11, 15 |
+| `ima` | The files the kernel's IMA measured, where it has a policy that measures any (`/sys/kernel/security/ima/binary_runtime_measurements`) | 10 |
+
+lacd hands out IMA's log only if the machine's owner allowed it
+([installing.md](installing.md#handing-out-imas-log)), since it names every
+file measured, for every user. A game fetches each log from lacd in pieces
+and passes them on:
 
 ```c
-long n = lac_event_log(NULL, offset, reply, sizeof(reply));
+long n = lac_event_log_of(NULL, "systemd", offset, reply, sizeof(reply));
 ```
 
 `offset` is 0 at first; each reply carries a piece of the log and says where
 it starts and how long the whole log is, and the next call starts where the
-piece ends. `lac eventlog` prints every piece. The receiver hands all of them
-to lac-verify together with the attestation:
+piece ends. `lac_event_log()` is the same for the firmware's log, and
+`-ENOENT` means the machine has no such log, `-EACCES` that it is withheld.
+`lac eventlog` prints every piece of every log lacd hands out. The receiver
+hands all of them, in one file, to lac-verify together with the attestation:
 
 ```sh
 lac-verify attest --nonce <nonce> --key <key> [--ak <tpm key>] --event-log <pieces> < attestation
@@ -244,15 +498,34 @@ lac-verify attest --nonce <nonce> --key <key> [--ak <tpm key>] --event-log <piec
  "secure_boot":true,"pk":["x509:…"],"kek":[…],"db":[…],"dbx":[…],
  "authorities":[{"variable":"db","key":"x509:…"},{"variable":"Shim","key":"x509:…"},{"variable":"MokList","key":"x509:…"}],
  "boot_applications":[{"digest":"…","claimed_path":"\\EFI\\fedora\\shimx64.efi"},…],
- "kernel_cmdline":"BOOT_IMAGE=(hd0,gpt2)/vmlinuz-… root=… ro","shim_variables":{"MokList":"…","MokListX":"…"}}}
+ "kernel_cmdline":"BOOT_IMAGE=(hd0,gpt2)/vmlinuz-… root=… ro",
+ "kernel_cmdlines":[{"register":8,"source":"grub","text":"BOOT_IMAGE=(hd0,gpt2)/vmlinuz-… root=… ro"},
+                    {"register":9,"source":"linux","text":"BOOT_IMAGE=(hd0,gpt2)/vmlinuz-… root=… ro"}],
+ "shim_variables":{"MokList":"…","MokListX":"…"},
+ "systemd":{"records":6,"used":6,"measurements":[{"register":11,"type":"phase","text":"enter-initrd"},…,
+            {"register":15,"type":"machine-id","text":"machine-id:…"},…]},
+ "ima":{"problem":"withheld"}}}
 ```
 
-The log is not signed. lac-verify extends each register with the log's
-digests in turn; a register whose result is the quoted value is in
-`replayed`, and every digest the log has for it is one that was measured. A
-register that comes out differently is in `unexplained`, and nothing is read
-from it. A register the log does not touch and that still has its starting
-value is in neither.
+The logs are not signed. lac-verify extends each register with the
+firmware's digests in turn, then with systemd's records for it, then with
+IMA's; a register whose result is the quoted value is in `replayed`, and
+every digest that went into it is one that was measured. A register that
+comes out differently is in `unexplained`, and nothing is read from it. A
+register no log touches and that still has its starting value is in
+neither.
+
+systemd's and IMA's logs grow while the machine runs. lacd reads them on
+right after each quote, and the attestation says how large each was then
+(`"logs":{"firmware":{"size":…},"systemd":{"size":…},"ima":{"problem":"withheld"}}`).
+lac-verify uses each up to that size, which holds everything the quote
+covers: systemd logs a measurement under a lock it holds while it extends
+the register, and IMA lists a file before it extends. It can hold a little
+more, measured between the quote and the reading, so a register counts as
+replayed at the first record after which it comes out as quoted, and the
+records after that are left out. lacd only ever adds to what it read of
+them, so pieces fetched after a later attestation still serve an earlier
+one.
 
 From registers that replayed, lac-verify reads:
 
@@ -262,17 +535,52 @@ From registers that replayed, lac-verify reads:
 | `pk`, `kek`, `db`, `dbx` | register 7 | The Secure Boot keys and hashes as measured, written as in the platform record; `null` if not measured |
 | `authorities` | register 7 | Each key that vouched for something loaded at boot, and where it was found: `db`, `Shim` for the key built into shim, `MokList` for one the machine's owner enrolled. Data that is not a certificate is `data:<SHA-256>` |
 | `boot_applications` | register 4 | Each program the firmware started, by the Authenticode digest it was measured by |
-| `kernel_cmdline` | register 8 | The kernel command line, as GRUB measures it |
+| `kernel_cmdlines` | registers 8, 9, 11, 12 | Each kernel command line measured, in the order it was, with its register and who measured it; see below |
+| `kernel_cmdline` | | The last of them, which is the one the kernel was given; `null` if there is none |
 | `shim_variables` | register 14 | The digests of the variables shim measures there, by name |
+| `systemd` | registers 11, 15 | From systemd's log: how many records it has (`records`) and how many the quote covers (`used`), and of those, the ones whose digest is of their text: boot phases, `machine-id:<id>`, `file-system:<…>`, each with its register and `type`. A volume key's record is measured with the key and not listed. `null` if no log was given |
+| `ima` | register 10 | From IMA's log: how many entries it has, how many the quote covers and how many of those are violations (a file IMA could not measure as it should, such as one open for writing), and each other one's `template`, file `digest` and `path`. `null` if no log was given |
+
+`systemd` and `ima` are `{"problem":"…"}` instead where the log cannot be
+used: `withheld`, `none` (the machine has none), `too large` (systemd's is
+handed out up to 1 MiB, IMA's up to 16 MiB), `not given` (the attestation
+says lacd had it, but no pieces of it came), `shorter than when quoted`, or
+why its pieces could not be put together or read.
 
 `authorities` is what answers whether the kernel was signed by a key the
 owner enrolled: a Microsoft key in `db` says little when a `MokList` key is
 what vouched for the kernel.
 
+Each stage of the boot measures the command line its own way, and some
+measure only its digest:
+
+| `source` | Register | What is in the log |
+|---|---|---|
+| `grub` | 8 | The text, after `kernel_cmdline: `, and its digest |
+| `systemd-boot` | 12 (8 in older versions) | The text in UTF-16, and its digest; the options of the entry it started |
+| `systemd-stub` | 12 | The same, for the command line a unified kernel image was given by the loader; the stub uses it only when Secure Boot is off or the image has none built in |
+| `uki` | 11 | Only the digest of the image's built-in `.cmdline` section |
+| `linux` | 9 | Only the digest of the options the kernel's own EFI stub was started with, which is the command line it uses, on kernels recent enough to measure it |
+
+`systemd-boot` and `systemd-stub` share the register and the form; they are
+told apart by when, since the stub measures its image's sections into
+register 11 before it measures a command line. An add-on's or SMBIOS's extra
+command line that the stub appends is measured the same way, and shows up as
+an entry of its own.
+
+For the last two, every attestation carries the command line the kernel
+says it was booted with (`/proc/cmdline`), and lac-verify reports it only
+where one of those digests is of it: as it is or in UTF-16, with or without
+a newline or NUL at the end, and with or without the spaces at its end. The
+text is then as good as measured. Where nothing matches, as when the kernel
+adds to its command line itself (a built-in `CONFIG_CMDLINE` or bootconfig),
+nothing is reported for that event.
+
 What an event says besides its digest is believed only where the digest is a
 digest of it, as for the Secure Boot variables and the command line. An event
 whose data does not match its digest is left out and counted in
-`mismatched`. A program's `claimed_path` is not part of what was measured;
+`mismatched`; for the command line, that is a `grub`, `systemd-boot` or
+`systemd-stub` one. A program's `claimed_path` is not part of what was measured;
 the log can say anything there, and only the digest is evidence.
 
 A log that cannot be put together or read leaves the attestation valid, with

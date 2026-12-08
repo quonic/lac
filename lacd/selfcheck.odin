@@ -172,11 +172,14 @@ heartbeat :: proc(d: ^Daemon) {
 	d.heartbeat_due = now_ns(d) + d.heartbeat_interval
 	d.heartbeats += 1
 
-	processes_checked := check_processes(d)
-	modules_checked := check_modules(d)
+	processes_checked, modules_checked := compare_lists(d)
 
 	b := strings.builder_make(context.temp_allocator)
-	fmt.sbprintf(&b, `{{"type":"heartbeat","count":%d,"uptime_ns":%d,"last_seq":`, d.heartbeats, now_ns(d))
+	fmt.sbprintf(
+		&b,
+		`{{"type":"heartbeat","count":%d,"uptime_ns":%d,"interval_s":%d,"last_seq":`,
+		d.heartbeats, now_ns(d), d.heartbeat_interval / (1000 * MILLISECOND),
+	)
 	if d.seen_events {
 		fmt.sbprintf(&b, "%d", d.last_seq)
 	} else {

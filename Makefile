@@ -51,7 +51,14 @@ SELINUXDIR ?= $(PREFIX)/share/selinux/packages
 
 FIXTURES := $(BUILD)/poke $(BUILD)/game $(BUILD)/reporter $(BUILD)/server $(BUILD)/libinject.so
 
-.PHONY: all build fixtures check vm-test vm-test-service install uninstall selinux selinux-check dist clean
+# The Windows program the tests run under Wine, built only where a MinGW
+# cross compiler is installed.
+MINGW_CC ?= x86_64-w64-mingw32-gcc
+ifneq ($(shell command -v $(MINGW_CC) 2>/dev/null),)
+FIXTURES += $(BUILD)/wingame.exe
+endif
+
+.PHONY: all build fixtures check vm-test vm-test-service vm-test-selinux install uninstall selinux selinux-check dist clean
 all: build $(BUILD)/lac-hwcheck fixtures check
 
 # What "make install" installs, and nothing else.
@@ -87,7 +94,7 @@ $(BUILD)/lac.bpf.o: bpf/lac.bpf.c bpf/lac_event.h $(BUILD)/vmlinux.h $(LIBBPF_DE
 		-I$(BUILD) -I$(LIBBPF_INCLUDEDIR) -Ibpf -c $< -o $(BUILD)/lac.bpf.unlinked.o
 	$(BPFTOOL) gen object $@ $(BUILD)/lac.bpf.unlinked.o
 
-$(BUILD)/lacd: $(wildcard lacd/*.odin lacd/crosscheck/*.odin evidence/*.odin tpm/*.odin) $(BUILD)/lac.bpf.o $(LIBBPF_DEP)
+$(BUILD)/lacd: $(wildcard lacd/*.odin lacd/crosscheck/*.odin lacd/buildid/*.odin evidence/*.odin tpm/*.odin) $(BUILD)/lac.bpf.o $(LIBBPF_DEP)
 	$(ODIN) build lacd -out:$@ -o:speed -vet $(LACD_FLAGS)
 
 # The client as a program. Without a C library and linked statically, so
@@ -120,18 +127,26 @@ $(BUILD)/reporter: tests/fixtures/reporter.c client/lac_client.c client/lac_clie
 	@mkdir -p $(BUILD)
 	$(CC) -O2 -Wall -Werror -Iclient -o $@ tests/fixtures/reporter.c client/lac_client.c
 
-$(BUILD)/server: tests/fixtures/server.c
+$(BUILD)/server: tests/fixtures/server.c client/lac_client.c client/lac_client.h
 	@mkdir -p $(BUILD)
-	$(CC) -O2 -Wall -Werror -o $@ $<
+	$(CC) -O2 -Wall -Werror -Iclient -o $@ tests/fixtures/server.c client/lac_client.c
 
 $(BUILD)/libinject.so: tests/fixtures/inject.c
 	@mkdir -p $(BUILD)
 	$(CC) -O2 -Wall -Werror -shared -fPIC -o $@ $<
 
+# Its sections start at whole pages of the file, as in Wine's own DLLs, so
+# that Wine maps it from the file; at the 512 bytes linkers use by default,
+# Wine copies it into memory instead and it has no file to be hashed by.
+$(BUILD)/wingame.exe: tests/fixtures/wingame.c
+	@mkdir -p $(BUILD)
+	$(MINGW_CC) -O2 -Wall -Werror -static -Wl,--file-alignment,4096 -o $@ $<
+
 # Fails if the BPF object can read or write user memory.
 check: $(BUILD)/lac.bpf.o
 	tools/check-bpf-no-usermem $< $(LIBBPF_INCLUDEDIR)/bpf/bpf_helper_defs.h
 	$(ODIN) test lacd/crosscheck -out:$(BUILD)/crosscheck-test -vet
+	$(ODIN) test lacd/buildid -out:$(BUILD)/buildid-test -vet
 	$(ODIN) test evidence -out:$(BUILD)/evidence-test -vet
 	$(ODIN) test ekroots -out:$(BUILD)/ekroots-test -vet
 
@@ -163,6 +178,14 @@ vm-test-service: all
 	rm -rf $(BUILD)/stage
 	$(MAKE) install PREFIX=/usr DESTDIR=$(BUILD)/stage
 	tools/vmtest service
+
+# lacd as a service with the SELinux module, where SELinux enforces and the
+# files are labeled as on a real installation: a Fedora Cloud image in a
+# throwaway VM. See tools/vmtest-selinux.
+vm-test-selinux: all $(BUILD)/lac.pp
+	rm -rf $(BUILD)/stage-selinux
+	$(MAKE) install PREFIX=/usr DESTDIR=$(BUILD)/stage-selinux
+	tools/vmtest-selinux $(BUILD)/stage-selinux
 
 # The client library for a game's build to link, where its source is not
 # compiled in.

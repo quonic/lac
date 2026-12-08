@@ -6,3 +6,5 @@ hwcheck-results/
 /ek.pub
 /ek.ctx
 /bpf/vmlinux.h
+# What a run of docs/real-game.md collects; it identifies the machine.
+proton-results/

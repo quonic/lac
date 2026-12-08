@@ -3,6 +3,17 @@
 [Unit]
 Description=LAC (Linux Anti-Cheat) daemon
 
+# Early, so that the modules loaded during boot are seen being loaded: in the
+# real root, before systemd-modules-load loads those in modules-load.d and
+# before udev loads the drivers for the hardware it finds. Modules loaded
+# before that, by the initramfs, are reported as they are found at startup.
+# Its records go to the journal, whose socket comes first.
+DefaultDependencies=no
+After=systemd-journald.socket
+Before=systemd-modules-load.service systemd-udevd.service systemd-udev-trigger.service sysinit.target
+Conflicts=shutdown.target
+Before=shutdown.target
+
 [Service]
 Type=notify
 NotifyAccess=main
@@ -47,6 +58,13 @@ ProtectHostname=yes
 DevicePolicy=closed
 DeviceAllow=/dev/tpmrm0 rw
 
+# The TPM's endorsement hierarchy's password, for a machine whose owner set
+# one; see docs/installing.md. systemd does not start the unit at all if the
+# file named here is missing, so it is the owner who adds this line, with
+# "systemctl edit lacd", in one of these forms:
+#LoadCredential=endorsement-auth:/etc/lac/endorsement-auth
+#LoadCredentialEncrypted=endorsement-auth:/etc/lac/endorsement-auth.cred
+
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 RestrictNamespaces=yes
@@ -57,4 +75,4 @@ SystemCallFilter=@system-service bpf perf_event_open
 SystemCallErrorNumber=EPERM
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=sysinit.target
