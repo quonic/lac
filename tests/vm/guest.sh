@@ -1047,6 +1047,45 @@ else
 fi
 
 kill "$lacd" "$bystander" 2>/dev/null
+
+# --- A disagreement between lists, reported without waiting a heartbeat ---
+
+# A module kept out of one list, as something hiding it would: its directory
+# under /sys/module covered by an empty one. With heartbeats three seconds
+# apart, the first heartbeat after finds it, lacd looks again a second later,
+# and reports it then, two seconds before the next heartbeat would have.
+insmod "$modules/dummy.ko.xz" || not_ok "fixture: insmod dummy.ko.xz"
+recheck=$work/recheck.jsonl
+"${as_service[@]}" "$build/lacd" --socket "$(dirname "$socket")/recheck.sock" --heartbeat 3 \
+	>"$recheck" 2>"$work/recheck.err" &
+recheck_lacd=$!
+hidden='"type":"mismatch","check":"module","problem":"not_in_sysfs","name":"dummy"'
+if wait_for '"type":"heartbeat","count":1,' "$recheck" && mount -t tmpfs hidden /sys/module/dummy; then
+	for _ in $(seq 80); do
+		grep -q -- "$hidden" "$recheck" && break
+		sleep 0.1
+	done
+	if grep -q -- "$hidden" "$recheck"; then
+		if grep -q '"type":"heartbeat","count":3,' "$recheck"; then
+			not_ok "a lasting disagreement is reported before the next heartbeat"
+		else
+			ok "a lasting disagreement is reported before the next heartbeat"
+		fi
+		check "but not when it is first found" \
+			grep -q '"type":"heartbeat","count":2,.*"mismatches":0}' "$recheck"
+		wait_for '"type":"heartbeat","count":3,' "$recheck"
+		check "and once" [ "$(grep -c -- "$hidden" "$recheck")" -eq 1 ]
+	else
+		not_ok "a lasting disagreement is reported"
+		cat "$work/recheck.err"
+	fi
+	umount /sys/module/dummy
+else
+	not_ok "test setup: hide a module from /sys/module"
+fi
+kill "$recheck_lacd" 2>/dev/null
+wait "$recheck_lacd" 2>/dev/null
+rmmod dummy
 wait "$lacd" 2>/dev/null
 
 # --- lacd in its SELinux domain ---

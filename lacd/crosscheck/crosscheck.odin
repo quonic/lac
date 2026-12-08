@@ -137,3 +137,35 @@ persisting :: proc(previous, current: []$T, allocator := context.allocator) -> [
 	}
 	return result[:]
 }
+
+// Whether `current` holds a finding that `previous` did not: one that does
+// not count yet, and that the next comparison will confirm or not.
+any_new :: proc(previous, current: []$T) -> bool {
+	outer: for finding in current {
+		for earlier in previous {
+			if finding == earlier {
+				continue outer
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// How long after a new finding the lists are compared again, in
+// nanoseconds. Long enough for a process or module that was coming or going
+// to have finished doing so.
+RECHECK_DELAY :: 1_000_000_000
+
+// When to compare the lists again ahead of the next heartbeat, which
+// compares them anyway, or 0 for not before then. Times are in nanoseconds
+// on one clock. A finding counts once it has been made twice in a row; a new
+// one is checked again after RECHECK_DELAY rather than a whole heartbeat
+// later, so a lasting disagreement is reported within one heartbeat interval
+// and the delay of starting.
+recheck_due :: proc(now, heartbeat_due: i64, found_new: bool) -> i64 {
+	if !found_new || now + RECHECK_DELAY >= heartbeat_due {
+		return 0
+	}
+	return now + RECHECK_DELAY
+}

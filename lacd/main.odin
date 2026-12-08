@@ -84,6 +84,8 @@ Daemon :: struct {
 	canary_page:        rawptr,
 	heartbeat_interval: i64,
 	heartbeat_due:      i64, // in now_ns() time
+	// When to compare the lists again ahead of the heartbeat, or 0.
+	recheck_due:        i64, // in now_ns() time
 	heartbeats:         u64,
 	last_seq:           u64,
 	seen_events:        bool,
@@ -273,6 +275,8 @@ main :: proc() {
 		}
 		if now_ns(&d) >= d.heartbeat_due {
 			heartbeat(&d)
+		} else if d.recheck_due != 0 && now_ns(&d) >= d.recheck_due {
+			compare_lists(&d)
 		}
 		free_all(context.temp_allocator)
 	}
@@ -280,7 +284,11 @@ main :: proc() {
 
 // Milliseconds until lacd next has something to do without being woken.
 next_timeout :: proc(d: ^Daemon) -> i32 {
-	wait := max(min(d.state_check_due, d.heartbeat_due) - now_ns(d), 0)
+	due := min(d.state_check_due, d.heartbeat_due)
+	if d.recheck_due != 0 {
+		due = min(due, d.recheck_due)
+	}
+	wait := max(due - now_ns(d), 0)
 	timeout := i32((wait + MILLISECOND - 1) / MILLISECOND)
 	if snapshot := next_snapshot_timeout(d); snapshot >= 0 {
 		timeout = min(timeout, snapshot)

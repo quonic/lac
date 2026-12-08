@@ -99,8 +99,19 @@ list_proc_pids :: proc() -> (pids: []u32, ok: bool) {
 	return result[:], len(result) > 0
 }
 
-// Compares the two lists of processes. False if they could not be had.
-check_processes :: proc(d: ^Daemon) -> bool {
+// Compares the lists, and has them compared again soon if that found
+// something that does not count yet. False for a list that could not be had.
+compare_lists :: proc(d: ^Daemon) -> (processes_checked: bool, modules_checked: bool) {
+	new_processes, new_modules: bool
+	processes_checked, new_processes = check_processes(d)
+	modules_checked, new_modules = check_modules(d)
+	d.recheck_due = crosscheck.recheck_due(now_ns(d), d.heartbeat_due, new_processes || new_modules)
+	return
+}
+
+// Compares the two lists of processes. Not `checked` if they could not be
+// had; `found_new` if there is a finding the last time did not make.
+check_processes :: proc(d: ^Daemon) -> (checked: bool, found_new: bool) {
 	before := list_kernel_tasks(d) or_return
 	listed := list_proc_pids() or_return
 	in_sessions := make(map[u32]u64, context.temp_allocator)
@@ -109,6 +120,7 @@ check_processes :: proc(d: ^Daemon) -> bool {
 
 	// A finding counts once it has been made twice in a row.
 	unlisted := crosscheck.unlisted_tasks(before, after, listed, context.temp_allocator)
+	found_new = crosscheck.any_new(d.unlisted_tasks[:], unlisted)
 	for task in crosscheck.persisting(d.unlisted_tasks[:], unlisted, context.temp_allocator) {
 		// Whether the process can still be asked for by number says whether
 		// only the listing leaves it out.
@@ -130,6 +142,7 @@ check_processes :: proc(d: ^Daemon) -> bool {
 			append(&unknown, crosscheck.Task{pid, start_ticks})
 		}
 	}
+	found_new = found_new || crosscheck.any_new(d.unknown_tasks[:], unknown[:])
 	for task in crosscheck.persisting(d.unknown_tasks[:], unknown[:], context.temp_allocator) {
 		report_mismatch(d, fmt.tprintf(
 			`{{"type":"mismatch","check":"process","problem":"not_in_kernel_list","tgid":%d}}`,
@@ -138,7 +151,7 @@ check_processes :: proc(d: ^Daemon) -> bool {
 	}
 	clear(&d.unknown_tasks)
 	append(&d.unknown_tasks, ..unknown[:])
-	return true
+	return true, found_new
 }
 
 // lacd hears of a process ending through an event, and an event can be lost
@@ -199,8 +212,8 @@ list_kernel_modules :: proc(d: ^Daemon) -> (names: []string, ok: bool) {
 	return result[:], true
 }
 
-// Compares the lists of modules. False if they could not be had.
-check_modules :: proc(d: ^Daemon) -> bool {
+// Compares the lists of modules, as check_processes does processes.
+check_modules :: proc(d: ^Daemon) -> (checked: bool, found_new: bool) {
 	proc_modules := list_proc_modules() or_return
 	sysfs := list_sysfs_modules() or_return
 	kernel := list_kernel_modules(d) or_return
@@ -210,6 +223,7 @@ check_modules :: proc(d: ^Daemon) -> bool {
 	}
 
 	found := crosscheck.module_mismatches(proc_modules, sysfs, kernel, loaded[:], context.temp_allocator)
+	found_new = crosscheck.any_new(d.module_mismatches[:], found)
 	for mismatch in crosscheck.persisting(d.module_mismatches[:], found, context.temp_allocator) {
 		problem := ""
 		switch mismatch.problem {
@@ -237,7 +251,7 @@ check_modules :: proc(d: ^Daemon) -> bool {
 	for mismatch in found {
 		append(&d.module_mismatches, crosscheck.Module_Mismatch{strings.clone(mismatch.name), mismatch.problem})
 	}
-	return true
+	return true, found_new
 }
 
 // Prints one record for each eBPF program that is loaded and is not lacd's
