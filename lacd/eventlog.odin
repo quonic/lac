@@ -3,9 +3,9 @@ package main
 
 // The TPM event log, which a receiver replays against a quote to learn what
 // the machine booted; see evidence/eventlog.odin. The firmware's part of it
-// is complete by the time lacd starts, so it is read once. So is the kernel
-// command line, which goes into every attestation: some boot loaders log only
-// its digest, and the receiver checks it against that.
+// is complete by the time lacd starts, so it is read once. lacd can start
+// before the TPM's driver is loaded, though, and then the log is not there
+// yet; it is looked for again when asked for.
 
 import "core:crypto/hash"
 import "core:strings"
@@ -14,9 +14,8 @@ import "../evidence"
 import "../tpm"
 
 Event_Log :: struct {
-	data:    []u8, // nil if the machine has none
-	digest:  evidence.Digest,
-	cmdline: []u8,
+	data:   []u8, // nil if the machine has none
+	digest: evidence.Digest,
 }
 
 read_event_log :: proc() -> (log: Event_Log) {
@@ -24,7 +23,6 @@ read_event_log :: proc() -> (log: Event_Log) {
 	if log.data != nil {
 		hash.hash_bytes_to_buffer(.SHA256, log.data, log.digest[:])
 	}
-	log.cmdline = tpm.read_kernel_cmdline()
 	return
 }
 
@@ -33,6 +31,9 @@ event_log_reply :: proc(d: ^Daemon, arguments: string) -> string {
 	offset, ok := parse_decimal(arguments)
 	if !ok {
 		return "error bad request"
+	}
+	if d.event_log.data == nil {
+		d.event_log = read_event_log()
 	}
 	if d.event_log.data == nil {
 		return "error no event log"
