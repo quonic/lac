@@ -18,8 +18,9 @@ EFI_GLOBAL :: "-8be4df61-93ca-11d2-aa0d-00e098032b8c"
 EFI_IMAGE_SECURITY_DATABASE :: "-d719b2cb-3d3a-4596-a3bc-dad00e67656f"
 SHIM_LOCK :: "-605dab50-e046-4300-abb6-3dd810dd8b23"
 
-// efivarfs puts the variable's attributes in front of its value.
-EFI_ATTRIBUTES_SIZE :: 4
+// Where the kernel shows shim's MOK configuration table (shim 15.3 and
+// later): each variable whole, without attributes.
+MOK_VARIABLES :: "/sys/firmware/efi/mok-variables/"
 
 // The record. A value the machine does not expose is null.
 platform_record :: proc() -> string {
@@ -47,7 +48,7 @@ platform_record :: proc() -> string {
 	strings.write_string(&b, `,"db":`)
 	write_signature_lists(&b, "db" + EFI_IMAGE_SECURITY_DATABASE)
 	strings.write_string(&b, `,"mok":`)
-	write_signature_lists(&b, "MokListRT" + SHIM_LOCK)
+	write_mok_list(&b)
 
 	strings.write_string(&b, "}")
 	return strings.to_string(b)
@@ -56,10 +57,10 @@ platform_record :: proc() -> string {
 read_efi_variable :: proc(name: string) -> (value: []u8, ok: bool) {
 	path := strings.concatenate({EFIVARS, name}, context.temp_allocator)
 	data, err := os.read_entire_file(path, context.temp_allocator)
-	if err != nil || len(data) < EFI_ATTRIBUTES_SIZE {
+	if err != nil || len(data) < evidence.EFI_ATTRIBUTES_SIZE {
 		return nil, false
 	}
-	return data[EFI_ATTRIBUTES_SIZE:], true
+	return data[evidence.EFI_ATTRIBUTES_SIZE:], true
 }
 
 write_efi_flag :: proc(b: ^strings.Builder, name: string) {
@@ -143,5 +144,29 @@ write_tainted_modules :: proc(b: ^strings.Builder) {
 // if the machine does not have the variable.
 write_signature_lists :: proc(b: ^strings.Builder, name: string) {
 	data, ok := read_efi_variable(name)
+	evidence.write_json_strings(b, evidence.signature_list_entries(data, context.temp_allocator), ok)
+}
+
+// Writes the keys shim trusts on top of the firmware's. The kernel shows
+// shim's whole list where it can; otherwise shim's run-time copy in efivarfs
+// is read, which shim splits into MokListRT, MokListRT1, MokListRT2, ...
+// when it is too large for one variable.
+write_mok_list :: proc(b: ^strings.Builder) {
+	if data, err := os.read_entire_file(MOK_VARIABLES + "MokListRT", context.temp_allocator); err == nil {
+		evidence.write_json_strings(b, evidence.signature_list_entries(data, context.temp_allocator))
+		return
+	}
+
+	parts := make([dynamic][]u8, context.temp_allocator)
+	for i := 0;; i += 1 {
+		name := i == 0 ? "MokListRT" : fmt.tprintf("MokListRT%d", i)
+		path := strings.concatenate({EFIVARS, name, SHIM_LOCK}, context.temp_allocator)
+		data, err := os.read_entire_file(path, context.temp_allocator)
+		if err != nil {
+			break
+		}
+		append(&parts, data)
+	}
+	data, ok := evidence.join_efi_variable_parts(parts[:], context.temp_allocator)
 	evidence.write_json_strings(b, evidence.signature_list_entries(data, context.temp_allocator), ok)
 }
