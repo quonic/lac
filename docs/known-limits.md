@@ -16,10 +16,10 @@
   [installing.md](installing.md#selinux).
 - There is no distribution package. One would need the Odin compiler to be
   packaged first.
-- A new child process can be looked up by id for an instant before it is
-  marked as part of the session.
-- A process that attaches and exits before lacd has looked at it is reported
-  without its program's name and hash. Its parent is still identified.
+- The program of a process that attaches and exits before lacd has looked
+  at it is found by the path the kernel side recorded. If that file was
+  deleted or replaced in the meantime, the `actor` record names it but has
+  no hash.
 - Hashing runs on lacd's only thread. While it hashes a large file, events
   wait in a 1 MiB buffer; if that fills up, events are dropped, which shows as
   a gap in `seq`.
@@ -72,8 +72,6 @@
 - `kernel_access` covers what the kernel allowed. With lockdown on, the
   kernel refuses most of these operations before LAC is asked, and a refused
   attempt is not reported.
-- On kernels before 6.11, a module's file is compared by inode and size only,
-  not by when it last changed.
 - A module whose path is longer than 255 bytes is reported without its path
   and is not hashed.
 - `iommu` says what the kernel set up. A device can claim to be something

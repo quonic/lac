@@ -90,7 +90,7 @@ programs as a matter of routine.
 
 ```json
 {"type":"heartbeat","count":6,"uptime_ns":5072843346,"last_seq":42,"dropped":0,
- "hooks_checked":5,"hooks_silent":[],"links_checked":15,"links_lost":[],
+ "hooks_checked":5,"hooks_silent":[],"links_checked":17,"links_lost":[],
  "processes_checked":true,"modules_checked":true,"mismatches":0}
 ```
 
@@ -106,7 +106,7 @@ programs as a matter of routine.
 
 Before each heartbeat lacd does something harmless that must reach a hook,
 such as mapping a page nothing can use, and asks the kernel side whether its
-program ran. Five of the fifteen hooks can be set off this way:
+program ran. Five of the seventeen hooks can be set off this way:
 `ptrace_access_check`, `mmap_file`, `file_mprotect`, `perf_event_alloc` and
 `bpf_prog_load`. The rest would need a process to be started or a module to
 be loaded, and are only covered by `links_lost`.
@@ -150,9 +150,13 @@ Nothing below reads the memory of a process.
   files that change while they are being read. The record then has
   `"sha256":null` and a `hash_error` saying which.
 
-An `actor` whose process had already exited has `"exe":null` and
-`"hash_error":"gone"`. The kernel side recorded its parent at the time, so
-`ancestors` is still filled in.
+The kernel side records the program of an `actor` too: its path, as the
+actor saw it, and which file it was. If the process has exited, or runs
+another program, by the time lacd looks, lacd hashes the file at that path
+only if it is still the same one, unchanged, as for module files; `exe` is
+then that path, and the record has `"hash_error":"gone"` or `"changed"` if
+the file was deleted or replaced. The kernel side recorded the actor's parent
+as well, so `ancestors` is still filled in.
 
 ## The platform record
 

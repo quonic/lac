@@ -5,9 +5,9 @@ package main
 // attach-level access to a game, aimed a performance event at one, loaded a
 // module or an eBPF program, or opened a way into kernel memory. The first
 // time one is seen, lacd reports which program it is running, that program's
-// hash, and the same for the processes that started it. All of this is read
-// from /proc, which any user could do; the kernel side only supplies who the
-// actor was.
+// hash, and the same for the processes that started it. The kernel side
+// supplies who the actor was and which file its program was, with that
+// file's path; the rest is read from /proc, which any user could do.
 
 import "core:fmt"
 import "core:os"
@@ -28,7 +28,8 @@ MAX_ANCESTORS :: 4
 // every architecture Linux exposes them on.
 NS_PER_CLOCK_TICK :: 10_000_000
 
-report_actor :: proc(d: ^Daemon, actor: ^Actor) {
+// `exe_path` is the path of the actor's program, as the kernel side recorded it.
+report_actor :: proc(d: ^Daemon, actor: ^Actor, exe_path: string) {
 	id := Actor_Id{actor.tgid, actor.start_ns}
 	if id in d.actors {
 		return
@@ -38,18 +39,24 @@ report_actor :: proc(d: ^Daemon, actor: ^Actor) {
 	}
 	d.actors[id] = {}
 
-	exe, digest, problem := inspect_executable(d, actor.tgid)
+	exe, digest, problem := inspect_executable(d, actor.tgid, &actor.exe)
 	// The actor may have exited and its id been reused while lacd looked.
 	// Only trust what was read if the process is still the same one.
 	_, start_ticks, alive := read_stat(actor.tgid)
 	if !alive || start_ticks != actor.start_ns / NS_PER_CLOCK_TICK {
 		exe, digest, problem = "", "", HASH_GONE
 	}
+	// Gone, or running another program by now: look for the file where the
+	// kernel side saw it.
+	if digest == "" && exe_path != "" && problem != HASH_NOT_A_FILE && problem != HASH_TOO_LARGE {
+		exe = strings.trim_suffix(exe_path, " (deleted)")
+		digest, problem = hash_recorded_file(d, actor.tgid, exe_path, &actor.exe)
+	}
 
 	b := strings.builder_make(context.temp_allocator)
 	fmt.sbprintf(&b, `{{"type":"actor","tgid":%d,"start_ns":%d,"comm":`, actor.tgid, actor.start_ns)
 	write_json_string(&b, actor.comm[:])
-	fmt.sbprintf(&b, `,"exe_dev":%d,"exe_ino":%d,"exe":`, actor.exe_dev, actor.exe_ino)
+	fmt.sbprintf(&b, `,"exe_dev":%d,"exe_ino":%d,"exe":`, actor.exe.dev, actor.exe.ino)
 	write_json_string_or_null(&b, exe)
 	strings.write_byte(&b, ',')
 	write_json_digest(&b, digest, problem)
@@ -83,13 +90,14 @@ report_actor :: proc(d: ^Daemon, actor: ^Actor) {
 
 // The program a process is running and its hash. /proc/<pid>/exe leads to
 // the file itself, even if it has been renamed or deleted since it started.
-inspect_executable :: proc(d: ^Daemon, pid: u32) -> (exe: string, digest: string, problem: string) {
+// With `expected`, a program that is not that file is not hashed.
+inspect_executable :: proc(d: ^Daemon, pid: u32, expected: ^File_Identity = nil) -> (exe: string, digest: string, problem: string) {
 	link := fmt.ctprintf("/proc/%d/exe", pid)
 	exe = strings.trim_suffix(read_link(link), " (deleted)")
 	if exe == "" {
 		return "", "", HASH_GONE
 	}
-	digest, problem = hash_file(d, link)
+	digest, problem = hash_file(d, link, expected)
 	return
 }
 

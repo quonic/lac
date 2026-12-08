@@ -4,6 +4,7 @@ package main
 import "core:crypto/hash"
 import "core:encoding/hex"
 import "core:fmt"
+import "core:strings"
 import "core:sys/linux"
 
 // Identifies one state of one file. A digest is reused for as long as these
@@ -15,15 +16,6 @@ File_Version :: struct {
 	size:       u64,
 	mtime_sec:  i64,
 	mtime_nsec: u32,
-	ctime_sec:  i64,
-	ctime_nsec: u32,
-}
-
-// What the kernel side saw of a file at the moment the kernel used it.
-File_Identity :: struct {
-	ino:        u64,
-	size:       u64,
-	// Both 0 if the kernel side could not tell.
 	ctime_sec:  i64,
 	ctime_nsec: u32,
 }
@@ -68,12 +60,11 @@ hash_file :: proc(d: ^Daemon, path: cstring, expected: ^File_Identity = nil) -> 
 	if !linux.S_ISREG(st.mode) {
 		return "", HASH_NOT_A_FILE
 	}
+	// The device is not compared: what the kernel side reads from the
+	// superblock is not always what stat reports, on btrfs for one.
 	if expected != nil {
-		if u64(st.ino) != expected.ino || st.size != expected.size {
-			return "", HASH_CHANGED
-		}
-		timed := expected.ctime_sec != 0 || expected.ctime_nsec != 0
-		if timed && (st.ctime.sec != expected.ctime_sec || st.ctime.nsec != expected.ctime_nsec) {
+		if u64(st.ino) != expected.ino || st.size != expected.size ||
+		   st.ctime.sec != expected.ctime_sec || st.ctime.nsec != expected.ctime_nsec {
 			return "", HASH_CHANGED
 		}
 	}
@@ -145,4 +136,23 @@ hash_file :: proc(d: ^Daemon, path: cstring, expected: ^File_Identity = nil) -> 
 	digest = string(hex.encode(sum[:]))
 	d.digests[version] = digest
 	return digest, ""
+}
+
+// Hashes the file a process `tgid` used, from the path the kernel side
+// recorded as that process saw it, and only if it is still the file
+// `expected` describes. The process is tried first, which matters if it runs
+// in a container; if it is gone, the path is tried as lacd sees it.
+hash_recorded_file :: proc(d: ^Daemon, tgid: u32, path: string, expected: ^File_Identity) -> (digest: string, problem: string) {
+	if path == "" {
+		return "", HASH_UNREADABLE
+	}
+	// The kernel marks the path of a file that no longer has a name.
+	if strings.has_suffix(path, " (deleted)") {
+		return "", HASH_GONE
+	}
+	digest, problem = hash_file(d, fmt.ctprintf("/proc/%d/root%s", tgid, path), expected)
+	if digest == "" && problem != HASH_NOT_A_FILE && problem != HASH_TOO_LARGE {
+		digest, problem = hash_file(d, fmt.ctprintf("%s", path), expected)
+	}
+	return
 }

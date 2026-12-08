@@ -39,16 +39,27 @@ Event_Header :: struct {
 	_:          u32,
 }
 
+// struct lac_file_id: one state of one file, as the kernel side saw it.
+File_Identity :: struct {
+	ino:        u64,
+	size:       u64,
+	ctime_sec:  i64,
+	ctime_nsec: u32,
+	dev:        u32,
+}
+
+// The path of the actor's program follows the event's struct, exe_path_len
+// bytes long including its NUL (see event_path).
 Actor :: struct {
-	start_ns: u64,
-	exe_ino:  u64,
-	exe_dev:  u32,
-	tgid:     u32,
-	pid:      u32,
-	ppid:     u32,
-	uid:      u32,
-	_:        u32,
-	comm:     [COMM_LEN]u8,
+	start_ns:     u64,
+	exe:          File_Identity,
+	tgid:         u32,
+	pid:          u32,
+	ppid:         u32,
+	uid:          u32,
+	exe_path_len: i32,
+	_:            u32,
+	comm:         [COMM_LEN]u8,
 }
 
 Access_Event :: struct {
@@ -216,16 +227,17 @@ Vma_Record :: struct {
 
 #assert(size_of(Task_Record) == 24)
 #assert(size_of(Event_Header) == 24)
-#assert(size_of(Actor) == 56)
-#assert(size_of(Access_Event) == 104)
+#assert(size_of(File_Identity) == 32)
+#assert(size_of(Actor) == 80)
+#assert(size_of(Access_Event) == 128)
 #assert(size_of(Map_Event) == 48)
 #assert(size_of(Process_Event) == 48)
-#assert(size_of(Module_Event) == 440)
-#assert(size_of(Bpf_Prog_Event) == 104)
-#assert(size_of(Kernel_Access_Event) == 88)
-#assert(size_of(Perf_Event) == 120)
-#assert(size_of(Connect_Event) == 104)
-#assert(size_of(Module_Free_Event) == 136)
+#assert(size_of(Module_Event) == 464)
+#assert(size_of(Bpf_Prog_Event) == 128)
+#assert(size_of(Kernel_Access_Event) == 112)
+#assert(size_of(Perf_Event) == 144)
+#assert(size_of(Connect_Event) == 128)
+#assert(size_of(Module_Free_Event) == 160)
 #assert(size_of(Listed_Task) == 24)
 #assert(size_of(Listed_Prog) == 40)
 #assert(size_of(Vma_Record) == 32)
