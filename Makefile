@@ -28,7 +28,7 @@ ifneq ($(shell command -v $(MINGW_CC) 2>/dev/null),)
 FIXTURES += $(BUILD)/wingame.exe
 endif
 
-.PHONY: all check vm-test vm-test-service install uninstall selinux selinux-check clean
+.PHONY: all check vm-test vm-test-service vm-test-selinux install uninstall selinux selinux-check clean
 all: $(BUILD)/lacd $(BUILD)/lac $(BUILD)/lac-verify $(BUILD)/lac-hwcheck $(FIXTURES) check
 
 # Static libbpf and its headers, from the pinned submodule. Built
@@ -56,7 +56,7 @@ $(BUILD)/lac.bpf.o: bpf/lac.bpf.c bpf/lac_event.h $(BUILD)/vmlinux.h $(LIBBPF_A)
 		-I$(BUILD) -I$(LIBBPF_OUT) -Ibpf -c $< -o $(BUILD)/lac.bpf.unlinked.o
 	$(BPFTOOL) gen object $@ $(BUILD)/lac.bpf.unlinked.o
 
-$(BUILD)/lacd: $(wildcard lacd/*.odin lacd/crosscheck/*.odin evidence/*.odin tpm/*.odin) $(BUILD)/lac.bpf.o $(LIBBPF_A)
+$(BUILD)/lacd: $(wildcard lacd/*.odin lacd/crosscheck/*.odin lacd/buildid/*.odin evidence/*.odin tpm/*.odin) $(BUILD)/lac.bpf.o $(LIBBPF_A)
 	$(ODIN) build lacd -out:$@ -o:speed -vet
 
 # The client as a program. Without a C library and linked statically, so
@@ -89,9 +89,9 @@ $(BUILD)/reporter: tests/fixtures/reporter.c client/lac_client.c client/lac_clie
 	@mkdir -p $(BUILD)
 	$(CC) -O2 -Wall -Werror -Iclient -o $@ tests/fixtures/reporter.c client/lac_client.c
 
-$(BUILD)/server: tests/fixtures/server.c
+$(BUILD)/server: tests/fixtures/server.c client/lac_client.c client/lac_client.h
 	@mkdir -p $(BUILD)
-	$(CC) -O2 -Wall -Werror -o $@ $<
+	$(CC) -O2 -Wall -Werror -Iclient -o $@ tests/fixtures/server.c client/lac_client.c
 
 $(BUILD)/libinject.so: tests/fixtures/inject.c
 	@mkdir -p $(BUILD)
@@ -108,6 +108,7 @@ $(BUILD)/wingame.exe: tests/fixtures/wingame.c
 check: $(BUILD)/lac.bpf.o
 	tools/check-bpf-no-usermem $<
 	$(ODIN) test lacd/crosscheck -out:$(BUILD)/crosscheck-test -vet
+	$(ODIN) test lacd/buildid -out:$(BUILD)/buildid-test -vet
 	$(ODIN) test evidence -out:$(BUILD)/evidence-test -vet
 	$(ODIN) test ekroots -out:$(BUILD)/ekroots-test -vet
 
@@ -127,6 +128,14 @@ vm-test-service: all
 	rm -rf $(BUILD)/stage
 	$(MAKE) install PREFIX=/usr DESTDIR=$(BUILD)/stage
 	tools/vmtest service
+
+# lacd as a service with the SELinux module, where SELinux enforces and the
+# files are labeled as on a real installation: a Fedora Cloud image in a
+# throwaway VM. See tools/vmtest-selinux.
+vm-test-selinux: all $(BUILD)/lac.pp
+	rm -rf $(BUILD)/stage-selinux
+	$(MAKE) install PREFIX=/usr DESTDIR=$(BUILD)/stage-selinux
+	tools/vmtest-selinux $(BUILD)/stage-selinux
 
 # The client library for a game's build to link, where its source is not
 # compiled in.

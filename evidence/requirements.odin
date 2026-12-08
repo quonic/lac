@@ -15,11 +15,17 @@ Requirement :: enum {
 	// passthrough. Some machines put a device in passthrough on their own,
 	// often an integrated graphics chip; they do not meet this.
 	Iommu,
+	// lacd's heartbeats keep coming: one has been seen within two of the
+	// intervals lacd states, on the receiver's clock, and none came more
+	// than two intervals after the one before it, on lacd's. Needs a
+	// receiver state; see state.odin.
+	Heartbeat,
 }
 Requirements :: bit_set[Requirement]
 
 REQUIREMENT_NAMES := [Requirement]string {
-	.Iommu = "iommu",
+	.Iommu     = "iommu",
+	.Heartbeat = "heartbeat",
 }
 
 // The domain types of an IOMMU group that keep its devices to the memory
@@ -59,7 +65,18 @@ unmet_requirements :: proc(report: Report, required: Requirements) -> (unmet: Re
 	// lost and the ones it has are all there were.
 	from_start := report.first - report.lost == 1
 
-	stated := false
+	stated, any_unmet, _ := read_iommu(report)
+	if any_unmet || from_start && !stated {
+		unmet += {.Iommu}
+	}
+	return
+}
+
+// What the records of a report say about the IOMMU: whether any says
+// anything, whether any says the requirement is unmet, and whether the last
+// one that says something says it is met.
+@(private)
+read_iommu :: proc(report: Report) -> (stated, any_unmet, last_met: bool) {
 	for record in report.records {
 		value, err := json.parse_string(record, .JSON, true, context.temp_allocator)
 		object, is_object := value.(json.Object)
@@ -72,12 +89,8 @@ unmet_requirements :: proc(report: Report, required: Requirements) -> (unmet: Re
 			continue
 		}
 		stated = true
-		if !iommu_confines_devices(iommu) {
-			unmet += {.Iommu}
-		}
-	}
-	if from_start && !stated {
-		unmet += {.Iommu}
+		last_met = iommu_confines_devices(iommu)
+		any_unmet ||= !last_met
 	}
 	return
 }

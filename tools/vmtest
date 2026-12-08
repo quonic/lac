@@ -37,8 +37,12 @@ log=build/vm-test${mode:+-$mode}.log
 mkdir -p build
 
 run=(--run)
-[ -n "${LAC_KERNEL:-}" ] && run+=("$LAC_KERNEL")
 qemu_opts=()
+if [ -n "${LAC_KERNEL:-}" ]; then
+	# A kernel built elsewhere may leave the BPF LSM out of its default
+	# list; this is the order Fedora's kernel uses.
+	run+=("$LAC_KERNEL" --append lsm=lockdown,capability,landlock,yama,integrity,selinux,bpf)
+fi
 
 # A TPM made anew each time and discarded afterwards. Where swtpm_setup can,
 # it is made as a TPM maker would: with endorsement keys and certificates for
@@ -53,6 +57,25 @@ cleanup() {
 	rm -rf "$tpm"
 }
 trap cleanup EXIT
+
+# virtme-ng unpacks the upstream kernels it downloads with dpkg. Where there
+# is none, ar and tar do the same.
+if [[ ${LAC_KERNEL:-} =~ ^v[0-9] ]] && ! command -v dpkg >/dev/null; then
+	mkdir "$tpm/bin"
+	cat >"$tpm/bin/dpkg" <<-'EOF'
+		#!/bin/bash
+		set -euo pipefail
+		[ "$1" = -x ] || { echo "vmtest's dpkg: only -x is supported" >&2; exit 2; }
+		deb=$(realpath "$2") dir=$(realpath -m "$3")
+		mkdir -p "$dir"
+		cd "$(mktemp -d)"
+		ar x "$deb"
+		tar -xf data.tar* -C "$dir"
+		rm -rf "$PWD"
+	EOF
+	chmod +x "$tpm/bin/dpkg"
+	PATH=$tpm/bin:$PATH
+fi
 if command -v swtpm >/dev/null && command -v swtpm_setup >/dev/null &&
 	[ -x /usr/bin/swtpm_localca ]; then
 	ca=$PWD/build/swtpm-ca
@@ -103,13 +126,16 @@ if [ "$mode" = service ]; then
 	# it to go by. The boot goes to the usual target whatever this machine
 	# has planned for its own next boot.
 	run+=(--systemd --disable-microvm --memory 2G --append enforcing=0
-		--append systemd.unit=multi-user.target)
+		--append systemd.unit=multi-user.target --append ima_policy=tcb)
 	script="tests/vm/service.sh build"
 elif [ -z "$mode" ]; then
 	# An Intel IOMMU, which needs the q35 machine type and, in distribution
 	# kernels, the kernel to be told to use it; and a PCI device no driver
 	# takes, which the tests switch to passthrough.
 	run+=(--disable-microvm --append intel_iommu=on)
+	# IMA measures what root runs and reads into register 10, for lacd to
+	# hand out its log.
+	run+=(--append ima_policy=tcb)
 	qemu_opts+=("-machine q35 -device intel-iommu,intremap=off -device edu")
 	# The runtime is put together in the guest's memory for each use.
 	steam=${LAC_STEAM_RUNTIME-$HOME/.local/share/Steam/steamapps/common/SteamLinuxRuntime_sniper}

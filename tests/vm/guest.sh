@@ -74,7 +74,7 @@ reported() {
 
 # Three copies of one library, so that each way of loading it is a file of
 # its own with the same known hash.
-for name in libpreload.so libplugin.so libvanishing.so; do
+for name in libpreload.so libplugin.so libvanishing.so libbrief.so libbriefdeleted.so libbriefchanged.so libkept.so; do
 	cp "$build/libinject.so" "$work/$name"
 done
 inject_hash=$(sha256 "$build/libinject.so")
@@ -88,9 +88,26 @@ capabilities=$(sed -n 's/^CapabilityBoundingSet=//p' "$(dirname "$0")/../../pack
 [ -n "$capabilities" ] || not_ok "test setup: the service unit names no capabilities"
 as_service=(setpriv --bounding-set "-all,$capabilities")
 
-"${as_service[@]}" "$build/lacd" --socket "$socket" --heartbeat 1 >"$events" 2>"$work/lacd.err" &
+# Modules loaded before lacd starts, as the initramfs loads them before the
+# service. The file macvlan was loaded from is then replaced with vxcan's, as
+# if it had been loaded from another file than the one there now.
+modprobe vxcan && modprobe macvlan || not_ok "fixture: modprobe vxcan macvlan"
+vxcan_file=$(modinfo -n vxcan) macvlan_file=$(modinfo -n macvlan)
+cp "$macvlan_file" "$work/macvlan.ko.orig" && cp "$vxcan_file" "$macvlan_file" ||
+	not_ok "fixture: replace $macvlan_file"
+modules_before=$(wc -l </proc/modules)
+
+"${as_service[@]}" "$build/lacd" --socket "$socket" --heartbeat 1 --ima-log >"$events" 2>"$work/lacd.err" &
 lacd=$!
 check "lacd loads and attaches" wait_for '"type":"ready"'
+check "a module loaded before lacd is reported, with its file and that the file has its build ID" \
+	wait_for "\"type\":\"existing_module\",\"name\":\"vxcan\",\"taint\":\"\",\"build_id\":\"[0-9a-f]\{40\}\",\"path\":\"[^\"]*/vxcan.ko[^\"]*\",\"sha256\":\"$(sha256 "$vxcan_file")\",\"build_id_matches\":true}"
+check "a module whose file is not the one it was loaded from is reported as such" \
+	wait_for '"type":"existing_module","name":"macvlan",.*"build_id_matches":false}'
+cp "$work/macvlan.ko.orig" "$macvlan_file"
+listed=$(sed -n 's/.*"type":"existing_modules","listed":true,"count":\([0-9]*\)}.*/\1/p' "$events")
+check "every module loaded when lacd started is reported ($modules_before in /proc/modules, ${listed:-none} reported)" \
+	[ "${listed:-0}" -eq "$modules_before" -a "$(count '"type":"existing_module",')" -eq "$modules_before" ]
 check "lacd says whether it could list the eBPF programs loaded before it" \
 	seen '"type":"existing_bpf_progs","listed":true,"count":[0-9]'
 check "lacd prints a platform record" seen '"type":"platform","secure_boot":'
@@ -109,6 +126,7 @@ fi
 
 LD_PRELOAD=$work/libpreload.so "$build/game" "$socket" \
 	"$work/libplugin.so" "$work/libvanishing.so" "$work/device" \
+	"$work/libbrief.so" "$work/libbriefdeleted.so" "$work/libbriefchanged.so" "$work/libkept.so" \
 	>"$work/game.out" 2>"$work/game.err" &
 game=$!
 sleep 300 &
@@ -134,7 +152,7 @@ check "lacd's own program is reported with its hash" \
 	wait_for "\"type\":\"mapping\",\"session\":1,\"tgid\":$lacd,\"path\":\"[^\"]*/lacd\",.*\"sha256\":\"$(sha256 "$build/lacd")\""
 check "lacd prints heartbeats" wait_for '"type":"heartbeat","count":3,'
 check "a heartbeat says that the hooks and the lists were checked" \
-	seen '"type":"heartbeat",.*"hooks_checked":5,"hooks_silent":\[\],"links_checked":1[0-9],"links_lost":\[\],"processes_checked":true,"modules_checked":true,"mismatches":0}'
+	seen '"type":"heartbeat",.*"hooks_checked":5,"hooks_silent":\[\],"links_checked":2[0-9],"links_lost":\[\],"processes_checked":true,"modules_checked":true,"mismatches":0}'
 
 # --- Access from other processes ---
 
@@ -182,8 +200,20 @@ kill -STOP "$lacd"
 vanished=$!
 wait "$vanished"
 kill -CONT "$lacd"
-check "an actor that already exited is still reported, with its parent" \
-	wait_for "\"type\":\"actor\",\"tgid\":$vanished,.*\"exe\":null,\"sha256\":null,\"hash_error\":\"gone\",\"ancestors\":\[{\"tgid\":$$,\"exe\":\"[^\"]*/bash\""
+check "an actor that already exited is still reported, with its program and parent" \
+	wait_for "\"type\":\"actor\",\"tgid\":$vanished,.*\"exe\":\"[^\"]*/poke\",\"sha256\":\"$(sha256 "$build/poke")\",\"ancestors\":\[{\"tgid\":$$,\"exe\":\"[^\"]*/bash\""
+
+# One whose program is replaced by another file before lacd looks.
+cp "$build/poke" "$work/replaced"
+kill -STOP "$lacd"
+"$work/replaced" vmread "$pid" &
+replaced=$!
+wait "$replaced"
+cp "$build/game" "$work/replacement"
+mv "$work/replacement" "$work/replaced"
+kill -CONT "$lacd"
+check "an actor whose program was replaced afterwards is not hashed" \
+	wait_for "\"type\":\"actor\",\"tgid\":$replaced,.*\"exe\":\"$work/replaced\",\"sha256\":null,\"hash_error\":\"changed\","
 
 # --- Executable memory in the game ---
 
@@ -202,6 +232,14 @@ check "a file that exists only in memory is reported and not read" \
 	wait_for "$(mapping "$pid" memfd:lac-test "\"memory_backed\":true,.*\"sha256\":null,\"hash_error\":\"memory-backed\"")"
 check "a mapped device is reported and not opened" \
 	wait_for "$(mapping "$pid" /device "\"sha256\":null,\"hash_error\":\"not a regular file\"")"
+check "a file mapped and unmapped before lacd looks is reported with its hash" \
+	wait_for "$(mapping "$pid" /libbrief.so "\"unmapped\":true,\"sha256\":\"$inject_hash\"")"
+check "a file still mapped when lacd looks is reported once" \
+	[ "$(count "$(mapping "$pid" /libplugin.so "")")" -eq 1 ]
+check "a briefly mapped file that was deleted afterwards is not hashed" \
+	wait_for "$(mapping "$pid" /libbriefdeleted.so "\"unmapped\":true,\"sha256\":null,\"hash_error\":\"gone\"")"
+check "a briefly mapped file that changed afterwards is not hashed" \
+	wait_for "$(mapping "$pid" /libbriefchanged.so "\"unmapped\":true,\"sha256\":null,\"hash_error\":\"changed\"")"
 check "memory made executable after writing is reported" \
 	wait_for "\"kind\":\"exec_map\",\"session\":$session,\"tgid\":$pid,.*\"via\":\"mprotect\",\"anonymous\":true,\"writable\":false"
 check "executable memory without a file is counted" \
@@ -211,7 +249,42 @@ check "a change hidden by the rate limit is found afterwards" \
 check "the program a child switched to is reported" \
 	wait_for "$(mapping "$execed" "" "\"sha256\":\"$(sha256 "$(command -v sleep)")\"")"
 
-if seen '"kind":"access_check".*"actor_comm":"lacd"'; then
+# --- Changes to a file the game has mapped executable ---
+
+kept=$work/libkept.so
+check "a library kept mapped is reported" \
+	wait_for "$(mapping "$pid" /libkept.so "\"unmapped\":false,\"sha256\":\"$inject_hash\"")"
+kept_ino=$(stat -c %i "$kept")
+file_write() { # file_write <change> <writer's name>
+	echo "\"kind\":\"mapped_file_write\",\"session\":$session,\"change\":\"$1\",\"dev\":[0-9]*,\"ino\":$kept_ino,.*\"actor_comm\":\"$2\"}"
+}
+rehashed() { wait_for "$(mapping "$pid" /libkept.so "\"sha256\":\"$(sha256 "$kept")\"")"; }
+
+printf 'x' | dd of="$kept" oflag=append conv=notrunc status=none
+check "opening a mapped library for writing is reported" wait_for "$(file_write open dd)"
+check "writing to a mapped library is reported with the writer" wait_for "$(file_write write dd)"
+check "lacd hashes a mapped library again after a write" rehashed
+fallocate -l 65536 "$kept"
+check "fallocate on a mapped library is reported" wait_for "$(file_write write fallocate)"
+check "lacd hashes it again after fallocate" rehashed
+truncate -s 32768 "$kept"
+check "truncating a mapped library is reported" wait_for "$(file_write truncate truncate)"
+"$build/poke" mapwrite "$kept" || not_ok "fixture: poke mapwrite"
+check "a writable shared mapping of a mapped library is reported" \
+	wait_for "$(file_write shared_mapping poke)"
+check "lacd hashes it again after a write through a mapping" rehashed
+# What a package manager does: write a new file and rename it over the old.
+cp "$build/libinject.so" "$work/libkept.new"
+mv "$work/libkept.new" "$kept"
+sleep 0.3
+if seen "\"kind\":\"mapped_file_write\",.*\"actor_comm\":\"\(cp\|mv\)\"}"; then
+	not_ok "replacing a mapped library by rename is not reported"
+else
+	ok "replacing a mapped library by rename is not reported"
+fi
+
+# Its threads are named lacd-hash and lacd-tpm.
+if seen '"kind":"access_check".*"actor_comm":"lacd'; then
 	not_ok "lacd's own inspection of the game is not reported"
 else
 	ok "lacd's own inspection of the game is not reported"
@@ -235,12 +308,84 @@ check "a hardware breakpoint in the game is reported" wait_for "$(perf_event "$s
 cp "$build/libinject.so" "$work/probed"
 "$build/poke" uprobe "$work/probed" || not_ok "fixture: poke uprobe"
 check "a user-space probe is reported whatever it is aimed at" wait_for "$(perf_event 0 0 uprobe)"
+
+# Placing a user-space probe, whichever way it is done.
+uprobe_event() { # uprobe_event <session> <file> <offset> <placer's program>
+	echo "\"kind\":\"uprobe\",\"session\":$1,\"dev\":[0-9]*,\"ino\":$(stat -c %i "$2"),\"offset\":$3,.*\"actor_comm\":\"$4\"}"
+}
+check "a probe opened as a perf event is reported with its file and offset" \
+	wait_for "$(uprobe_event 0 "$work/probed" 0 poke)"
+tracing=/sys/kernel/tracing
+mountpoint -q "$tracing" || mount -t tracefs tracefs "$tracing"
+tracefs_probe() { # tracefs_probe <name> <file> <offset>: defines and enables a probe
+	sh -c 'echo "p:$2 $3:$4" >>"$1/uprobe_events" && echo 1 >"$1/events/uprobes/$2/enable"' \
+		tracefs "$tracing" "$@"
+}
+tracefs_probe lac_probed "$work/probed" 0 || not_ok "fixture: a probe through tracefs"
+check "a probe placed through tracefs is reported with its file and offset" \
+	wait_for "$(uprobe_event 0 "$work/probed" 0 sh)"
+"$build/poke" uprobe-multi "$work/probed" 32 || not_ok "fixture: poke uprobe-multi"
+check "a probe placed by a uprobe_multi link is reported with its file and offset" \
+	wait_for "$(uprobe_event 0 "$work/probed" 32 poke)"
+check "a link that probes a file in two places is reported once" \
+	[ "$(count "$(uprobe_event 0 "$work/probed" '\(32\|48\)' poke)")" -eq 1 ]
+# The game's own program, at its entry point, where an instruction starts.
+entry=$(od -An -t u8 -j 24 -N 8 "$build/game" | tr -d ' ')
+entry=$(readelf -lW "$build/game" | awk -v at="$entry" '$1 == "LOAD" {
+	offset = strtonum($2); start = strtonum($3)
+	if (at >= start && at < start + strtonum($5)) { print at - start + offset; exit }
+}')
+tracefs_probe lac_game "$build/game" "$entry" || not_ok "fixture: a probe on the game through tracefs"
+check "a probe on a file the game maps names the game's session and the file" \
+	wait_for "\"kind\":\"uprobe\",\"session\":$session,\"dev\":[0-9]*,\"ino\":$(stat -c %i "$build/game"),\"offset\":$entry,\"path\":\"[^\"]*/game\",.*\"actor_comm\":\"sh\"}"
+for name in lac_probed lac_game; do
+	echo 0 >"$tracing/events/uprobes/$name/enable"
+	echo "-:$name" >>"$tracing/uprobe_events"
+done
 "$build/poke" perf "$bystander" || not_ok "fixture: poke perf on the bystander"
 sleep 0.3
 if seen '"kind":"perf","session":0,.*"pmu":"software"'; then
 	not_ok "a performance counter on an unregistered process is not reported"
 else
 	ok "a performance counter on an unregistered process is not reported"
+fi
+
+# Events on whole CPUs, which see every process that runs there.
+cpu_wide() { # cpu_wide <actor pid>
+	echo "\"kind\":\"perf\",\"session\":0,\"target_tgid\":0,.*\"cpu\":[0-9]*,\"sample_type\":12289,\"exclude_user\":false,.*\"actor_tgid\":$1,"
+}
+"$build/poke" perf-cpu regs &
+sampler=$!
+wait "$sampler" || not_ok "fixture: poke perf-cpu regs"
+check "a sampling event on a whole CPU that takes user registers and stack is reported" \
+	wait_for "$(cpu_wide "$sampler")"
+check "one on each of the $(nproc) CPUs is reported once" [ "$(count "$(cpu_wide "$sampler")")" -eq 1 ]
+"$build/poke" perf-cpu count &
+counter=$!
+wait "$counter" || not_ok "fixture: poke perf-cpu count"
+sleep 0.3
+if seen "\"kind\":\"perf\",.*\"actor_tgid\":$counter,"; then
+	not_ok "an event on a whole CPU that only counts is not reported"
+else
+	ok "an event on a whole CPU that only counts is not reported"
+fi
+# One opened before a game starts.
+"$build/poke" perf-cpu regs hold >"$work/holding.out" &
+holder=$!
+wait_for '^holding' "$work/holding.out" || not_ok "fixture: poke perf-cpu regs hold"
+LAC_SOCKET=$socket "$build/lac" run -- sh -c 'echo $$ >"$1"' observed "$work/observed.pid"
+observed=$(sed -n 's/.*"type":"session","session":\([0-9]*\),"tgid":'"$(cat "$work/observed.pid")"',.*/\1/p' "$events")
+[ -n "$observed" ] || not_ok "fixture: lac run to see an event opened earlier"
+existing_perf="\"type\":\"existing_perf\",\"session\":$observed,.*\"sample_type\":12289,\"exclude_user\":false,.*\"actor_tgid\":$holder,"
+check "an event on a whole CPU opened before a game started is listed for it" seen "$existing_perf"
+check "and listed once although it is open on every CPU" [ "$(count "$existing_perf")" -eq 1 ]
+check "the listing says it was made" \
+	seen "\"type\":\"existing_perf_events\",\"session\":$observed,\"listed\":true,\"count\":1}"
+kill "$holder"
+if seen '"kind":"perf",.*"actor_comm":"lacd"}'; then
+	not_ok "lacd's own performance events are not reported"
+else
+	ok "lacd's own performance events are not reported"
 fi
 
 # --- Kernel modules ---
@@ -252,8 +397,17 @@ module_load() { # module_load <name> <taints> <from file> <path, quoted, or null
 module() { # module <name> <path, quoted, or null> <rest of the record>
 	echo "\"type\":\"module\",\"name\":\"$1\",\"path\":$2,$3"
 }
-xz -dc "$modules/dummy.ko.xz" >"$work/dummy.ko"
-xz -dc "$modules/nlmon.ko.xz" >"$work/nlmon.ko"
+# Distributions compress modules with xz or zstd.
+module_file() { ls "$modules/$1.ko"* | head -n 1; }
+decompress() {
+	case $1 in
+	*.xz) xz -dc "$1" ;;
+	*.zst) zstd -dcq "$1" ;;
+	*) cat "$1" ;;
+	esac
+}
+decompress "$(module_file dummy)" >"$work/dummy.ko"
+decompress "$(module_file nlmon)" >"$work/nlmon.ko"
 # Without the marker at its very end, the kernel does not take a module as
 # signed.
 head -c -28 "$work/dummy.ko" >"$work/unsigned.ko"
@@ -268,11 +422,12 @@ rmmod dummy
 check "a module being removed is reported" \
 	wait_for '"kind":"module_free","name":"dummy",.*"actor_comm":"rmmod"}'
 
-insmod "$modules/ifb.ko.xz" || not_ok "fixture: insmod ifb.ko.xz"
+ifb=$(module_file ifb)
+insmod "$ifb" || not_ok "fixture: insmod $ifb"
 check "a compressed module is reported with the file as it is on disk" \
-	wait_for "$(module_load ifb 0 true "\"$modules/ifb.ko.xz\"" insmod)"
+	wait_for "$(module_load ifb 0 true "\"$ifb\"" insmod)"
 check "a compressed module's file is hashed" \
-	wait_for "$(module ifb "\"$modules/ifb.ko.xz\"" "\"sha256\":\"$(sha256 "$modules/ifb.ko.xz")\"")"
+	wait_for "$(module ifb "\"$ifb\"" "\"sha256\":\"$(sha256 "$ifb")\"")"
 rmmod ifb
 
 # An unsigned module, whose file changes before lacd gets to look at it.
@@ -286,7 +441,7 @@ check "an unsigned module is reported as tainting" \
 check "a module file that changed after loading is not hashed" \
 	wait_for "$(module dummy "\"$work/unsigned.ko\"" '"sha256":null,"hash_error":"changed"')"
 check "the kernel allowing an unsigned module is reported" \
-	wait_for '"kind":"kernel_access","access":"unsigned_module",.*"actor_comm":"insmod"}'
+	wait_for '"kind":"kernel_access","access":"unsigned_module","allowed":true,.*"actor_comm":"insmod"}'
 wait_for '"type":"kernel_state","tainted":[0-9]'
 tainted=$(grep '"type":"kernel_state"' "$events" | tail -n 1 | sed 's/.*"tainted":\([0-9]*\).*/\1/')
 if [ -n "$tainted" ] && [ $((tainted & unsigned_taint)) -ne 0 ]; then
@@ -295,6 +450,45 @@ else
 	not_ok "a change in the kernel's taint flags is reported (tainted=${tainted:-none})"
 fi
 rmmod dummy
+
+# One rewritten in place, keeping its inode and size.
+cp "$work/dummy.ko" "$work/rewritten.ko"
+kill -STOP "$lacd"
+insmod "$work/rewritten.ko" || not_ok "fixture: insmod rewritten.ko"
+# Later than the copy by more than the kernel's clock tick for file times.
+sleep 0.1
+printf 'X' | dd of="$work/rewritten.ko" bs=1 seek=64 conv=notrunc status=none
+kill -CONT "$lacd"
+check "a module file rewritten in place after loading is not hashed" \
+	wait_for "$(module dummy "\"$work/rewritten.ko\"" '"sha256":null,"hash_error":"changed"')"
+rmmod dummy
+
+# From a path longer than 255 bytes.
+long=$work/$(printf 'a%.0s' {1..100})/$(printf 'b%.0s' {1..100})/$(printf 'c%.0s' {1..100})
+mkdir -p "$long"
+cp "$work/dummy.ko" "$long/dummy.ko"
+insmod "$long/dummy.ko" || not_ok "fixture: insmod from a long path"
+check "a module from a path longer than 255 bytes is reported with its path" \
+	wait_for "$(module_load dummy 0 true "\"$long/dummy.ko\"" insmod)"
+check "a module file at a path longer than 255 bytes is hashed" \
+	wait_for "$(module dummy "\"$long/dummy.ko\"" "\"sha256\":\"$(sha256 "$work/dummy.ko")\"")"
+rmmod dummy
+
+# From a path longer than PATH_MAX, which is reached one directory at a time.
+poke=$(realpath "$build/poke")
+(
+	mkdir "$work/deep" && cd "$work/deep" || exit 1
+	for _ in $(seq 17); do
+		mkdir "$(printf 'd%.0s' {1..250})" && cd "$(printf 'd%.0s' {1..250})" || exit 1
+	done
+	cp "$work/dummy.ko" dummy.ko && "$poke" finitmod dummy.ko
+) || not_ok "fixture: poke finitmod from a path longer than PATH_MAX"
+check "a module from a path longer than PATH_MAX is reported without it" \
+	wait_for "$(module_load dummy 0 true null poke)"
+check "a module file whose path is too long says so" \
+	wait_for "$(module dummy null '"sha256":null,"hash_error":"path-too-long"')"
+rmmod dummy
+rm -rf "$work/deep"
 
 # From memory, after offering the kernel a file that is not the module.
 "$build/poke" initmod "$work/nlmon.ko" "$work/decoy" || not_ok "fixture: poke initmod"
@@ -306,7 +500,9 @@ rmmod nlmon
 
 # --- Kernel memory and other eBPF programs ---
 
-kernel_access() { echo "\"kind\":\"kernel_access\",\"access\":\"$1\",\"actor_tgid\":$2,"; }
+kernel_access() { # kernel_access <access> <actor> [<allowed>]
+	echo "\"kind\":\"kernel_access\",\"access\":\"$1\",\"allowed\":${3:-true},\"actor_tgid\":$2,"
+}
 (
 	exec 3</dev/mem
 	exec 4</dev/mem
@@ -324,6 +520,16 @@ check "a process opening /dev/mem repeatedly is reported once" \
 	sleep 1
 ) &
 check "opening /proc/kcore is reported" wait_for "$(kernel_access kcore "$!")"
+# The program of one that is gone before lacd can look comes from the kernel
+# side, which notes it before the operation is let through.
+kill -STOP "$lacd"
+head -c 1 /dev/mem >/dev/null 2>&1 &
+briefly=$!
+wait "$briefly"
+kill -CONT "$lacd"
+head_exe=$(realpath "$(command -v head)")
+check "a process that opened /dev/mem and exited is named and hashed" \
+	wait_for "\"type\":\"actor\",\"tgid\":$briefly,.*\"exe\":\"$head_exe\",\"sha256\":\"$(sha256 "$head_exe")\""
 
 # A second lacd stands in for some other loader of eBPF programs.
 "${as_service[@]}" "$build/lacd" --socket "$work/second.sock" >"$work/second.out" 2>&1 &
@@ -361,18 +567,28 @@ ask() { # ask <request...>: true if the reporter stored a reply
 new_nonce() { head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
 verdict() { sed -n "1s/.*\"$1\":\"\{0,1\}\([^,\"}]*\).*/\1/p" "$work/verdict"; }
 
-# Fetches every record after number $after, in as many replies as it takes,
-# checking each reply and that it carries on where the one before stopped.
+# The receiver keeps what it knows in a state file, and lac-verify hands out
+# the nonces: request leaves one in $snonce, and the record to ask after in
+# $request_after.
+state=$work/receiver.state
+request() {
+	"$build/lac-verify" nonce --state "$state" >"$work/request" || return 1
+	snonce=$(sed -n 's/.*"nonce":"\([0-9a-f]*\)".*/\1/p' "$work/request")
+	request_after=$(sed -n 's/.*"after":\([0-9]*\)}$/\1/p' "$work/request")
+	[ -n "$snonce" ] && [ -n "$request_after" ]
+}
+stateful() { "$build/lac-verify" "$1" --state "$state" "${@:2}" >"$work/verdict"; }
+
+# Fetches every record the receiver does not have yet, in as many replies as
+# it takes, checking each reply and that it carries on where the one before
+# stopped. Leaves the last verdict's numbers in $after, $key and $chain.
 after=0 key= chain= replies=0
 fetch_all() {
-	local nonce options
 	while :; do
 		replies=$((replies + 1))
-		nonce=$(new_nonce)
-		ask report "$after" "$nonce" "$work/reply" || return 1
-		options=(--nonce "$nonce" --after "$after")
-		[ -n "$key" ] && options+=(--key "$key" --chain "$chain")
-		"$build/lac-verify" report "${options[@]}" <"$work/reply" >"$work/verdict" || return 1
+		request || return 1
+		ask report "$request_after" "$snonce" "$work/reply" || return 1
+		stateful report <"$work/reply" || return 1
 		[ "$(verdict continuous)" = true ] && [ "$(verdict lost)" = 0 ] || return 1
 		tail -n +2 "$work/verdict" >>"$work/records"
 		after=$(verdict last) key=$(verdict key) chain=$(verdict chain)
@@ -385,6 +601,8 @@ in_report() { grep -q -- "$1" "$work/records"; }
 check "a game fetches its records and they verify" fetch_all
 check "the reports are signed with the key lacd announced" \
 	seen "\"type\":\"key\",\"alg\":\"ed25519\",\"key\":\"$key\""
+check "and it says the key is in lacd's memory, not the TPM's" \
+	seen "\"type\":\"key\",\"alg\":\"ed25519\",\"key\":\"$key\",\"in_tpm\":false}"
 check "a report starts with what lacd knows about the machine" \
 	[ "$(head -n 1 "$work/records" | cut -c1-18)" = '{"type":"platform"' ]
 check "a report holds what happened before the game registered" \
@@ -396,13 +614,25 @@ if in_report "\"session\":$session,"; then
 else
 	ok "a report leaves out what is about another game"
 fi
+# Who reached into the other game: each one that attached is described.
+others=$(sed -n "s/.*\"access\":\"attach\",\"mode\":[0-9]*,\"session\":$session,.*\"actor_session\":0,\"actor_tgid\":\([0-9]*\),.*\"actor_start_ns\":\([0-9]*\),.*/\1 \2/p" "$events" | sort -u)
+described=0 leaked=0
+while read -r tgid start; do
+	seen "\"type\":\"actor\",\"tgid\":$tgid,\"start_ns\":$start," && described=$((described + 1))
+	in_report "\"type\":\"actor\",\"tgid\":$tgid,\"start_ns\":$start," && leaked=$((leaked + 1))
+done <<<"$others"
+check "a report leaves out who reached into another game" [ "$described" -gt 0 -a "$leaked" -eq 0 ]
 
 "$build/poke" vmread "$rpid" || not_ok "fixture: poke vmread on the reporter"
 wait_for "\"session\":$rsession,\"target_tgid\":$rpid,.*\"actor_comm\":\"poke\"}"
+poker=$(sed -n "s/.*\"session\":$rsession,\"target_tgid\":$rpid,.*\"actor_tgid\":\([0-9]*\),.*\"actor_start_ns\":\([0-9]*\),\"actor_comm\":\"poke\"}/\1,\"start_ns\":\2,/p" "$events" | tail -n 1)
+poke_actor="\"type\":\"actor\",\"tgid\":$poker"
+wait_for "$poke_actor" || not_ok "fixture: the poke is described"
 before=$after
 check "a later report continues the earlier one" fetch_all
 check "what was done to the game since is in it" \
 	in_report "\"access\":\"attach\",\"mode\":[0-9]*,\"session\":$rsession,\"target_tgid\":$rpid,"
+check "and who did it" in_report "$poke_actor"
 
 # One more reply, to see that a changed one does not pass.
 nonce=$(new_nonce)
@@ -504,11 +734,15 @@ if [ -e /dev/tpmrm0 ]; then
 		openssl dgst -sha256 -verify "$work/ak.der" -keyform DER \
 		-signature "$work/signature.der" "$work/quote" >/dev/null
 	same=1
-	for register in 0 7 10 23; do
+	# Not register 10, which IMA extends whenever it measures a file.
+	for register in 0 7 23; do
 		kernel=$(tr 'A-F' 'a-f' </sys/class/tpm/tpm0/pcr-sha256/$register)
 		grep -q "\"$register\":\"$kernel\"" "$work/verdict" || same=0
 	done
 	check "the attested register values are the ones the kernel shows" [ "$same" -eq 1 ]
+	check "an attestation is of version 5" grep -q '"type":"attestation","version":5,' "$work/attestation"
+	check "an attestation carries the kernel command line" \
+		[ "$(field cmdline "$work/attestation")" = "$(head -c -1 /proc/cmdline | od -An -v -tx1 | tr -d ' \n')" ]
 
 	check "an attestation is not valid for another key" \
 		eval '! attested --nonce "$nonce" --key "$(new_nonce)$(new_nonce)" <"$work/attestation"'
@@ -526,12 +760,52 @@ if [ -e /dev/tpmrm0 ]; then
 	check "the TPM's key is the same the next time" \
 		attested --nonce "$nonce" --key "$key" --ak "$ak" <"$work/attestation"
 
+	# --- The attestation's checkpoint of the session's log ---
+	check "the attestation's checkpoint is of the asking game's session" [ "$(verdict session)" = "$rsession" ]
+	checkpoint_last=$(verdict last) checkpoint_chain=$(verdict chain)
+	reported_against() { # reported_against <after> <lac-verify report options...>
+		local nonce
+		nonce=$(new_nonce)
+		ask report "$1" "$nonce" "$work/checkpoint.reply" || return 1
+		"$build/lac-verify" report --nonce "$nonce" --after "$1" --key "$key" "${@:2}" \
+			<"$work/checkpoint.reply" >"$work/verdict"
+	}
+	check "a report continues from the attested checkpoint" \
+		eval 'reported_against "$checkpoint_last" --chain "$checkpoint_chain" &&
+			[ "$(verdict continuous)" = true ]'
+	check "records up to the attested checkpoint agree with it" \
+		eval 'reported_against $((checkpoint_last - 1)) --checkpoint "$checkpoint_last:$checkpoint_chain" &&
+			[ "$(verdict checkpoint)" = true ]'
+	check "records that do not agree with the attested checkpoint are rejected" \
+		eval '! reported_against $((checkpoint_last - 1)) --checkpoint "$checkpoint_last:$(new_nonce)$(new_nonce)" &&
+			grep -q "records do not match the attested checkpoint" "$work/verdict"'
+
+	# While lacd's thread for the TPM waits for the TPM, the rest of lacd
+	# answers other requests: a report is sent once that thread is in the
+	# middle of a command, and arrives before the attestation does.
+	tpm_thread=$(grep -lx lacd-tpm /proc/"$lacd"/task/*/comm | cut -d/ -f5)
+	sleep 1.1
+	LAC_SOCKET=$socket "$build/lac" run -- bash -c '
+		"$1" attest "$2" >"$3/slow.attestation" &
+		for _ in $(seq 5000); do
+			grep -q "^[01] " "$4" && break
+		done
+		"$1" report 0 "$5" >"$3/during.report"
+		[ -s "$3/slow.attestation" ] || echo first >"$3/order"
+		wait' during "$build/lac" "$(new_nonce)" "$work" \
+		"/proc/$lacd/task/$tpm_thread/syscall" "$(new_nonce)"
+	check "a report is answered while the TPM is busy with an attestation" \
+		[ -s "$work/during.report" -a -s "$work/slow.attestation" -a -e "$work/order" ]
+
 	# --- The TPM's endorsement key and its maker's certificate for it ---
 	if [ -n "$ek_roots" ]; then
 		check "the EK certificate chains to the TPM maker's root" \
 			eval 'attested --nonce "$nonce" --key "$key" --ek-roots "$ek_roots" <"$work/attestation" &&
 				grep -q "\"ek\":{\"verified\":true," "$work/verdict"'
 		grep -o '"ek":{[^}]*}' "$work/verdict" | cut -c1-300
+		check "with its authority added to the bundled roots, it verifies, and the bundle is still used" \
+			eval 'attested --nonce "$nonce" --key "$key" --ek-roots-add "$ek_roots" <"$work/attestation" &&
+				grep -q "\"ek\":{\"verified\":true,.*\"roots_as_of\":\"[0-9-]*\"" "$work/verdict"'
 		check "with only the bundled roots, its issuer is unknown, and the attestation stays valid" \
 			eval 'attested --nonce "$nonce" --key "$key" <"$work/attestation" &&
 				grep -q "\"ek\":{\"verified\":false,\"problem\":\"unknown issuer\"" "$work/verdict"'
@@ -553,6 +827,57 @@ if [ -e /dev/tpmrm0 ]; then
 		fi
 	else
 		echo "skipped - the EK certificate (the TPM has none; install swtpm_setup)"
+	fi
+
+	# --- Whether the EK certificate was revoked ---
+	# An authority made here issues a certificate for lacd's RSA EK, as a
+	# maker would, and a revocation list that revokes nothing, then one that
+	# revokes it.
+	if command -v tpm2_createek >/dev/null; then
+		crl=$work/crl
+		mkdir -p "$crl/roots" "$crl/lists"
+		openssl req -new -x509 -newkey rsa:2048 -nodes -keyout "$crl/ca.key" -subj "/CN=LAC test EK authority" \
+			-days 3650 -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" \
+			-out "$crl/roots/ca.pem" 2>/dev/null || not_ok "fixture: openssl req"
+		tpm2_createek -c "$work/ek.ctx" -G rsa -u "$crl/ek.pem" -f pem >/dev/null 2>&1 ||
+			not_ok "fixture: tpm2_createek -G rsa"
+		tpm2_flushcontext -t >/dev/null 2>&1
+		openssl x509 -new -force_pubkey "$crl/ek.pem" -subj "/CN=LAC test EK" -CA "$crl/roots/ca.pem" \
+			-CAkey "$crl/ca.key" -set_serial 2 -days 3650 -outform DER -out "$crl/ek.der" 2>/dev/null ||
+			not_ok "fixture: openssl x509 -new"
+		printf '[ca]\ndefault_ca = test\n[test]\ndatabase = %s\ndefault_md = sha256\ndefault_crl_days = 30\n' \
+			"$crl/index.txt" >"$crl/ca.cnf"
+		make_crl() { # make_crl <file> [<revoked serial in hex>]
+			: >"$crl/index.txt"
+			[ -n "${2:-}" ] && printf 'R\t491231235959Z\t250101000000Z\t%s\tunknown\t/CN=LAC test EK\n' "$2" >"$crl/index.txt"
+			openssl ca -batch -gencrl -config "$crl/ca.cnf" -cert "$crl/roots/ca.pem" -keyfile "$crl/ca.key" \
+				-out "$1" 2>/dev/null || not_ok "fixture: openssl ca -gencrl"
+		}
+		make_crl "$crl/none.crl"
+		make_crl "$crl/lists/revoked.crl" 02
+		attested_ek() { attested --nonce "$nonce" --key "$key" --ek-roots "$crl/roots" --ek-cert "$crl/ek.der" "$@" <"$work/attestation"; }
+		check "without revocation lists, the EK certificate verifies, its revocation unknown" \
+			eval 'attested_ek && grep -q "\"ek\":{\"verified\":true,.*\"revocation\":\"unknown\"" "$work/verdict"'
+		grep -o '"ek":{[^}]*}' "$work/verdict" | cut -c1-300
+		check "with a list from its authority that does not revoke it, it is good" \
+			eval 'attested_ek --crl "$crl/none.crl" && grep -q "\"ek\":{\"verified\":true,.*\"revocation\":\"good\"" "$work/verdict"'
+		check "with one that revokes it, it is not verified, and the attestation stays valid" \
+			eval 'attested_ek --crl "$crl/lists" &&
+				grep -q "\"ek\":{\"verified\":false,\"problem\":\"revoked\",.*\"revocation\":\"revoked\"" "$work/verdict"'
+		grep -o '"ek":{[^}]*}' "$work/verdict" | cut -c1-300
+		check "lac-verify refuses a revocation list it cannot read" \
+			eval '! attested_ek --crl "$crl/ek.pem" 2>/dev/null'
+		# The same authority added to the bundled roots, not replacing them.
+		check "an authority added to the bundled roots verifies the EK certificate, and the bundle is still used" \
+			eval 'attested --nonce "$nonce" --key "$key" --ek-roots-add "$crl/roots" --ek-cert "$crl/ek.der" <"$work/attestation" &&
+				grep -q "\"ek\":{\"verified\":true,.*\"roots_as_of\":\"[0-9]\{4\}-[0-9][0-9]-[0-9][0-9]\"" "$work/verdict"'
+		check "with --ek-roots instead, the bundle is not used" \
+			eval 'attested_ek && grep -q "\"ek\":{\"verified\":true," "$work/verdict" && ! grep -q "roots_as_of" "$work/verdict"'
+		check "without the authority, the EK certificate's issuer is unknown" \
+			eval 'attested --nonce "$nonce" --key "$key" --ek-cert "$crl/ek.der" <"$work/attestation" &&
+				grep -q "\"ek\":{\"verified\":false,\"problem\":\"unknown issuer\"" "$work/verdict"'
+	else
+		echo "skipped - revocation of the EK certificate (install tpm2-tools)"
 	fi
 
 	# --- The TPM's signing key, shown to be in the TPM the EK is ---
@@ -626,6 +951,90 @@ if [ -e /dev/tpmrm0 ]; then
 		check "a changed event log is noticed, and the attestation stays valid" \
 			eval 'attested --nonce "$nonce" --key "$key" --event-log "$work/eventlog.changed" <"$work/attestation" &&
 				grep -q "\"boot\":{\"problem\":\"does not match its digest\"}" "$work/verdict"'
+		check "an attestation says how large each event log was" \
+			grep -q '"logs":{"firmware":{"size":[0-9]*},"systemd":{"[a-z]*":[^}]*},"ima":{' "$work/attestation"
+
+		# The logs of what was measured after boot: IMA's, which the guest's
+		# kernel fills with ima_policy=tcb, and systemd's, which
+		# systemd-pcrextend writes as it extends registers 11 and 15.
+		has_ima=
+		[ -e /sys/kernel/security/ima/binary_runtime_measurements ] && has_ima=1
+		pcrextend=/usr/lib/systemd/systemd-pcrextend
+		[ -x "$pcrextend" ] || pcrextend=
+		# It measures only where the boot was measured from a unified kernel
+		# image, unless told otherwise.
+		export SYSTEMD_FORCE_MEASURE=1
+		attest_again() { # attest_again <nonce> <file>, waiting out lacd's limit
+			for _ in 1 2 3 4; do
+				ask attest "$1" "$2" && return
+				sleep 0.5
+			done
+			return 1
+		}
+		replayed() { grep -q "\"replayed\":\[\([0-9]*,\)*$1[],]" "$work/verdict"; }
+		if [ -n "$has_ima" ]; then
+			check "and that lacd hands out IMA's log, as told to" \
+				grep -q '"ima":{"size":[0-9]*}' "$work/attestation"
+			attested --nonce "$nonce" --key "$key" --event-log "$work/eventlog" <"$work/attestation"
+			check "register 10 replays from IMA's log" replayed 10
+		else
+			echo "skipped - IMA's log (the guest's kernel has no IMA)"
+		fi
+		if [ -n "$pcrextend" ]; then
+			"$pcrextend" --tpm2-device=/dev/tpmrm0 enter-initrd &&
+				"$pcrextend" --tpm2-device=/dev/tpmrm0 --machine-id
+			check "systemd-pcrextend extends registers 11 and 15, and logs it" \
+				[ -s /run/log/systemd/tpm2-measure.log ]
+		else
+			echo "skipped - systemd's log (systemd-pcrextend is not installed)"
+		fi
+		# A quote; then a file and a phase measured after it, and lacd
+		# reading the logs on at the next quote, before the game fetches
+		# them.
+		later_nonce=$(new_nonce)
+		attest_again "$later_nonce" "$work/attestation.later" || not_ok "fixture: attest again ($asked)"
+		cp /usr/bin/true "$work/measured-later"
+		"$work/measured-later"
+		[ -n "$pcrextend" ] && "$pcrextend" --tpm2-device=/dev/tpmrm0 ready
+		attest_again "$(new_nonce)" "$work/attestation.last" || not_ok "fixture: attest once more ($asked)"
+		LAC_SOCKET=$socket "$build/lac" run -- "$build/lac" eventlog >"$work/eventlog.later" 2>/dev/null
+		attested --nonce "$later_nonce" --key "$key" --event-log "$work/eventlog.later" <"$work/attestation.later"
+		if [ -n "$has_ima" ]; then
+			check "register 10 still replays when files were measured between the quote and the fetch" replayed 10
+			check "the files the quote covers are listed" grep -q '"path":"boot_aggregate"' "$work/verdict"
+			check "and those measured after it are not" eval '! grep -q measured-later "$work/verdict"'
+			size_then=$(sed -n 's/.*"ima":{"size":\([0-9]*\)}.*/\1/p' "$work/attestation.later")
+			size_now=$(grep '"log":"ima"' "$work/eventlog.later" | tail -n 1 | sed -n 's/.*"size":\([0-9]*\).*/\1/p')
+			check "though lacd had read on by then ($size_then, then $size_now bytes)" \
+				[ "${size_now:-0}" -gt "${size_then:-0}" ]
+		fi
+		if [ -n "$pcrextend" ]; then
+			check "registers 11 and 15 replay from systemd's log" eval 'replayed 11 && replayed 15'
+			check "and what systemd measured is read from it" \
+				eval 'grep -q "{\"register\":11,\"type\":\"phase\",\"text\":\"enter-initrd\"}" "$work/verdict" &&
+					grep -q "{\"register\":15,\"type\":\"machine-id\",\"text\":\"machine-id:" "$work/verdict"'
+			check "except a phase reached after the quote" eval '! grep -q "\"text\":\"ready\"" "$work/verdict"'
+		fi
+
+		if [ -n "$has_ima" ]; then
+			# A lacd whose owner did not allow IMA's log to be handed out.
+			"${as_service[@]}" "$build/lacd" --socket "$work/third.sock" >"$work/third.out" 2>&1 &
+			third=$!
+			wait_for '"type":"ready"' "$work/third.out"
+			third_key=$(sed -n 's/.*"type":"key","alg":"ed25519","key":"\([0-9a-f]*\)".*/\1/p' "$work/third.out")
+			third_nonce=$(new_nonce)
+			LAC_SOCKET=$work/third.sock "$build/lac" run -- sh -c \
+				'"$1" attest "$2" >"$3"; "$1" eventlog ima >/dev/null 2>"$4"; "$1" eventlog >"$5" 2>/dev/null' \
+				sh "$build/lac" "$third_nonce" "$work/third.attestation" "$work/third.ima.err" "$work/third.eventlog"
+			check "without --ima-log, lacd withholds IMA's log" grep -q "withheld" "$work/third.ima.err"
+			check "and the attestation says so" grep -q '"ima":{"problem":"withheld"}' "$work/third.attestation"
+			check "and register 10 is then unexplained" \
+				eval 'attested --nonce "$third_nonce" --key "$third_key" --event-log "$work/third.eventlog" \
+					<"$work/third.attestation" && grep -q "\"ima\":{\"problem\":\"withheld\"}" "$work/verdict" &&
+					! replayed 10'
+			kill "$third"
+			wait "$third" 2>/dev/null
+		fi
 	else
 		echo "skipped - the TPM event log (the guest's firmware wrote none)"
 	fi
@@ -635,7 +1044,8 @@ if [ -e /dev/tpmrm0 ]; then
 	"$build/lac-hwcheck" --save "$work/hwcheck" "${hwcheck_roots[@]}" >"$work/hwcheck.out" 2>&1
 	check "lac-hwcheck passes on this TPM" [ $? -eq 0 ]
 	check "and saves what it found" [ -s "$work/hwcheck/attestation.json" ]
-	sed -n '/^not ok/p; /^# registers/p; /^# event log/p; /^# EK/p; /^# TPM maker/p; /^# issued/p' "$work/hwcheck.out"
+	check "and times how long the TPM takes to sign" grep -q "^# TPM2_Sign (ECDSA P-256)" "$work/hwcheck.out"
+	sed -n '/^not ok/p; /^# registers/p; /^# event log/p; /^# EK/p; /^# TPM maker/p; /^# issued/p; /^# TPM2_Sign/p' "$work/hwcheck.out"
 	if [ -n "$ek_roots" ]; then
 		check "and the EK certificates" eval 'ls "$work"/hwcheck/ek-*.der >/dev/null 2>&1'
 		# The high-range ECC key is made from the right template too: the
@@ -653,6 +1063,118 @@ if [ -e /dev/tpmrm0 ]; then
 			eval '[ $status -ne 0 ] && [ "$(grep -c "^not ok" "$work/hwcheck.out")" -eq 1 ] &&
 				grep -q "^not ok - the EK certificate chains to a TPM maker" "$work/hwcheck.out"'
 	fi
+
+	# --- The TPM's hierarchies with passwords ---
+	if command -v tpm2_changeauth >/dev/null; then
+		# lacd_with <name> [<credentials directory>]: another lacd, on a
+		# socket of its own, as a machine's owner would run it.
+		lacd_with() {
+			env ${2:+CREDENTIALS_DIRECTORY="$2"} "${as_service[@]}" "$build/lacd" --socket "$work/$1.sock" \
+				>"$work/$1.out" 2>"$work/$1.err" &
+			other_lacd=$!
+			for _ in $(seq 150); do
+				grep -q '"type":"ready"' "$work/$1.out" 2>/dev/null && break
+				sleep 0.1
+			done
+			other_key=$(sed -n 's/.*"type":"key","alg":"ed25519","key":"\([0-9a-f]*\)".*/\1/p' "$work/$1.out")
+		}
+		# other <name> <request...>: has that lacd answer, into $work/<name>.reply.
+		other() {
+			local name=$1
+			shift
+			LAC_SOCKET=$work/$name.sock "$build/lac" run -- "$build/lac" "$@" \
+				>"$work/$name.reply" 2>"$work/$name.reply.err"
+		}
+		other_attests() { # other_attests <name>: its attestation verifies
+			local nonce
+			nonce=$(new_nonce)
+			other "$1" attest "$nonce" &&
+				attested --nonce "$nonce" --key "$other_key" <"$work/$1.reply" &&
+				cp "$work/$1.reply" "$work/$1.attestation"
+		}
+		other_ek() { # other_ek <name> <template>: the EK's public area in its attestation
+			sed -n "s/.*\"template\":\"$2\",\"nv_index\":\"[0-9a-f]*\",\"public\":\"\([0-9a-f]*\)\".*/\1/p" \
+				"$work/$1.attestation"
+		}
+		stop_other() { kill "$other_lacd" 2>/dev/null; wait "$other_lacd" 2>/dev/null; }
+
+		# An EK kept in the TPM, where tpm2-tools and Windows leave it, and
+		# where swtpm_setup has already put one when it made the TPM's
+		# certificates.
+		made_persistent=
+		if ! tpm2_readpublic -c 0x81010001 -o "$work/persistent-ek.pub" >/dev/null 2>&1; then
+			tpm2_createek -c 0x81010001 -G rsa -u "$work/persistent-ek.pub" >/dev/null 2>&1 ||
+				not_ok "fixture: tpm2_createek -c 0x81010001"
+			made_persistent=1
+		fi
+		persistent=$(tail -c +3 "$work/persistent-ek.pub" | od -An -tx1 | tr -d ' \n')
+		tpm2_changeauth -c e endorsement-secret || not_ok "fixture: tpm2_changeauth -c e"
+
+		lacd_with endorsement
+		check "with an endorsement password, the TPM still vouches for lacd's key" other_attests endorsement
+		check "and the attestation carries the EK kept in the TPM" \
+			[ -n "$persistent" ] && [ "$(other_ek endorsement L-1)" = "$persistent" ]
+		check "and not EKs that the password is wanted for" [ -z "$(other_ek endorsement L-2)" ]
+		if [ -n "$ek_roots" ]; then
+			check "and the kept EK's certificate" \
+				eval 'attested --nonce "$(field nonce "$work/endorsement.attestation")" --key "$other_key" \
+					--ek-roots "$ek_roots" <"$work/endorsement.attestation" &&
+					grep -q "\"ek\":{\"verified\":true,\"template\":\"L-1\"" "$work/verdict"'
+		fi
+		other_ak=$(field ak "$work/endorsement.attestation")
+		"$build/lac-verify" challenge --ak "$other_ak" --ek "$persistent" >"$work/challenge"
+		sleep 1.1
+		other endorsement activate "$(field challenge "$work/challenge")"
+		check "lacd says activation wants the endorsement password ($(cat "$work/endorsement.reply.err"))" \
+			grep -q "^lac: endorsement auth required" "$work/endorsement.reply.err"
+		stop_other
+		"$build/lac-hwcheck" >"$work/hwcheck.out" 2>&1
+		check "lac-hwcheck says so too" grep -q "endorsement auth required" "$work/hwcheck.out"
+
+		# The machine's owner gives lacd the password.
+		mkdir -m 0700 "$work/credentials"
+		echo endorsement-secret >"$work/credentials/endorsement-auth"
+		lacd_with credential "$work/credentials"
+		check "with the endorsement password given, the TPM vouches for lacd's key" other_attests credential
+		other_ak=$(field ak "$work/credential.attestation")
+		for template in L-1 L-2 H-3; do
+			public=$(other_ek credential $template)
+			if [ -z "$public" ]; then
+				[ "$template" = H-3 ] && [ -z "$ek_roots" ] && continue
+				not_ok "with the endorsement password given, lacd makes the $template EK"
+				continue
+			fi
+			"$build/lac-verify" challenge --ak "$other_ak" --ek "$public" >"$work/challenge"
+			answer=$(field answer "$work/challenge")
+			sleep 1.1
+			other credential activate "$(field challenge "$work/challenge")"
+			check "with the endorsement password given, the TPM answers a challenge for its $template EK" \
+				"$build/lac-verify" activation --answer "$answer" <"$work/credential.reply"
+		done
+		stop_other
+		"$build/lac-hwcheck" --endorsement-auth "$work/credentials/endorsement-auth" >"$work/hwcheck.out" 2>&1
+		check "lac-hwcheck takes the password too" \
+			eval '! grep -q "endorsement auth required" "$work/hwcheck.out" &&
+				grep -q "^ok - the TPM answers a challenge made for its L-2 EK" "$work/hwcheck.out"'
+
+		# An owner password as well: no hierarchy is left that lacd may
+		# make its signing key under but the null one.
+		tpm2_changeauth -c o owner-secret || not_ok "fixture: tpm2_changeauth -c o"
+		lacd_with owner
+		check "with owner and endorsement passwords, the TPM still vouches for lacd's key" other_attests owner
+		stop_other
+		"$build/lac-hwcheck" >"$work/hwcheck.out" 2>&1
+		check "and its signing key is under the null hierarchy" grep -q "made under the null hierarchy" "$work/hwcheck.out"
+
+		if [ -n "$made_persistent" ]; then
+			tpm2_evictcontrol -C o -P owner-secret -c 0x81010001 >/dev/null 2>&1 ||
+				not_ok "fixture: tpm2_evictcontrol -c 0x81010001"
+		fi
+		tpm2_changeauth -c o -p owner-secret && tpm2_changeauth -c e -p endorsement-secret ||
+			not_ok "fixture: clearing the hierarchy passwords"
+	else
+		echo "skipped - TPM hierarchies with passwords (needs tpm2-tools)"
+	fi
 else
 	echo "skipped - TPM attestation (the guest has no TPM; install swtpm)"
 fi
@@ -666,8 +1188,8 @@ lac=$build/lac
 session_of() { # session_of <pid>: the session that process registered as
 	sed -n "s/.*\"type\":\"session\",\"session\":\([0-9]*\),\"tgid\":$1,.*/\1/p" "$events" | tail -n 1
 }
-connect_event() { # connect_event <session> <listener pid> <actor's session>
-	echo "\"kind\":\"connect\",\"session\":$1,\"listener_tgid\":$2,\"actor_session\":$3,.*\"actor_comm\":\"poke\"}"
+connect_event() { # connect_event <session> <listener pid> <actor's session> [<socket type>]
+	echo "\"kind\":\"connect\",\"session\":$1,\"listener_tgid\":$2,\"actor_session\":$3,\"socket_type\":\"${4:-stream}\",.*\"actor_comm\":\"poke\"}"
 }
 
 # What a game under Wine looks like from outside: a launcher that turns into
@@ -700,6 +1222,86 @@ check "a process connecting again is not reported again" \
 "$lac" run -- "$build/poke" connect "$work/served.sock" || not_ok "fixture: poke connect from a session"
 check "a connection from another session says which" \
 	wait_for "$(connect_event "$lsession" "$server" '[1-9][0-9]*')"
+
+# A game that was listening before it registered, as one that builds in the
+# client library can be.
+"$build/server" "$work/early.sock" "$socket" >"$work/early.out" 2>"$work/early.err" &
+early=$!
+wait_for '^registered' "$work/early.out" || not_ok "fixture: server that registers ($(cat "$work/early.err"))"
+esession=$(sed -n 's/^registered session=//p' "$work/early.out")
+"$build/poke" connect "$work/early.sock" || not_ok "fixture: poke connect to the early server"
+check "a connection to a socket that listened before its game registered is reported" \
+	wait_for "$(connect_event "$esession" "$early" 0)"
+"$lac" run -- "$build/poke" connect "$work/early.sock" || not_ok "fixture: poke connect from a session"
+check "and one to it from another session says which" \
+	wait_for "$(connect_event "$esession" "$early" '[1-9][0-9]*')"
+kill "$early"
+
+# A game's server that takes datagrams.
+"$lac" run -- bash -c '
+	"$1/server" dgram "$2/datagrams.sock" >"$2/datagrams.out" &
+	until grep -q "^listening" "$2/datagrams.out" 2>/dev/null; do sleep 0.05; done
+	"$1/poke" send "$2/datagrams.sock"
+	echo sent >"$2/sent.out"
+	wait' datagrams "$build" "$work" 2>/dev/null &
+dlauncher=$!
+wait_for '^sent' "$work/sent.out" || not_ok "fixture: datagram server under the launcher"
+dserver=$(sed -n 's/^listening pid=//p' "$work/datagrams.out")
+dsession=$(session_of "$dlauncher")
+sleep 0.3
+if seen "\"kind\":\"connect\",\"session\":$dsession,"; then
+	not_ok "datagrams from inside the session are not reported"
+else
+	ok "datagrams from inside the session are not reported"
+fi
+"$build/poke" send "$work/datagrams.sock" || not_ok "fixture: poke send"
+check "a process from outside sending datagrams to a game's socket is reported" \
+	wait_for "$(connect_event "$dsession" "$dserver" 0 dgram)"
+check "a process that sent two is reported once" \
+	[ "$(count "$(connect_event "$dsession" "$dserver" 0 dgram)")" -eq 1 ]
+kill "$dlauncher" "$dserver" 2>/dev/null
+
+# A server outside any session that a game connects to, as a Wine server
+# does that was running before the game started.
+connect_out() { # connect_out <session> <listener pid> <listener's program>
+	echo "\"kind\":\"connect_out\",\"session\":$1,\"listener_tgid\":$2,\"listener_session\":0,\"socket_type\":\"stream\",\"listener_start_ns\":[0-9]*,\"listener_comm\":\"$3\",.*\"actor_comm\":\"poke\"}"
+}
+"$build/server" "$work/outside.sock" >"$work/outside.out" &
+outside=$!
+wait_for '^listening' "$work/outside.out" || not_ok "fixture: server outside any session"
+"$lac" run -- "$build/poke" connect "$work/outside.sock" &
+outward=$!
+wait "$outward" || not_ok "fixture: poke connect from a session to the outside"
+osession=$(session_of "$outward")
+check "a game connecting to a socket that a process outside its session listens on is reported" \
+	wait_for "$(connect_out "$osession" "$outside" server)"
+check "once, though it connected twice" [ "$(count "$(connect_out "$osession" "$outside" server)")" -eq 1 ]
+check "the listening process is named and hashed" \
+	wait_for "\"type\":\"actor\",\"tgid\":$outside,.*\"exe\":\"[^\"]*/server\",\"sha256\":\"$(sha256 "$build/server")\""
+if seen "\"kind\":\"connect_out\",\"session\":$lsession,"; then
+	not_ok "a game connecting to a server inside its session is not reported"
+else
+	ok "a game connecting to a server inside its session is not reported"
+fi
+kill "$outside"
+
+# A Wine server left over from the last launch, which exits by itself
+# shortly, and one that stays.
+cp "$(command -v sleep)" "$work/wineserver"
+"$work/wineserver" 1 &
+leftover=$!
+"$lac" run -- sh -c '[ ! -e "/proc/$1" ] && echo gone >"$2"' waiting "$leftover" "$work/leftover.out" \
+	2>"$work/leftover.err"
+check "lac run waits for a wineserver left over from an earlier launch to exit" \
+	grep -qx gone "$work/leftover.out"
+"$work/wineserver" 30 &
+kept=$!
+started=$(date +%s%N)
+"$lac" run -- true 2>"$work/kept.err"
+waited=$((($(date +%s%N) - started) / 1000000))
+check "but not for long, if one stays ($waited ms)" [ "$waited" -ge 3500 -a "$waited" -lt 10000 ]
+check "and says so" grep -q "is still running; starting all the same" "$work/kept.err"
+kill "$kept"
 
 LAC_SOCKET=$work/nowhere.sock "$build/lac" run -- sh -c 'exit 7' 2>"$work/unregistered.err"
 check "without lacd the launcher still starts the command" \
@@ -845,6 +1447,82 @@ else
 	echo "skipped - games in the Steam Linux Runtime (none found)"
 fi
 
+# --- Steam as a Flatpak ---
+
+# A sandbox like the Steam Flatpak's: the machine's /run, /usr/local, home
+# and /tmp are not in it, only a directory of Steam's own, which stands for
+# ~/.var/app/com.valvesoftware.Steam. With --override, lacd's socket is
+# shown read-only at its own path, as "flatpak override
+# --filesystem=/run/lac:ro" has Flatpak do.
+if command -v bwrap >/dev/null; then
+	app=$work/var-app
+	mkdir -p "$app/game"
+	cp "$build/lac" "$app/lac"
+	cp "$build/lac" "$app/game/lac"
+	flatpak_box() { # flatpak_box [--override] <command...>
+		local share=()
+		if [ "$1" = --override ]; then
+			share=(--ro-bind "${socket%/*}" "${socket%/*}")
+			shift
+		fi
+		bwrap --unshare-pid --unshare-ipc --dev-bind / / --proc /proc \
+			--tmpfs /run --tmpfs /usr/local --tmpfs /home --tmpfs /tmp \
+			--bind "$app" "$app" "${share[@]}" --chdir "$app" "$@"
+	}
+
+	flatpak_box "$app/lac" report 0 "$(new_nonce)" >/dev/null 2>"$work/flatpak.err"
+	check "in a Flatpak-like sandbox lacd cannot be reached without the override" \
+		grep -qx "lac: lacd is not running" "$work/flatpak.err"
+
+	nonce=$(new_nonce)
+	flatpak_box --override "$app/lac" run -- sh -c '"$1" report 0 "$2" >"$3/flatpak.report"' \
+		game "$app/lac" "$nonce" "$app" 2>"$work/flatpak.err"
+	"$build/lac-verify" report --nonce "$nonce" <"$app/flatpak.report" >"$work/verdict" 2>/dev/null
+	verified=$?
+	fsession=$(verdict session)
+	check "with it, lac copied where the sandbox sees it runs a game that gets a report that verifies" \
+		[ "$verified" -eq 0 -a -n "$fsession" ]
+	[ -s "$app/flatpak.report" ] || cat "$work/flatpak.err"
+
+	# The Steam Linux Runtime under Flatpak does not start the game itself:
+	# pressure-vessel asks flatpak-portal, a service outside the sandbox, to
+	# start it in a new one, and waits for it. This stands in for the portal,
+	# started outside any session, as flatpak-portal is.
+	mkfifo "$app/portal"
+	(while read -r script <"$app/portal"; do flatpak_box --override sh "$script" & done) &
+	portal=$!
+	through_portal() { # through_portal <script>: as pressure-vessel would
+		flatpak_box --override "$app/lac" run -- sh -c '
+			echo "$1" >"$2/portal"
+			for _ in $(seq 100); do [ -e "$1.done" ] && exit 0; sleep 0.1; done
+			exit 1' pressure-vessel "$1" "$app"
+	}
+
+	nonce=$(new_nonce)
+	cat >"$app/proton.sh" <<-SCRIPT
+		"$app/lac" report 0 $nonce >"$app/proton.report" 2>"$app/proton.err"
+		touch "$app/proton.sh.done"
+	SCRIPT
+	through_portal "$app/proton.sh"
+	check "a game started through flatpak-portal is not in the session lac run made" \
+		grep -qx "lac: not registered" "$app/proton.err"
+
+	nonce=$(new_nonce)
+	cat >"$app/native.sh" <<-SCRIPT
+		"$app/game/lac" run -- sh -c '"$app/game/lac" report 0 $nonce >"$app/native.report"'
+		touch "$app/native.sh.done"
+	SCRIPT
+	through_portal "$app/native.sh"
+	"$build/lac-verify" report --nonce "$nonce" <"$app/native.report" >"$work/verdict" 2>/dev/null
+	verified=$?
+	nsession=$(verdict session)
+	check "a game there that starts itself through its own lac gets a report that verifies" \
+		[ "$verified" -eq 0 -a -n "$nsession" -a "$nsession" != "$fsession" ]
+	kill "$portal" 2>/dev/null
+else
+	echo "skipped - Steam as a Flatpak (bwrap is not installed)"
+fi
+
 # Any local process may register, so lacd bounds how many sessions it keeps.
 crowd=()
 for i in $(seq 40); do
@@ -902,6 +1580,42 @@ else
 	kill "$recycled"
 fi
 
+# --- Slow work while events keep coming ---
+
+# A game maps a large file, as large as lacd hashes, and then starts
+# processes as fast as it can, each start and end an event. Neither the
+# events nor the heartbeats may wait for the hash.
+truncate -s 4G "$work/large"
+beats_before=$(count '"type":"heartbeat"')
+dropped_before=$(grep '"type":"heartbeat"' "$events" | tail -n 1 | sed 's/.*"dropped":\([0-9]*\).*/\1/')
+"$lac" run -- bash -c '
+	"$1/poke" mapexec "$2/large" >"$2/large.out" &
+	mapper=$!
+	until grep -q "^mapped" "$2/large.out" 2>/dev/null; do sleep 0.01; done
+	# lacd looks at the mappings 50 ms after it hears of them.
+	sleep 0.1
+	burst=()
+	for _ in 1 2 3 4 5 6 7 8; do
+		"$1/poke" forks 5000 &
+		burst+=("$!")
+	done
+	wait "${burst[@]}"
+	kill "$mapper"' burst "$build" "$work"
+beats_after=$(count '"type":"heartbeat"')
+for _ in $(seq 30); do
+	[ "$(count '"type":"heartbeat"')" -gt "$beats_after" ] && break
+	sleep 0.1
+done
+check "a large file mapped executable is hashed" \
+	wait_for "\"type\":\"mapping\",.*\"path\":\"[^\"]*/large\",.*\"sha256\":\"$(sha256 "$work/large")\""
+dropped=$(grep '"type":"heartbeat"' "$events" | tail -n 1 | sed 's/.*"dropped":\([0-9]*\).*/\1/')
+check "no event is dropped while it is hashed (dropped: $dropped_before before, $dropped after)" \
+	[ "$dropped" = "$dropped_before" ]
+gap=$(grep '"type":"heartbeat"' "$events" | tail -n +"$beats_before" | sed 's/.*"uptime_ns":\([0-9]*\).*/\1/' |
+	awk 'NR > 1 && $1 - prev > most { most = $1 - prev } { prev = $1 } END { print int(most / 1000000) }')
+check "heartbeats keep their interval meanwhile (longest gap: $gap ms)" [ "$gap" -lt 1300 ]
+rm -f "$work/large"
+
 # Sequence numbers start at 0 and have no gaps when nothing was dropped.
 total=$(count '"type":"event"')
 last=$(grep '"type":"event"' "$events" | tail -n 1 | sed 's/.*"seq":\([0-9]*\).*/\1/')
@@ -927,7 +1641,157 @@ else
 fi
 
 kill "$lacd" "$bystander" 2>/dev/null
+
+# --- A disagreement between lists, reported without waiting a heartbeat ---
+
+# A module kept out of one list, as something hiding it would: its directory
+# under /sys/module covered by an empty one. With heartbeats three seconds
+# apart, the first heartbeat after finds it, lacd looks again a second later,
+# and reports it then, two seconds before the next heartbeat would have.
+insmod "$modules/dummy.ko.xz" || not_ok "fixture: insmod dummy.ko.xz"
+recheck=$work/recheck.jsonl
+"${as_service[@]}" "$build/lacd" --socket "$(dirname "$socket")/recheck.sock" --heartbeat 3 \
+	>"$recheck" 2>"$work/recheck.err" &
+recheck_lacd=$!
+hidden='"type":"mismatch","check":"module","problem":"not_in_sysfs","name":"dummy"'
+if wait_for '"type":"heartbeat","count":1,' "$recheck" && mount -t tmpfs hidden /sys/module/dummy; then
+	for _ in $(seq 80); do
+		grep -q -- "$hidden" "$recheck" && break
+		sleep 0.1
+	done
+	if grep -q -- "$hidden" "$recheck"; then
+		if grep -q '"type":"heartbeat","count":3,' "$recheck"; then
+			not_ok "a lasting disagreement is reported before the next heartbeat"
+		else
+			ok "a lasting disagreement is reported before the next heartbeat"
+		fi
+		check "but not when it is first found" \
+			grep -q '"type":"heartbeat","count":2,.*"mismatches":0}' "$recheck"
+		wait_for '"type":"heartbeat","count":3,' "$recheck"
+		check "and once" [ "$(grep -c -- "$hidden" "$recheck")" -eq 1 ]
+	else
+		not_ok "a lasting disagreement is reported"
+		cat "$work/recheck.err"
+	fi
+	umount /sys/module/dummy
+else
+	not_ok "test setup: hide a module from /sys/module"
+fi
+kill "$recheck_lacd" 2>/dev/null
+wait "$recheck_lacd" 2>/dev/null
+rmmod dummy
 wait "$lacd" 2>/dev/null
+
+# --- A receiver that keeps state, across a restart of lacd ---
+
+# lacd starts again, with a new key, and the reporter registers with it.
+"${as_service[@]}" "$build/lacd" --socket "$socket" --heartbeat 1 >"$work/restarted.jsonl" 2>"$work/restarted.err" &
+lacd=$!
+wait_for '"type":"ready"' "$work/restarted.jsonl" || not_ok "fixture: lacd started again"
+new_key=$(sed -n 's/.*"type":"key","alg":"ed25519","key":"\([0-9a-f]*\)".*/\1/p' "$work/restarted.jsonl")
+coproc REPORTER { "$build/reporter" "$socket" 2>"$work/reporter.err"; }
+read -r -t 4 line <&"${REPORTER[0]}" || not_ok "fixture: the reporter registers again"
+
+check "lacd states its heartbeat interval" \
+	wait_for '"type":"heartbeat","count":1,"uptime_ns":[0-9]*,"interval_s":1,' "$work/restarted.jsonl"
+# A game whose lacd restarted has to register again, and asks from the start.
+request || not_ok "fixture: lac-verify nonce"
+ask report 0 "$snonce" "$work/reply" || not_ok "fixture: report from lacd started again ($asked)"
+check "with --state, a reply from a restarted lacd is valid from its start and named a restart" \
+	eval 'stateful report <"$work/reply" &&
+		grep -q "^{\"valid\":true,.*\"restarted\":{\"previous_key\":\"$key\",\"key\":\"$new_key\"}" "$work/verdict"'
+replies=0
+check "with --state, later replies continue it" fetch_all
+check "and need no --after, --key or --chain" [ "$key" = "$new_key" ]
+
+ask report "$after" "$(new_nonce)" "$work/reply" || not_ok "fixture: report"
+check "with --state, a reply to a nonce lac-verify did not hand out is rejected" \
+	eval '! stateful report <"$work/reply" && grep -q "\"problem\":\"nonce not issued\"" "$work/verdict"'
+request && ask report "$request_after" "$snonce" "$work/reply" || not_ok "fixture: report"
+stateful report <"$work/reply" || not_ok "fixture: a stateful report"
+check "with --state, the same reply again is rejected" \
+	eval '! stateful report <"$work/reply" && grep -q "\"valid\":false" "$work/verdict"'
+
+# require_heartbeat <expected exit status>: fetches what is new and checks
+# it with --require heartbeat.
+require_heartbeat() {
+	request && ask report "$request_after" "$snonce" "$work/reply" || return 1
+	stateful report --require heartbeat <"$work/reply"
+	[ $? = "$1" ] && [ "$(verdict valid)" = true ]
+}
+# Not at once: lacd is slow to start its heartbeats while it has the TPM
+# make its keys.
+wait_for '"type":"heartbeat","count":3,' "$work/restarted.jsonl"
+check "heartbeats that keep coming meet --require heartbeat" require_heartbeat 0
+check "and the verdict says what they were" \
+	grep -q '"heartbeat":{"count":[3-9],"interval_s":1,"gap":0,"longest_ms":[0-9]*,"seconds_since":[0-2]}' "$work/verdict"
+# lacd held up for longer than two of its intervals, and let go again.
+kill -STOP "$lacd"
+sleep 3.5
+kill -CONT "$lacd"
+sleep 0.5
+check "heartbeats that stopped for a while do not meet --require heartbeat" require_heartbeat 3
+check "and the verdict names it, and says how far apart they came" \
+	grep -q '"heartbeat":{"count":[0-9]*,"interval_s":1,"gap":0,"longest_ms":[3-9][0-9][0-9][0-9],.*"unmet":\["heartbeat"\]}$' "$work/verdict"
+grep -o '"heartbeat":{[^}]*}' "$work/verdict"
+sleep 1.1
+check "and once they come again, it is met again" require_heartbeat 0
+
+if [ -e /dev/tpmrm0 ]; then
+	request || not_ok "fixture: lac-verify nonce"
+	ask attest "$snonce" "$work/state.attestation" || not_ok "fixture: attest ($asked)"
+	check "with --state, an attestation of the state's key and nonce verifies" \
+		eval 'stateful attest <"$work/state.attestation" &&
+			grep -q "\"activated\":false,\"checkpoint\":\"[a-z]*\"}$" "$work/verdict"'
+	attested_checkpoint=$(sed -n '1s/.*"checkpoint":"\([a-z]*\)"}$/\1/p' "$work/verdict")
+	check "the same attestation again is rejected: its nonce was used" \
+		eval '! stateful attest <"$work/state.attestation" && grep -q "\"problem\":\"nonce already used\"" "$work/verdict"'
+	# Its checkpoint is of the last record fetched, or of one after, which
+	# the state keeps for the reports to come.
+	reaches_checkpoint() {
+		for _ in 1 2 3 4 5; do
+			request && ask report "$request_after" "$snonce" "$work/reply" || return 1
+			stateful report <"$work/reply" || return 1
+			[ "$(verdict checkpoint)" = true ] && return 0
+		done
+		return 1
+	}
+	case $attested_checkpoint in
+	agreed) check "with --state, the attestation's checkpoint agrees with the reports" true ;;
+	pending) check "with --state, the reports after the attestation reach its checkpoint and agree with it" reaches_checkpoint ;;
+	*) not_ok "with --state, the attestation's checkpoint is agreed or kept (it is ${attested_checkpoint:-missing})" ;;
+	esac
+	stateful challenge || not_ok "fixture: lac-verify challenge --state"
+	check "with --state, the answer to a challenge stays with lac-verify" \
+		eval '! grep -q answer "$work/verdict"'
+	sleep 1.1
+	ask activate "$(sed -n 's/.*"challenge":"\([0-9a-f]*\)".*/\1/p' "$work/verdict")" "$work/state.activation" ||
+		not_ok "fixture: activate ($asked)"
+	check "with --state, lacd's answer to the state's challenge is accepted" \
+		stateful activation <"$work/state.activation"
+	check "and the same answer is not taken twice" \
+		eval '! stateful activation <"$work/state.activation"'
+	sleep 1.1
+	request && ask attest "$snonce" "$work/state.attestation" || not_ok "fixture: attest ($asked)"
+	check "and the next attestation says that its TPM key answered a challenge" \
+		eval 'stateful attest <"$work/state.attestation" &&
+			grep -q "\"activated\":true,\"previous\":{\"reset_count\":" "$work/verdict"'
+fi
+kill "$REPORTER_PID" "$lacd" 2>/dev/null
+wait "$lacd" 2>/dev/null
+
+# Calls at the same time on one state take turns: each nonce handed out is
+# in the state afterwards.
+pids=()
+for i in $(seq 20); do
+	"$build/lac-verify" nonce --state "$work/concurrent.state" >"$work/concurrent.$i" &
+	pids+=($!)
+done
+wait "${pids[@]}"
+handed_out=$(sed -n 's/.*"nonce":"\([0-9a-f]*\)".*/\1/p' "$work"/concurrent.[0-9]* | sort -u)
+kept=$(grep -o '"nonce":"[0-9a-f]*"' "$work/concurrent.state" | sed 's/.*:"\(.*\)"/\1/' | sort -u)
+check "twenty calls at once on one state lose nothing ($(echo "$kept" | grep -c .) of 20 kept)" \
+	eval '[ "$(echo "$handed_out" | grep -c .)" = 20 ] && [ "$handed_out" = "$kept" ]'
 
 # --- lacd in its SELinux domain ---
 
@@ -966,9 +1830,13 @@ else
 	mkdir -p /run/lac
 	chcon system_u:object_r:lacd_var_run_t:s0 /run/lac
 
+	# systemd's log, if the tests above made one, labelled as it would be.
+	systemd_log=/run/log/systemd/tpm2-measure.log
+	[ -e "$systemd_log" ] && chcon system_u:object_r:syslogd_var_run_t:s0 "$systemd_log"
+
 	confined=$work/confined.jsonl
 	"${as_service[@]}" runcon system_u:system_r:lacd_t:s0 \
-		"$build/lacd" --heartbeat 1 >"$confined" 2>"$work/confined.err" &
+		"$build/lacd" --heartbeat 1 --ima-log >"$confined" 2>"$work/confined.err" &
 	lacd=$!
 	check "lacd starts in its domain" wait_for '"type":"ready"' "$confined"
 	check "and is in it" \
@@ -1004,6 +1872,12 @@ else
 				<"$work/confined.attestation" >"$work/verdict"
 			check "in its domain: lacd reads the TPM event log ($(cat "$work/confined.eventlog.err"))" \
 				grep -q '"replayed":\[0,' "$work/verdict"
+			if [ -e /sys/kernel/security/ima/binary_runtime_measurements ]; then
+				check "in its domain: lacd reads IMA's log" grep -q '"ima":{"entries":' "$work/verdict"
+			fi
+			if [ -e "$systemd_log" ]; then
+				check "in its domain: lacd reads systemd's log" grep -q '"systemd":{"records":' "$work/verdict"
+			fi
 		fi
 	fi
 	check "in its domain: lacd's test of its own hooks passes" \
@@ -1026,6 +1900,65 @@ else
 	fi
 	echo "--- what SELinux would have refused lacd ($(wc -l <"$work/avc") of the $logged lines it logged) ---"
 	cat "$work/avc.summary"
+fi
+
+# --- A module the readable lists leave out ---
+
+# Taken out of /proc/modules and /sys/module, as a module that hides itself
+# from what users can read would be. The kernel's symbol table still has it,
+# and lacd compares with that.
+modprobe ipvlan || not_ok "fixture: modprobe ipvlan"
+grep -v '^ipvlan ' /proc/modules >"$work/modules"
+hidden_lacd=
+if mount --bind "$work/modules" /proc/modules && mount -t tmpfs hidden /sys/module/ipvlan; then
+	"$build/lacd" --socket "$(dirname "$socket")/hidden.sock" --heartbeat 1 >"$work/hidden.jsonl" 2>&1 &
+	hidden_lacd=$!
+	check "a module missing from /proc/modules is found through the kernel's symbols" \
+		wait_for '"type":"mismatch","check":"module","problem":"not_in_proc_modules","name":"ipvlan"}' "$work/hidden.jsonl"
+	check "and so is one missing from /sys/module" \
+		wait_for '"type":"mismatch","check":"module","problem":"not_in_sysfs","name":"ipvlan"}' "$work/hidden.jsonl"
+	check "the kernel's symbols list every module the other lists do" \
+		eval '! grep -q "\"problem\":\"not_in_kernel_list\"" "$work/hidden.jsonl"'
+else
+	not_ok "test setup: hide a module from /proc/modules and /sys/module"
+fi
+[ -n "$hidden_lacd" ] && kill "$hidden_lacd"
+umount /sys/module/ipvlan /proc/modules 2>/dev/null
+
+# --- Lockdown refusing a way into kernel memory ---
+
+# Raising lockdown cannot be undone, so this comes last, after everything
+# that needs it off, with a lacd of its own. A process opens /dev/mem while
+# it is allowed, then twice more once it is not.
+if [ -w /sys/kernel/security/lockdown ]; then
+	locked=$work/lockdown.jsonl
+	"${as_service[@]}" "$build/lacd" --socket "$(dirname "$socket")/lockdown.sock" \
+		>"$locked" 2>"$work/lockdown.err" &
+	lockdown_lacd=$!
+	wait_for '"type":"ready"' "$locked" || not_ok "fixture: lacd for lockdown"
+	(
+		exec 3</dev/mem
+		exec 3<&-
+		until [ -e "$work/locked" ]; do sleep 0.05; done
+		{ : 3</dev/mem; : 3</dev/mem; } 2>/dev/null
+		sleep 1
+	) &
+	locker=$!
+	wait_for "$(kernel_access dev_mem "$locker" true)" "$locked" ||
+		not_ok "fixture: open /dev/mem before lockdown"
+	echo integrity >/sys/kernel/security/lockdown || not_ok "fixture: raise lockdown"
+	touch "$work/locked"
+	check "an attempt that lockdown refuses is reported as refused" \
+		wait_for "$(kernel_access dev_mem "$locker" false)" "$locked"
+	wait "$locker"
+	check "a process refused again is reported once" \
+		[ "$(grep -c -- "$(kernel_access dev_mem "$locker" false)" "$locked")" -eq 1 ]
+	check "an allowed and a refused attempt by one process are two records" \
+		[ "$(grep -c -- "$(kernel_access dev_mem "$locker" '[a-z]*')" "$locked")" -eq 2 ]
+	kill "$lockdown_lacd" 2>/dev/null
+	wait "$lockdown_lacd" 2>/dev/null
+else
+	echo "skipped - lockdown refusing (the kernel has no lockdown LSM)"
 fi
 
 if [ "$failed" -ne 0 ]; then

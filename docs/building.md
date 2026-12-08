@@ -2,10 +2,10 @@
 
 ## Requirements
 
-- Linux 6.9 or later, built with BTF and with the BPF LSM active (`bpf` in
+- Linux 6.12 or later, built with BTF and with the BPF LSM active (`bpf` in
   `/sys/kernel/security/lsm`).
 - To build: `clang`, `llvm-objdump`, `bpftool`, `odin`, a C compiler, and the
-  development files for libelf and zlib.
+  development files for libelf, zlib and zstd.
 - To test: `virtme-ng`, QEMU, and access to `/dev/kvm`. No root on the host.
   With `swtpm` installed the guest gets a software TPM and the attestation
   tests run; without it they are skipped. Those tests also use `openssl` and
@@ -18,6 +18,8 @@
   `gcc-mingw-w64-x86-64` on Debian and Ubuntu), and lacd in its SELinux
   domain (`checkpolicy`, `policycoreutils`, and a machine that uses
   SELinux).
+  `make vm-test-selinux` needs `genisoimage`, `curl` and `gpgv` as well, and
+  downloads a Fedora Cloud image.
 
 ## Building
 
@@ -26,7 +28,7 @@ git submodule update --init
 make
 ```
 
-`make` also runs the unit tests of `lacd/crosscheck` and `evidence`, which
+`make` also runs the unit tests of `lacd/crosscheck`, `lacd/buildid` and `evidence`, which
 need no VM.
 
 ## Testing in a VM
@@ -42,13 +44,17 @@ Output is one `ok` / `not ok` line per test, ending in `LAC_VM_RESULT=pass`
 or `fail`; the full log is kept in `build/vm-test.log`.
 
 - `LAC_KERNEL=v6.12 make vm-test` boots another kernel (a version to download,
-  or a path to a kernel image).
+  or a path to a kernel image). Versions are downloaded from Ubuntu's
+  mainline builds, and unpacked with `dpkg`, or with `ar` and `tar` where
+  there is no `dpkg`. v6.12 is the oldest kernel LAC supports.
 - `LAC_VM_TIMEOUT=600 make vm-test` changes the time limit in seconds.
 - `LAC_STEAM_RUNTIME=<directory> make vm-test` names the Steam Linux Runtime
   to test in; empty for none.
 
 In these tests lacd runs with the capabilities its systemd unit leaves it,
 which the script reads from the unit.
+The guest's kernel is booted with `ima_policy=tcb`, so that IMA measures
+files and its log can be tested.
 
 ```sh
 make vm-test-service
@@ -61,6 +67,30 @@ experimental, and the guest starts this machine's own services as well, since
 its files are this machine's; it has passed here and may not everywhere. Its
 log is `build/vm-test-service.log`.
 
+### SELinux where it enforces
+
+```sh
+make vm-test-selinux
+```
+
+boots a Fedora Cloud image in a throwaway VM, where SELinux enforces and the
+files carry the labels of a real installation, which virtme-ng's guests do
+not have. It installs LAC there with `make install`, loads the SELinux
+module as a package would, and starts lacd from its unit. A game registers
+as root, and as a confined user (`user_t`) and a confined administrator
+(`staff_t`) logged in over ssh; lacd hashes files, reports an access, and the
+TPM vouches for its key. The test fails if SELinux refused lacd anything, or
+refused a game anything of lacd's. It also makes the domain permissive and
+back, as [installing.md](installing.md#selinux) says to.
+
+The image is downloaded the first time, about 600 MB, into `build/fedora`,
+and checked against the release's checksums, which are checked against
+Fedora's signing key in `/etc/pki/rpm-gpg` where there is one. The VM writes
+nothing back to it. It needs `qemu-system-x86_64`, `genisoimage`, `curl` and
+`gpgv`, and `swtpm` for the TPM tests. `LAC_FEDORA=45 make vm-test-selinux`
+boots another release; the default is this machine's, if it runs Fedora, and
+44 otherwise. Its log is `build/vm-test-selinux.log`.
+
 Do not load the BPF programs or run the fixtures on a machine you care about;
 `guest.sh` refuses to run outside the guest for that reason.
 
@@ -70,7 +100,9 @@ The VM tests only ever see a software TPM and the firmware QEMU boots with.
 `lac-hwcheck` tries the same TPM checks on a real machine's TPM and
 firmware. It loads no eBPF and needs no lacd: it reads the TPM's registers
 and event log, and has the TPM make keys it does not keep, sign with them
-and answer challenges made for them.
+and answer challenges made for them. It also times how long the TPM takes
+to sign (the `# TPM2_Sign` line), which is what signing every report in the
+TPM, rather than with the key in lacd's memory, would cost.
 Copy the project to the machine, then:
 
 ```sh
@@ -108,3 +140,37 @@ fetches chains to the AMD roots built in.
 
 A real game under Proton needs a desktop with Steam, and is tried by hand
 with the installed service, following [real-game.md](real-game.md).
+
+## Refreshing the EK roots
+
+The TPM makers' authorities that EK certificates are checked against are
+built into lac-verify and lac-hwcheck from `ekroots/`
+([verifying.md](verifying.md#the-tpms-maker)). Each refresh changes what
+receivers trust, so a person looks at it before it is merged, whichever way
+it is made.
+
+- `.forgejo/workflows/update-ek-roots.yml` runs on the 2nd of each month (and
+  by hand). It runs `tools/update-ek-roots`, which stops if
+  `TrustedTpm.cab`'s Authenticode signature does not check out against
+  `tools/microsoft-root-ca-2011.pem` or AMD's roots are not the ones pinned
+  in it, then the tests of `ekroots` and `evidence`, and if `ekroots/`
+  changed, pushes a branch and opens a pull request. It needs Forgejo
+  Actions with a runner labelled `docker` that can reach the network.
+- Before each release, and whenever the job has not run, do the same by
+  hand:
+
+  ```sh
+  tools/update-ek-roots     # needs curl, cabextract, openssl, odin; and osslsigncode
+  git diff ekroots/MANIFEST
+  make
+  ```
+
+  Then check, in the `MANIFEST` diff: that line 3 says the cab's signature
+  was checked (install osslsigncode if it was not, and run it again); that
+  new and removed authorities are ones the makers would add or drop; that
+  no maker's roots changed without a reason; and that the `unchained` and
+  `left-out` lines at the end, which say what does not chain and what was
+  left out, did not grow unexplained. `make` runs the `ekroots` tests, which
+  check every certificate can be read, that at least as many intermediates
+  chain as before, and that the `unchained` lines match. Commit `ekroots/`
+  with the cab's date in the message.

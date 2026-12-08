@@ -22,6 +22,22 @@ lacd registers itself as session 1 when it starts, so that a process reaching
 into lacd is reported the same way. Games are numbered from 2. At most 32
 sessions exist at a time; a game and everything it starts is one.
 
+### What a game learns
+
+A registered game can fetch the records about its own session and about the
+machine, as listed in [Who receives what](records.md#who-receives-what). The
+records about the machine tell it which kernel modules and eBPF programs are
+loaded, when performance probes or ways into kernel memory are opened, and
+which programs did these things, with their paths and hashes. It does not get
+what happens to other games, nor who reached into them.
+
+Everything lacd sends to any game is also in the journal, so the user can
+see what was sent:
+
+```sh
+journalctl -u lacd -o cat
+```
+
 With `NULL` for the path, the client looks for lacd where the environment
 variable `LAC_SOCKET` says, or else at `/run/lac/lacd.sock`.
 
@@ -52,11 +68,18 @@ then Wine, Wine's server, and the game, so all of them are in the session.
 - If lacd cannot be reached, `lac run` says so and starts the command all the
   same; the game finds out when it asks for a report. With `--require` it
   exits with status 125 instead.
+- If a Wine server of the same user is running, `lac run` first waits up to
+  four seconds for it to exit, since the game's Wine processes would use it
+  and it is not in the session. Wine keeps its server for three seconds after
+  the last Wine process of a prefix exits, so one left over from the last
+  launch is gone by then. If it stays, `lac run` says so and starts the
+  command; the game's connection to it is reported as `connect_out`.
 - `lac report <after> <nonce>`, `lac attest <nonce>`, `lac eventlog` and
   `lac activate <challenge>` print exactly what `lac_report()`,
-  `lac_attest()`, `lac_event_log()` and `lac_activate()` return
-  (`lac eventlog` every piece, one per line), for a process of the
-  session to run and pass on. Wine starts Linux programs as well as Windows
+  `lac_attest()`, `lac_event_log_of()` and `lac_activate()` return
+  (`lac eventlog` every piece of every event log lacd hands out, one per
+  line, or of one with `lac eventlog firmware|systemd|ima`), for a process
+  of the session to run and pass on. Wine starts Linux programs as well as Windows
   ones, so a game under Wine can run `lac` itself.
 - `lac` is one file with no libraries to find, so that it runs inside a
   container, where the libraries are other ones. The Steam Linux Runtime
@@ -95,6 +118,79 @@ a report that verifies. What that shows about a game under Wine:
 No real game has been run under Proton yet; [real-game.md](real-game.md) is
 the checklist for doing so.
 
+## Steam as a Flatpak
+
+Steam installed from Flathub, `com.valvesoftware.Steam`, runs in a Flatpak
+sandbox, which has the Flatpak runtime's `/usr` and a `/run` of its own:
+neither `/usr/local/bin/lac` nor `/run/lac/lacd.sock` is in it. Both can be
+made visible, but that is not enough for most games; see
+[what it covers](#what-it-covers).
+
+### The socket
+
+Let the Steam Flatpak see lacd's socket, read-only:
+
+```sh
+flatpak override --user --filesystem=/run/lac:ro com.valvesoftware.Steam
+```
+
+Flatpak accepts this: of the paths under `/run`, it keeps only
+`/run/flatpak` and `/run/host` to itself. `/run/lac` has to exist when Steam
+starts, and lacd's unit makes it when lacd starts and removes it when lacd
+stops, so start lacd before Steam, and restart Steam whenever lacd has
+restarted.
+`flatpak override --user --nofilesystem=/run/lac com.valvesoftware.Steam`
+takes the permission away again.
+
+### lac
+
+Either copy `lac` into Steam's own directory, which the sandbox shows at the
+same path, and name it by its full path in the launch options:
+
+```sh
+cp /usr/local/bin/lac ~/.var/app/com.valvesoftware.Steam/lac
+```
+
+```
+/home/<you>/.var/app/com.valvesoftware.Steam/lac run %command%
+```
+
+The copy has to be made again after each update of `lac`. Or the game ships
+`lac`, as for the Steam Linux Runtime above, and the launch options name the
+game's copy by its full path in the Steam library.
+
+### A Flatpak extension
+
+An extension cannot do this. Flatpak mounts an extension's own files,
+read-only, at the place the app set aside for it, and takes the app's
+permissions from the app and from overrides, not from its extensions. A
+symbolic link in an extension would point into the sandbox's `/run`, where
+the socket is not. Only the override above, or the Steam Flatpak itself
+asking for `/run/lac`, shows the socket.
+
+### What it covers
+
+Under Flatpak, the Steam Linux Runtime does not start the game itself:
+pressure-vessel asks `flatpak-portal`, a service outside the sandbox, to
+start it in a new sandbox, and waits for it. The game is then a child of
+`flatpak-portal`, not of `lac`, and is not in the session `lac run`
+registered. `PRESSURE_VESSEL_FILESYSTEMS_RO` does nothing there either: the
+new sandbox shows what Flatpak lets Steam see, so with the override it shows
+the socket.
+
+- A game Steam starts directly, without the Steam Linux Runtime, is covered
+  by `lac run %command%`, as above.
+- A game in the Steam Linux Runtime, which includes every game under Proton,
+  is not. A native game there can register itself from inside: with the
+  client library, or by starting through its own copy of `lac run`. It
+  reaches lacd through the override.
+- A Windows game under Proton has no process of its own above Wine to do
+  that, so under the Steam Flatpak it is not covered.
+
+This comes from Flatpak's and pressure-vessel's source, and `make vm-test`
+acts it out with bwrap and a stand-in for `flatpak-portal`; it has not been
+tried with the Steam Flatpak itself.
+
 ## Fetching evidence
 
 Each call takes a buffer the size of `LAC_REPLY_MAX` and returns text for the
@@ -105,7 +201,8 @@ game to pass on unchanged. The receiver supplies the nonce or challenge.
 | `lac_report(NULL, after, nonce, reply, size)` | The records about this session and the machine, signed by lacd | [Reports](verifying.md#reports) |
 | `lac_attest(NULL, nonce, reply, size)` | The TPM vouching for lacd's signing key | [Attestation](verifying.md#attestation) |
 | `lac_activate(NULL, challenge, reply, size)` | Proof the signing TPM is the one its maker certified | [Activation](verifying.md#activation) |
-| `lac_event_log(NULL, offset, reply, size)` | A piece of the TPM event log, to learn what the machine booted | [The event log](verifying.md#the-event-log) |
+| `lac_event_log(NULL, offset, reply, size)` | A piece of the firmware's TPM event log, to learn what the machine booted | [The event log](verifying.md#the-event-log) |
+| `lac_event_log_of(NULL, log, offset, reply, size)` | The same for `log`: `"firmware"`, or `"systemd"` or `"ima"`, the logs of what was measured after boot | [The event log](verifying.md#the-event-log) |
 
 Only reports are needed; the rest are for a receiver that wants to know the
 machine's TPM and boot.
@@ -121,8 +218,23 @@ and so is the reply:
 | `register` | `ok <session id>` |
 | `report <after> <nonce>` | The records, statement and signature, one per line |
 | `attest <nonce>` | An attestation record on one line |
-| `eventlog <offset>` | A piece of the TPM event log on one line |
+| `eventlog [<log>] <offset>` | A piece of an event log on one line: `firmware` (if not named), `systemd` or `ima` |
 | `activate <challenge>` | The TPM's answer to the challenge, on one line |
 
 Any of them can be answered with `error <reason>` instead. A nonce is 1 to 64
-lower-case hex digits.
+lower-case hex digits. The reasons, and what `lac_client` returns for each:
+
+| Reason | Returned | Means |
+|---|---|---|
+| `not registered` | `-EPERM` | The asking process is in no session |
+| `too many sessions` | `-EUSERS` | lacd already has as many as it allows |
+| `bad request`, `no such record` | `-EINVAL` | The request was malformed or asked past the end |
+| `busy` | `-EBUSY` | The TPM was asked less than a second ago, or is still busy with another request |
+| `no tpm` | `-ENODEV` | The machine has no usable TPM |
+| `tpm failed` | `-EIO` | The TPM did not do what it was asked |
+| `no event log` | `-ENOENT` | The machine has no such event log, or lacd has not read it yet |
+| `withheld` | `-EACCES` | The machine's owner did not let lacd hand out IMA's log (`--ima-log`) |
+| `too large` | `-EFBIG` | The log grew larger than lacd keeps |
+| `unknown ek` | `-ENOKEY` | The challenge is for a kind of EK lacd does not make |
+| `refused` | `-EKEYREJECTED` | The TPM refused the challenge: it is for another TPM or another key |
+| `endorsement auth required` | `-EACCES` | The TPM wants its endorsement hierarchy's password, which the machine's owner set and did not give lacd; see [installing.md](installing.md#a-tpm-whose-endorsement-hierarchy-has-a-password) |
