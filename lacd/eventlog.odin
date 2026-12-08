@@ -3,7 +3,9 @@ package main
 
 // The TPM event log, which a receiver replays against a quote to learn what
 // the machine booted; see evidence/eventlog.odin. The firmware's part of it
-// is complete by the time lacd starts, so it is read once.
+// is complete by the time lacd starts, so it is read once. lacd can start
+// before the TPM's driver is loaded, though, and then the log is not there
+// yet; it is looked for again when asked for.
 
 import "core:crypto/hash"
 import "core:strings"
@@ -29,6 +31,9 @@ event_log_reply :: proc(d: ^Daemon, arguments: string) -> string {
 	offset, ok := parse_decimal(arguments)
 	if !ok {
 		return "error bad request"
+	}
+	if d.event_log.data == nil {
+		d.event_log = read_event_log()
 	}
 	if d.event_log.data == nil {
 		return "error no event log"

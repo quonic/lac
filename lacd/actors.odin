@@ -5,9 +5,13 @@ package main
 // attach-level access to a game, aimed a performance event at one, loaded a
 // module or an eBPF program, or opened a way into kernel memory. The first
 // time one is seen, lacd reports which program it is running, that program's
-// hash, and the same for the processes that started it. All of this is read
-// from /proc, which any user could do; the kernel side only supplies who the
-// actor was.
+// hash, and the same for the processes that started it. The kernel side
+// supplies who the actor was and which file its program was, with that
+// file's path; the rest is read from /proc, which any user could do.
+//
+// The record goes where the event it follows goes: to the session the actor
+// reached into, or to every session for an event about the machine. One
+// game is not told which programs reached into another.
 
 import "core:fmt"
 import "core:os"
@@ -21,6 +25,12 @@ Actor_Id :: struct {
 	start_ns: u64,
 }
 
+// An actor as described to one session, or to all of them as session 0.
+Described_Actor :: struct {
+	using id: Actor_Id,
+	session:  u64,
+}
+
 MAX_KNOWN_ACTORS :: 4096
 MAX_ANCESTORS :: 4
 
@@ -28,8 +38,15 @@ MAX_ANCESTORS :: 4
 // every architecture Linux exposes them on.
 NS_PER_CLOCK_TICK :: 10_000_000
 
-report_actor :: proc(d: ^Daemon, actor: ^Actor) {
-	id := Actor_Id{actor.tgid, actor.start_ns}
+// Describes `actor` to `session`, the session of the event it caused, or 0
+// if that event is about the machine, unless it was described to it before.
+// `exe_path` is the path of the actor's program, as the kernel side recorded
+// it.
+report_actor :: proc(d: ^Daemon, actor: ^Actor, session: u64, exe_path: string) {
+	// What happens to lacd itself goes to every session, as the machine's
+	// records do.
+	session := 0 if session == LACD_SESSION else session
+	id := Described_Actor{{actor.tgid, actor.start_ns}, session}
 	if id in d.actors {
 		return
 	}
@@ -38,36 +55,44 @@ report_actor :: proc(d: ^Daemon, actor: ^Actor) {
 	}
 	d.actors[id] = {}
 
-	exe, digest, problem := inspect_executable(d, actor.tgid)
+	exe, request := inspect_executable(d, actor.tgid, &actor.exe)
 	// The actor may have exited and its id been reused while lacd looked.
-	// Only trust what was read if the process is still the same one.
+	// Only trust what was found if the process is still the same one.
 	_, start_ticks, alive := read_stat(actor.tgid)
 	if !alive || start_ticks != actor.start_ns / NS_PER_CLOCK_TICK {
-		exe, digest, problem = "", "", HASH_GONE
+		drop_request(&request)
+		exe, request = "", {problem = HASH_GONE}
+	}
+	// Gone, or running another program by now: look for the file where the
+	// kernel side saw it.
+	if no_digest_yet(request) && exe_path != "" {
+		exe = strings.trim_suffix(exe_path, " (deleted)")
+		request = look_at_recorded_file(d, actor.tgid, exe_path, &actor.exe)
 	}
 
-	b := strings.builder_make(context.temp_allocator)
-	fmt.sbprintf(&b, `{{"type":"actor","tgid":%d,"start_ns":%d,"comm":`, actor.tgid, actor.start_ns)
-	write_json_string(&b, actor.comm[:])
-	fmt.sbprintf(&b, `,"exe_dev":%d,"exe_ino":%d,"exe":`, actor.exe_dev, actor.exe_ino)
-	write_json_string_or_null(&b, exe)
-	strings.write_byte(&b, ',')
-	write_json_digest(&b, digest, problem)
+	r := begin_record(session)
+	b := &r.text
+	fmt.sbprintf(b, `{{"type":"actor","tgid":%d,"start_ns":%d,"comm":`, actor.tgid, actor.start_ns)
+	write_json_string(b, actor.comm[:])
+	fmt.sbprintf(b, `,"exe_dev":%d,"exe_ino":%d,"exe":`, actor.exe.dev, actor.exe.ino)
+	write_json_string_or_null(b, exe)
+	strings.write_byte(b, ',')
+	write_digest(d, r, request)
 
 	// The kernel recorded the parent, so the chain can be followed even if
 	// the actor itself is gone.
-	strings.write_string(&b, `,"ancestors":[`)
+	strings.write_string(b, `,"ancestors":[`)
 	pid := actor.ppid
 	for depth := 0; depth < MAX_ANCESTORS && pid > 1; depth += 1 {
 		if depth > 0 {
-			strings.write_byte(&b, ',')
+			strings.write_byte(b, ',')
 		}
-		ancestor_exe, ancestor_digest, ancestor_problem := inspect_executable(d, pid)
-		fmt.sbprintf(&b, `{{"tgid":%d,"exe":`, pid)
-		write_json_string_or_null(&b, ancestor_exe)
-		strings.write_byte(&b, ',')
-		write_json_digest(&b, ancestor_digest, ancestor_problem)
-		strings.write_byte(&b, '}')
+		ancestor_exe, ancestor_request := inspect_executable(d, pid)
+		fmt.sbprintf(b, `{{"tgid":%d,"exe":`, pid)
+		write_json_string_or_null(b, ancestor_exe)
+		strings.write_byte(b, ',')
+		write_digest(d, r, ancestor_request)
+		strings.write_byte(b, '}')
 
 		parent, _, ok := read_stat(pid)
 		if !ok {
@@ -75,22 +100,21 @@ report_actor :: proc(d: ^Daemon, actor: ^Actor) {
 		}
 		pid = parent
 	}
-	strings.write_string(&b, "]}")
-	// Not tied to the session that was reached into: the same process may
-	// turn to another game next, and is only described once.
-	emit(d, 0, strings.to_string(b))
+	strings.write_string(b, "]}")
+	finish_record(d, r)
 }
 
-// The program a process is running and its hash. /proc/<pid>/exe leads to
-// the file itself, even if it has been renamed or deleted since it started.
-inspect_executable :: proc(d: ^Daemon, pid: u32) -> (exe: string, digest: string, problem: string) {
+// The program a process is running, and what it takes to name its hash.
+// /proc/<pid>/exe leads to the file itself, even if it has been renamed or
+// deleted since it started. With `expected`, a program that is not that file
+// is not hashed.
+inspect_executable :: proc(d: ^Daemon, pid: u32, expected: ^File_Identity = nil) -> (exe: string, request: Hash_Request) {
 	link := fmt.ctprintf("/proc/%d/exe", pid)
 	exe = strings.trim_suffix(read_link(link), " (deleted)")
 	if exe == "" {
-		return "", "", HASH_GONE
+		return "", {problem = HASH_GONE}
 	}
-	digest, problem = hash_file(d, link)
-	return
+	return exe, look_at_file(d, link, expected)
 }
 
 // Where a symbolic link points, or "" if it cannot be read. The result lasts

@@ -5,6 +5,7 @@
 | `bpf/` | Kernel-side eBPF programs (C) | GPL-2.0-only |
 | `lacd/` | Daemon that loads them and prints records (Odin) | AGPL-3.0-or-later |
 | `lacd/crosscheck/` | The comparisons between lists, with unit tests | AGPL-3.0-or-later |
+| `lacd/buildid/` | Reads the build ID in a kernel module's file, compressed or not, with unit tests | AGPL-3.0-or-later |
 | `evidence/` | The format of signed reports and attestations, the checks on them, and the requirements a receiver can add, with unit tests | AGPL-3.0-or-later |
 | `verify/` | `lac-verify`, which runs those checks for a receiver | AGPL-3.0-or-later |
 | `tpm/` | Speaks to the TPM; used by lacd and lac-hwcheck | AGPL-3.0-or-later |
