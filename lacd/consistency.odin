@@ -207,7 +207,8 @@ list_kernel_modules :: proc(d: ^Daemon) -> (names: []string, ok: bool) {
 	result := make([dynamic]string, context.temp_allocator)
 	for offset := 0; offset + size_of(Listed_Module) <= len(data); offset += size_of(Listed_Module) {
 		record := (^Listed_Module)(&data[offset])
-		append(&result, strings.clone(string(cstring(raw_data(record.name[:]))), context.temp_allocator))
+		// The name need not end in a NUL, and the next record follows it.
+		append(&result, strings.clone(strings.truncate_to_byte(string(record.name[:]), 0), context.temp_allocator))
 	}
 	return result[:], true
 }
@@ -378,7 +379,7 @@ module_files :: proc() -> map[string]string {
 	if linux.uname(&uts) != .NONE {
 		return files
 	}
-	release := string(cstring(raw_data(uts.release[:])))
+	release := strings.truncate_to_byte(string(uts.release[:]), 0)
 	directory := strings.concatenate({"/lib/modules/", release, "/"}, context.temp_allocator)
 	data, err := os.read_entire_file(strings.concatenate({directory, "modules.dep"}, context.temp_allocator), context.temp_allocator)
 	if err != nil {
