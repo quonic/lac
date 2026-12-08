@@ -3,9 +3,10 @@ package main
 
 // lac-verify checks what a game passed on from lacd. It runs wherever the
 // judging is done, which is not the machine being judged, and it needs
-// nothing but its input: no network, no state of its own. Whoever calls it
-// remembers, between calls, the key, the last record number and the chain
-// value it printed, and hands them back the next time.
+// nothing but its input and, if the caller wants, a file of its own: no
+// network. Without --state, whoever calls it remembers, between calls, the
+// key, the last record number and the chain value it printed, and hands
+// them back the next time.
 //
 //   lac-verify report --nonce N [--after A] [--key K] [--chain C]
 //                     [--require R,...] < report
@@ -14,11 +15,33 @@ package main
 //   lac-verify challenge --ak A --ek E
 //   lac-verify activation --answer S < reply
 //
+// With --state F, lac-verify keeps that in the file F instead, one per game
+// being followed, and hands out the nonces itself:
+//
+//   lac-verify nonce --state F
+//   lac-verify report --state F [--require R,...] < report
+//   lac-verify attest --state F [--event-log F] [--ek-roots D]
+//                     [--ek-cert C] < attestation
+//   lac-verify challenge --state F
+//   lac-verify activation --state F < reply
+//
+// "nonce" prints {"nonce":"<hex>","after":<number>}: what to ask the game
+// for. A report or attestation is then valid only if it answers a nonce
+// the state handed out, not too long ago and not used before. A report must
+// continue the last one checked with the state; one from a new run of lacd
+// (a new key) or a new session is valid if it starts at the beginning of its
+// log, and the verdict says, as "restarted" or "new_session", what was
+// followed before. A report's verdict also says, as "heartbeat", what the
+// heartbeats seen so far show. Attestations, challenges and activations
+// take the keys from the state, and the verdict of an attestation says
+// whether its TPM key answered a challenge before. Other calls on the same
+// file wait for one to finish; see state_file.odin and evidence/state.odin.
+//
 // It prints one line of JSON saying whether the input is valid, followed for
 // a valid report by the records it carried. Exit status 0 means valid.
 //
 // --require names what the machine must show besides a valid report; see
-// evidence/requirements.odin. The first line then also lists, as "unmet",
+// evidence/requirements.odin. "heartbeat" needs --state. The first line then also lists, as "unmet",
 // the ones this report shows unmet, and if there are any the exit status is
 // 3. The report is still valid, and its key and chain are still the ones to
 // pass next time.
@@ -64,7 +87,7 @@ main :: proc() {
 		usage()
 	}
 	switch args[0] {
-	case "report", "attest", "challenge", "activation":
+	case "nonce", "report", "attest", "challenge", "activation":
 	case:
 		usage()
 	}
@@ -75,7 +98,12 @@ main :: proc() {
 		}
 		options[args[i][2:]] = args[i + 1]
 	}
+	if state_path, stateful := take_option(&options, "state"); stateful {
+		with_state(args[0], state_path, &options)
+	}
 	switch args[0] {
+	case "nonce":
+		usage()
 	case "challenge":
 		make_challenge(&options)
 	case "activation":
@@ -86,11 +114,7 @@ main :: proc() {
 		usage()
 	}
 
-	input, err := os.read_entire_file(os.stdin, context.allocator)
-	if err != nil || len(input) > MAX_INPUT {
-		fmt.eprintln("lac-verify: cannot read the input")
-		os.exit(2)
-	}
+	input := read_input()
 
 	valid: bool
 	if args[0] == "report" {
@@ -105,13 +129,10 @@ main :: proc() {
 		}
 		expected.key, _ = take_option(&options, "key")
 		expected.chain, _ = take_option(&options, "chain")
-		required: evidence.Requirements
-		require_text, has_require := take_option(&options, "require")
-		if has_require {
-			ok: bool
-			if required, ok = evidence.parse_requirements(require_text); !ok {
-				usage()
-			}
+		required, has_require := take_requirements(&options)
+		if .Heartbeat in required {
+			fmt.eprintln("lac-verify: --require heartbeat needs --state")
+			os.exit(2)
 		}
 		if len(options) != 0 {
 			usage()
@@ -129,9 +150,7 @@ main :: proc() {
 		has_key: bool
 		expected.key, has_key = take_option(&options, "key")
 		expected.ak, _ = take_option(&options, "ak")
-		log_path, has_log := take_option(&options, "event-log")
-		roots_path, has_roots := take_option(&options, "ek-roots")
-		cert_path, has_cert := take_option(&options, "ek-cert")
+		sources := take_sources(&options)
 		if !has_key || len(options) != 0 {
 			usage()
 		}
@@ -139,26 +158,65 @@ main :: proc() {
 		boot: Maybe(evidence.Boot)
 		ek: evidence.Ek_Check
 		if result.valid {
-			if has_log {
-				boot = read_boot(log_path, result)
-			}
-			store := ekroots.bundled()
-			if has_roots {
-				problem: string
-				if store, problem = ekroots.from_directory(roots_path); problem != "" {
-					fmt.eprintfln("lac-verify: %s", problem)
-					os.exit(2)
-				}
-			}
-			extra: []u8
-			if has_cert {
-				extra = read_certificate(cert_path)
-			}
-			ek = evidence.check_ek(result.ek, result.ek_chain, extra, &store)
+			boot, ek = check_boot_and_ek(result, sources)
 		}
 		valid = print_attestation(result, boot, ek)
 	}
 	os.exit(0 if valid else 1)
+}
+
+read_input :: proc() -> []u8 {
+	input, err := os.read_entire_file(os.stdin, context.allocator)
+	if err != nil || len(input) > MAX_INPUT {
+		fmt.eprintln("lac-verify: cannot read the input")
+		os.exit(2)
+	}
+	return input
+}
+
+take_requirements :: proc(options: ^map[string]string) -> (required: evidence.Requirements, given: bool) {
+	text: string
+	if text, given = take_option(options, "require"); given {
+		ok: bool
+		if required, ok = evidence.parse_requirements(text); !ok {
+			usage()
+		}
+	}
+	return
+}
+
+// Where an attestation's event log and EK certificates are checked from.
+Sources :: struct {
+	log_path, roots_path, cert_path: string,
+	has_log, has_roots, has_cert:    bool,
+}
+
+take_sources :: proc(options: ^map[string]string) -> (sources: Sources) {
+	sources.log_path, sources.has_log = take_option(options, "event-log")
+	sources.roots_path, sources.has_roots = take_option(options, "ek-roots")
+	sources.cert_path, sources.has_cert = take_option(options, "ek-cert")
+	return
+}
+
+// What a valid attestation's event log and EK certificate say.
+check_boot_and_ek :: proc(result: evidence.Attestation, sources: Sources) -> (boot: Maybe(evidence.Boot), ek: evidence.Ek_Check) {
+	if sources.has_log {
+		boot = read_boot(sources.log_path, result)
+	}
+	store := ekroots.bundled()
+	if sources.has_roots {
+		problem: string
+		if store, problem = ekroots.from_directory(sources.roots_path); problem != "" {
+			fmt.eprintfln("lac-verify: %s", problem)
+			os.exit(2)
+		}
+	}
+	extra: []u8
+	if sources.has_cert {
+		extra = read_certificate(sources.cert_path)
+	}
+	ek = evidence.check_ek(result.ek, result.ek_chain, extra, &store)
+	return
 }
 
 take_option :: proc(options: ^map[string]string, name: string) -> (value: string, given: bool) {
@@ -167,8 +225,9 @@ take_option :: proc(options: ^map[string]string, name: string) -> (value: string
 	return
 }
 
-// `unmet` is nil if nothing was required.
-print_report :: proc(report: evidence.Report, unmet: Maybe(evidence.Requirements)) -> bool {
+// `unmet` is nil if nothing was required. `facts` is added to the verdict
+// before "unmet".
+print_report :: proc(report: evidence.Report, unmet: Maybe(evidence.Requirements), facts := "") -> bool {
 	if !report.valid {
 		fmt.printfln(`{{"valid":false,"problem":"%s"}}`, report.problem)
 		return false
@@ -180,6 +239,7 @@ print_report :: proc(report: evidence.Report, unmet: Maybe(evidence.Requirements
 		report.session, report.first, report.last, report.latest, report.lost, report.continuous,
 		report.key, report.chain,
 	)
+	strings.write_string(&b, facts)
 	if unmet, required := unmet.?; required {
 		strings.write_string(&b, `,"unmet":[`)
 		next := 0
@@ -228,8 +288,13 @@ read_certificate :: proc(path: string) -> []u8 {
 	return data
 }
 
-// `boot` is nil if no event log was given.
-print_attestation :: proc(result: evidence.Attestation, boot: Maybe(evidence.Boot), ek: evidence.Ek_Check) -> bool {
+// `boot` is nil if no event log was given. `facts` is added to the verdict.
+print_attestation :: proc(
+	result: evidence.Attestation,
+	boot: Maybe(evidence.Boot),
+	ek: evidence.Ek_Check,
+	facts := "",
+) -> bool {
 	if !result.valid {
 		fmt.printfln(`{{"valid":false,"problem":"%s"}}`, result.problem)
 		return false
@@ -255,6 +320,7 @@ print_attestation :: proc(result: evidence.Attestation, boot: Maybe(evidence.Boo
 		strings.write_byte(&b, ',')
 		evidence.write_boot(&b, boot)
 	}
+	strings.write_string(&b, facts)
 	strings.write_byte(&b, '}')
 	fmt.println(strings.to_string(b))
 	return true
@@ -281,6 +347,13 @@ make_challenge :: proc(options: ^map[string]string) -> ! {
 	if !has_ak || !has_ek || len(options^) != 0 {
 		usage()
 	}
+	challenge, answer := build_challenge(ak_text, ek_text)
+	fmt.printfln(`{{"challenge":"%s","answer":"%s"}}`, challenge, answer)
+	os.exit(0)
+}
+
+// A challenge for the TPM with this AK and EK, and its answer, in hex.
+build_challenge :: proc(ak_text, ek_text: string) -> (challenge_hex, answer_hex: string) {
 	ak: [evidence.AK_SIZE]u8
 	ek := make([]u8, len(ek_text) / 2)
 	if !evidence.from_hex(ak_text, ak[:]) || ak[0] != 0x04 {
@@ -298,8 +371,7 @@ make_challenge :: proc(options: ^map[string]string) -> ! {
 		fmt.printfln(`{{"valid":false,"problem":"%s"}}`, problem)
 		os.exit(1)
 	}
-	fmt.printfln(`{{"challenge":"%s","answer":"%s"}}`, evidence.to_hex(challenge), evidence.to_hex(secret[:]))
-	os.exit(0)
+	return evidence.to_hex(challenge), evidence.to_hex(secret[:])
 }
 
 // Checks lacd's reply to a challenge, on standard input, against the answer.
@@ -312,11 +384,7 @@ check_activation :: proc(options: ^map[string]string) -> ! {
 	if len(answer) == 0 || !evidence.from_hex(answer_text, answer) {
 		usage()
 	}
-	input, err := os.read_entire_file(os.stdin, context.allocator)
-	if err != nil || len(input) > MAX_INPUT {
-		fmt.eprintln("lac-verify: cannot read the input")
-		os.exit(2)
-	}
+	input := read_input()
 	valid, problem := evidence.check_activation(string(input), answer)
 	if !valid {
 		fmt.printfln(`{{"valid":false,"problem":"%s"}}`, problem)
@@ -329,9 +397,15 @@ check_activation :: proc(options: ^map[string]string) -> ! {
 usage :: proc() -> ! {
 	fmt.eprintln("usage: lac-verify report --nonce <nonce> [--after <number>] [--key <key>] [--chain <chain>]")
 	fmt.eprintln("                         [--require iommu] < report")
+	fmt.eprintln("       lac-verify report --state <file> [--require iommu,heartbeat] < report")
 	fmt.eprintln("       lac-verify attest --nonce <nonce> --key <key> [--ak <tpm key>] [--event-log <file>]")
 	fmt.eprintln("                         [--ek-roots <directory>] [--ek-cert <file>] < attestation")
+	fmt.eprintln("       lac-verify attest --state <file> [--event-log <file>] [--ek-roots <directory>]")
+	fmt.eprintln("                         [--ek-cert <file>] < attestation")
 	fmt.eprintln("       lac-verify challenge --ak <tpm key> --ek <endorsement key>")
+	fmt.eprintln("       lac-verify challenge --state <file>")
 	fmt.eprintln("       lac-verify activation --answer <answer> < reply")
+	fmt.eprintln("       lac-verify activation --state <file> < reply")
+	fmt.eprintln("       lac-verify nonce --state <file>")
 	os.exit(2)
 }

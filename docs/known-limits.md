@@ -32,8 +32,9 @@
 - The checks lacd runs on itself and on the lists run on the machine being
   judged. They catch lists that were made to disagree and hooks that stopped
   working; whoever controls the kernel can make everything agree.
-  Heartbeats are in every report, so a receiver can see them stop, but only
-  if it looks.
+  Heartbeats are in every report; `lac-verify --state` notices them stop
+  (`--require heartbeat`), and a receiver that keeps no state has to look
+  itself.
 - A `mismatch` takes two heartbeats to be reported, so 20 seconds by default.
 - lacd's signing key is in its memory. Root on the machine can read it there;
   doing so is an access to session 1 and is reported, by a lacd that is still
@@ -57,9 +58,6 @@
   chain to a root LAC knows.
 - The roots are as of the last `tools/update-ek-roots`; a maker's new
   authority is unknown until then.
-- lac-verify checks one reply at a time and keeps nothing; remembering keys
-  and chain values, issuing nonces and noticing that heartbeats stopped is up
-  to the receiver.
 - Records about the machine go to every registered game, so a game learns
   which modules and eBPF programs were loaded and which programs touched
   lacd-reported interfaces, though nothing about other games' sessions.

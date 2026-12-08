@@ -226,21 +226,21 @@ nonces_are_lower_case_hex :: proc(t: ^testing.T) {
 }
 
 // A quote as a TPM would produce it, signed with a key made for the test.
-@(private = "file")
+@(private)
 Quoted :: struct {
 	record: string,
 	key:    string,
 	ak:     string,
 }
 
-@(private = "file")
+@(private)
 put :: proc(b: ^[dynamic]u8, value: u64, size: uint) {
 	for i := size; i > 0; i -= 1 {
 		append(b, u8(value >> (8 * (i - 1))))
 	}
 }
 
-@(private = "file")
+@(private)
 make_quote :: proc(nonce: string, quoted_values, sent_values: []Digest) -> (q: Quoted) {
 	ak_private: ecdsa.Private_Key
 	assert(ecdsa.private_key_generate(&ak_private, .SECP256R1))
@@ -285,7 +285,7 @@ make_quote :: proc(nonce: string, quoted_values, sent_values: []Digest) -> (q: Q
 	return
 }
 
-@(private = "file")
+@(private)
 some_registers :: proc() -> []Digest {
 	values := make([]Digest, 3, context.temp_allocator)
 	for &value, i in values {
