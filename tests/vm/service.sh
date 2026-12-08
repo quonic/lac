@@ -166,6 +166,29 @@ systemctl daemon-reload
 exercise "as a service"
 systemd-analyze security lacd --no-pager 2>/dev/null | tail -n 1
 
+# --- When it starts ---
+
+# The guest has booted by the time the unit is installed, so the order is
+# checked as systemd has it, not by booting.
+check "the unit is as systemd wants it" systemd-analyze verify --man=no lacd.service
+systemctl enable lacd 2>/dev/null
+check "lacd is part of early boot" \
+	eval 'systemctl show -p WantedBy --value lacd | grep -qw sysinit.target'
+for unit in systemd-modules-load.service systemd-udevd.service systemd-udev-trigger.service; do
+	check "lacd starts before $unit" \
+		eval 'systemctl show -p After --value "$unit" | grep -qw lacd.service'
+done
+systemctl disable lacd 2>/dev/null
+# What systemd-modules-load loads, lacd sees being loaded.
+systemctl start lacd
+echo dummy >/etc/modules-load.d/lac-test.conf
+systemctl restart systemd-modules-load.service
+check "a module listed in modules-load.d is reported being loaded" \
+	wait_for_record '"kind":"module_load","name":"dummy",'
+rm /etc/modules-load.d/lac-test.conf
+rmmod dummy 2>/dev/null
+systemctl stop lacd
+
 # --- The same in the SELinux module's domain ---
 
 policy=$(ls "$build"/selinux/policy.* 2>/dev/null | head -n 1)

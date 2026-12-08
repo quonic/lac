@@ -6,15 +6,17 @@ package main
 // evidence/runtime_logs.odin.
 //
 // The firmware's is complete by the time lacd starts, so it is read once.
-// So is the kernel command line, which goes into every attestation: some
-// boot loaders log only its digest, and the receiver checks it against that.
+// lacd can start before the TPM's driver is loaded, though, and then the log
+// is not there yet; it is looked for again when asked for, or when an
+// attestation is.
 //
-// systemd's and IMA's grow while the machine runs. Each is read on after
-// every quote, and the attestation states how large it was then: systemd
-// writes its record under a lock it holds across the extend, and IMA adds
-// its entry before it extends, so that much holds everything the quote
-// covers. lacd keeps what it read and only ever adds to it, so what it
-// serves later starts with what it served before.
+// systemd's and IMA's grow while the machine runs. The TPM worker reads on
+// after every quote, and the attestation states how large each was then:
+// systemd writes its record under a lock it holds across the extend, and
+// IMA adds its entry before it extends, so that much holds everything the
+// quote covers. What the worker read it hands to the event loop as a new
+// copy, which starts with the one before, so what lacd serves later starts
+// with what it served before.
 //
 // IMA's log names every file the kernel's policy measured, for every user
 // of the machine, which is more than lacd otherwise tells a game. It is read
@@ -27,62 +29,143 @@ import "../evidence"
 import "../tpm"
 
 Event_Log :: struct {
-	data:    []u8, // nil if the machine has none
+	data:    []u8, // the firmware's; nil if the machine has none
 	digest:  evidence.Digest,
-	cmdline: []u8,
+	// systemd's and IMA's, as the TPM worker last read them.
 	systemd: Served_Log,
 	ima:     Served_Log,
 }
 
+// systemd's or IMA's log as the event loop serves it.
 Served_Log :: struct {
-	using log: tpm.Growing_Log,
-	// Of `data` as it stands.
-	digest:    evidence.Digest,
-	withheld:  bool,
+	copy:    ^Log_Copy, // nil while there is nothing to serve
+	// Why there is nothing: "none", "withheld" or "too large".
+	problem: string,
 }
 
+// A growing log as it stood when the TPM worker read it. It is not changed
+// once made, so the worker, which makes the next copy from it, and the event
+// loop, which serves it, can both read it. The event loop frees it when it
+// takes the next one.
+Log_Copy :: struct {
+	data:   []u8,
+	digest: evidence.Digest,
+}
+
+// systemd's or IMA's log as the TPM worker reads it.
+Runtime_Log :: struct {
+	file:     tpm.Growing_Log, // only what was read since the last copy
+	withheld: bool,
+	// The last copy made, which the event loop has or is about to have.
+	latest:   ^Log_Copy,
+}
+
+// What the TPM worker read of systemd's and IMA's logs, for the event loop.
+Log_Updates :: struct {
+	read:    bool, // false if the job read nothing
+	systemd: Served_Log,
+	ima:     Served_Log,
+}
+
+// The firmware's log, as far as the machine has one now.
 read_event_log :: proc(serve_ima: bool) -> (log: Event_Log) {
+	read_firmware_log(&log)
+	log.systemd.problem = "none"
+	log.ima.problem = "none" if serve_ima else "withheld"
+	return
+}
+
+@(private = "file")
+read_firmware_log :: proc(log: ^Event_Log) {
 	log.data = tpm.read_event_log()
 	if log.data != nil {
 		hash.hash_bytes_to_buffer(.SHA256, log.data, log.digest[:])
 	}
-	log.cmdline = tpm.read_kernel_cmdline()
-	log.systemd.log = tpm.make_growing_log(tpm.SYSTEMD_LOG_PATH, evidence.MAX_LOG_SIZE[.Systemd], lock = true)
-	log.ima.log = tpm.make_growing_log(tpm.IMA_LOG_PATH, evidence.MAX_LOG_SIZE[.Ima])
-	log.ima.withheld = !serve_ima
-	update_event_logs(&log)
+}
+
+// Looks for the firmware's log again if it was not there.
+find_firmware_log :: proc(d: ^Daemon) {
+	if d.event_log.data == nil {
+		read_firmware_log(&d.event_log)
+	}
+}
+
+make_runtime_logs :: proc(t: ^Tpm, serve_ima: bool) {
+	t.systemd_log.file = tpm.make_growing_log(tpm.SYSTEMD_LOG_PATH, evidence.MAX_LOG_SIZE[.Systemd], lock = true)
+	t.ima_log.file = tpm.make_growing_log(tpm.IMA_LOG_PATH, evidence.MAX_LOG_SIZE[.Ima])
+	t.ima_log.withheld = !serve_ima
+}
+
+// Runs on the TPM worker: reads what systemd and IMA added to their logs,
+// right after a quote. Returns what the attestation says about each, and
+// what the event loop is to serve.
+update_runtime_logs :: proc(
+	t: ^Tpm,
+	firmware_size: int,
+) -> (
+	states: [evidence.Measurement_Log]evidence.Log_State,
+	updates: Log_Updates,
+) {
+	states[.Firmware] = {size = firmware_size} if firmware_size > 0 else {problem = "none"}
+	updates.read = true
+	states[.Systemd], updates.systemd = update_runtime_log(&t.systemd_log)
+	states[.Ima], updates.ima = update_runtime_log(&t.ima_log)
 	return
 }
 
-// Reads what systemd and IMA added to their logs; called right after each
-// quote. Returns what the attestation says about each log.
-update_event_logs :: proc(log: ^Event_Log) -> (states: [evidence.Measurement_Log]evidence.Log_State) {
-	states[.Firmware] = {size = len(log.data)} if log.data != nil else {problem = "none"}
-	served := [?]struct {
-		which: evidence.Measurement_Log,
-		log:   ^Served_Log,
-	}{{.Systemd, &log.systemd}, {.Ima, &log.ima}}
-	for entry in served {
-		served := entry.log
-		if served.withheld {
-			states[entry.which] = {problem = "withheld"}
-			continue
-		}
-		before := len(served.data)
-		tpm.update_growing_log(served)
-		if len(served.data) != before {
-			hash.hash_bytes_to_buffer(.SHA256, served.data[:], served.digest[:])
-		}
-		switch {
-		case served.too_large:
-			states[entry.which] = {problem = "too large"}
-		case len(served.data) == 0:
-			states[entry.which] = {problem = "none"}
-		case:
-			states[entry.which] = {size = len(served.data)}
-		}
+@(private = "file")
+update_runtime_log :: proc(log: ^Runtime_Log) -> (state: evidence.Log_State, served: Served_Log) {
+	if log.withheld {
+		return {problem = "withheld"}, {problem = "withheld"}
 	}
-	return
+	tpm.update_growing_log(&log.file)
+	switch {
+	case log.file.too_large:
+		log.latest = nil
+	case len(log.file.data) > 0:
+		// A new copy: the last one and what was added since.
+		before: []u8
+		if log.latest != nil {
+			before = log.latest.data
+		}
+		grown := new(Log_Copy)
+		grown.data = make([]u8, len(before) + len(log.file.data))
+		n := copy_slice(grown.data, before)
+		copy_slice(grown.data[n:], log.file.data[:])
+		hash.hash_bytes_to_buffer(.SHA256, grown.data, grown.digest[:])
+		clear(&log.file.data)
+		log.latest = grown
+	}
+	served.copy = log.latest
+	switch {
+	case log.file.too_large:
+		served.problem = "too large"
+	case log.latest == nil:
+		served.problem = "none"
+	}
+	if served.problem != "" {
+		return {problem = served.problem}, served
+	}
+	return {size = len(log.latest.data)}, served
+}
+
+// Runs on the event loop: takes what the TPM worker read, and frees the
+// copies it replaces, which the worker no longer uses.
+take_log_updates :: proc(d: ^Daemon, updates: Log_Updates) {
+	if !updates.read {
+		return
+	}
+	take_log_update(&d.event_log.systemd, updates.systemd)
+	take_log_update(&d.event_log.ima, updates.ima)
+}
+
+@(private = "file")
+take_log_update :: proc(served: ^Served_Log, update: Served_Log) {
+	if served.copy != nil && served.copy != update.copy {
+		delete(served.copy.data)
+		free(served.copy)
+	}
+	served^ = update
 }
 
 // The reply to "eventlog [<log>] <offset>", the log being "firmware" if it
@@ -106,16 +189,19 @@ event_log_reply :: proc(d: ^Daemon, arguments: string) -> string {
 	digest: evidence.Digest
 	switch which {
 	case .Firmware:
+		find_firmware_log(d)
 		data, digest = d.event_log.data, d.event_log.digest
 	case .Systemd, .Ima:
 		served := &d.event_log.systemd if which == .Systemd else &d.event_log.ima
-		switch {
-		case served.withheld:
+		switch served.problem {
+		case "withheld":
 			return "error withheld"
-		case served.too_large:
+		case "too large":
 			return "error too large"
 		}
-		data, digest = served.data[:], served.digest
+		if served.copy != nil {
+			data, digest = served.copy.data, served.copy.digest
+		}
 	}
 	if len(data) == 0 {
 		return "error no event log"

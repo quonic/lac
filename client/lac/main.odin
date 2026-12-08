@@ -11,7 +11,9 @@ package main
 //   lac eventlog [firmware|systemd|ima]
 //   lac activate <challenge>
 //
-// "run" registers and then turns into the command. Registration carries
+// "run" registers and then turns into the command, after waiting a few
+// seconds for a Wine server left over from an earlier launch to exit; see
+// wait_for_wineserver(). Registration carries
 // over to everything a process starts, so the command and all that comes of
 // it is one session: put in front of what starts a game under Proton, that is
 // the container, Wine, its server and the game. As a Steam launch option:
@@ -335,6 +337,8 @@ run :: proc(args: []cstring) -> ! {
 		usage()
 	}
 
+	wait_for_wineserver()
+
 	env := environment()
 	reply, problem := transact(2, "register")
 	if problem == "" && !has_prefix(reply, "ok ") {
@@ -356,6 +360,107 @@ run :: proc(args: []cstring) -> ! {
 	errno := execute(args[0], raw_data(args), env)
 	complain("lac: cannot run ", string(args[0]), "\n")
 	linux.exit(EXIT_NOT_FOUND if errno == .ENOENT else EXIT_CANNOT_RUN)
+}
+
+// A Wine server stays for three seconds after the last Wine process of its
+// prefix exits, unless told otherwise. One that is still there when the game
+// starts is not part of its session, and the game's Wine processes would use
+// it. So "run" waits this long for this user's Wine servers to go before it
+// starts the command; one kept running on purpose is then still there, and
+// LAC reports the game connecting to it.
+WINESERVER_WAIT_MS :: 4000
+WINESERVER_POLL_MS :: 100
+
+wait_for_wineserver :: proc() {
+	uid := linux.getuid()
+	pid := find_wineserver(uid)
+	if pid == 0 {
+		return
+	}
+	digits: [20]u8
+	complain("lac: waiting for wineserver ", format_decimal(digits[:], pid), " to exit\n")
+	for waited := 0; waited < WINESERVER_WAIT_MS; waited += WINESERVER_POLL_MS {
+		pause := linux.Time_Spec {
+			time_nsec = WINESERVER_POLL_MS * 1_000_000,
+		}
+		linux.nanosleep(&pause, nil)
+		if pid = find_wineserver(uid); pid == 0 {
+			return
+		}
+	}
+	complain("lac: wineserver ", format_decimal(digits[:], pid), " is still running; starting all the same\n")
+}
+
+// A running Wine server of user `uid`, or 0 if there is none. Wine's server
+// is named wineserver, or wineserver64 and the like where a distribution
+// installs more than one.
+find_wineserver :: proc(uid: linux.Uid) -> int {
+	proc_fd, errno := linux.open("/proc", {.DIRECTORY, .CLOEXEC})
+	if errno != .NONE {
+		return 0
+	}
+	defer linux.close(proc_fd)
+
+	entries: [8192]u8
+	for {
+		n, read_errno := linux.getdents(proc_fd, entries[:])
+		if read_errno == .EINTR {
+			continue
+		}
+		if read_errno != .NONE || n <= 0 {
+			return 0
+		}
+		offset := 0
+		for entry in linux.dirent_iterate_buf(entries[:n], &offset) {
+			name := linux.dirent_name(entry)
+			pid := 0
+			for ch in transmute([]u8)name {
+				if ch < '0' || ch > '9' || pid > 1 << 30 {
+					pid = -1
+					break
+				}
+				pid = pid * 10 + int(ch - '0')
+			}
+			if pid > 0 && is_wineserver(name, uid) {
+				return pid
+			}
+		}
+	}
+}
+
+is_wineserver :: proc(pid: string, uid: linux.Uid) -> bool {
+	path: [64]u8
+	n := copy(path[:], "/proc/")
+	n += copy(path[n:], pid)
+	path[n] = 0
+	st: linux.Stat
+	if linux.stat(cstring(raw_data(path[:])), &st) != .NONE || st.uid != uid {
+		return false
+	}
+	n += copy(path[n:], "/stat")
+	path[n] = 0
+	fd, errno := linux.open(cstring(raw_data(path[:])), {.CLOEXEC})
+	if errno != .NONE {
+		return false
+	}
+	defer linux.close(fd)
+	// "<pid> (<name>) <state> ...", where the name may hold anything.
+	stat: [1024]u8
+	length, _ := linux.read(fd, stat[:])
+	text := string(stat[:max(length, 0)])
+	open_at := index_byte(text, '(')
+	close_at := -1
+	for i := len(text) - 1; i > open_at; i -= 1 {
+		if text[i] == ')' {
+			close_at = i
+			break
+		}
+	}
+	if open_at < 0 || close_at < 0 || close_at + 2 >= len(text) {
+		return false
+	}
+	// One that has exited and not been waited for is gone all the same.
+	return has_prefix(text[open_at + 1:close_at], "wineserver") && text[close_at + 2] != 'Z'
 }
 
 // The environment with the directory of lacd's socket among the ones the

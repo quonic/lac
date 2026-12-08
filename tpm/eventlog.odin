@@ -73,7 +73,10 @@ Growing_Log :: struct {
 	lock:      bool,
 	fd:        linux.Fd,
 	opened:    bool,
+	// What was read, unless the caller took it out (lacd does, to keep it
+	// elsewhere), and how much was read in all.
 	data:      [dynamic]u8,
+	size:      int,
 	// Grew larger than `limit`; it is then no longer read.
 	too_large: bool,
 }
@@ -110,7 +113,8 @@ update_growing_log :: proc(log: ^Growing_Log) {
 			break
 		}
 		append(&log.data, ..chunk[:n])
-		if len(log.data) > log.limit {
+		log.size += n
+		if log.size > log.limit {
 			log.too_large = true
 			break
 		}

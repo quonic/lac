@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package evidence
 
+import "core:container/queue"
 import "core:crypto/ecdsa"
 import "core:crypto/ed25519"
 import "core:fmt"
@@ -262,7 +263,7 @@ make_quote :: proc(nonce: string, quoted_values, sent_values: []Digest) -> (q: Q
 	for &b, i in key {
 		b = u8(i)
 	}
-	qualifying := qualifying_data(key[:], nonce)
+	qualifying := qualifying_data(key[:], CHECKPOINT, nonce)
 	digest := pcr_digest(quoted_values)
 
 	quote := make([dynamic]u8, context.temp_allocator)
@@ -289,7 +290,10 @@ make_quote :: proc(nonce: string, quoted_values, sent_values: []Digest) -> (q: Q
 	assert(ecdsa.sign_raw(&ak_private, .SHA256, quote[:], signature[:]))
 
 	b := strings.builder_make(context.temp_allocator)
-	write_attestation(&b, nonce, key[:], ak[:], quote[:], signature[:], sent_values, nil, nil, transmute([]u8)string(CMDLINE), LOGS)
+	write_attestation(
+		&b, nonce, key[:], CHECKPOINT, ak[:], quote[:], signature[:], sent_values, nil, nil,
+		transmute([]u8)string(CMDLINE), LOGS,
+	)
 	q.record = strings.to_string(b)
 	q.key = strings.clone(to_hex(key[:]), context.temp_allocator)
 	q.ak = strings.clone(to_hex(ak[:]), context.temp_allocator)
@@ -324,6 +328,27 @@ an_attestation_verifies :: proc(t: ^testing.T) {
 	testing.expect(t, enrolled.valid)
 }
 
+// Version 4 had the checkpoint and the kernel command line but not the
+// logs' sizes, 3 only the checkpoint, and 2 neither; lac-verify takes only
+// the version lacd writes.
+@(test)
+an_attestation_of_an_earlier_version_is_refused :: proc(t: ^testing.T) {
+	values := some_registers()
+	q := make_quote(NONCE, values, values)
+	testing.expect(t, strings.contains(q.record, `"version":5,`))
+	testing.expect(t, strings.contains(q.record, `"session":2,"last":4,`))
+	testing.expect(t, strings.contains(q.record, `"cmdline":"`))
+	testing.expect(t, strings.contains(q.record, `"logs":{"firmware":{"size":1234}`))
+	for version in ([]string{`"version":4,`, `"version":3,`, `"version":2,`}) {
+		older, _ := strings.replace(q.record, `"version":5,`, version, 1, context.temp_allocator)
+		testing.expect_value(
+			t,
+			verify_attestation(older, {nonce = NONCE, key = q.key}, context.temp_allocator).problem,
+			"unsupported version",
+		)
+	}
+}
+
 @(test)
 an_attestation_for_another_nonce_or_key_is_caught :: proc(t: ^testing.T) {
 	values := some_registers()
@@ -347,8 +372,84 @@ an_attestation_for_another_nonce_or_key_is_caught :: proc(t: ^testing.T) {
 	testing.expect_value(
 		t,
 		verify_attestation(claimed, {nonce = NONCE, key = other_key}, context.temp_allocator).problem,
-		"quote was not made for this nonce and key",
+		"quote was not made for this nonce, key and checkpoint",
 	)
+}
+
+@(private = "file")
+CHECKPOINT :: Checkpoint {
+	session = 2,
+	last    = 4,
+	chain   = {0 = 0xcc, 31 = 0xcc},
+}
+
+@(test)
+an_attestation_carries_its_checkpoint :: proc(t: ^testing.T) {
+	values := some_registers()
+	q := make_quote(NONCE, values, values)
+	result := verify_attestation(q.record, {nonce = NONCE, key = q.key}, context.temp_allocator)
+	testing.expect(t, result.valid)
+	testing.expect_value(t, result.session, 2)
+	testing.expect_value(t, result.last, 4)
+	chain := CHECKPOINT.chain
+	testing.expect_value(t, result.chain, to_hex(chain[:]))
+
+	// Another checkpoint claimed in the record: the TPM signed the one it
+	// was given.
+	for change in ([][2]string{{`"last":4,`, `"last":5,`}, {`"session":2,`, `"session":3,`}, {`"chain":"cc`, `"chain":"dd`}}) {
+		claimed, _ := strings.replace(q.record, change[0], change[1], 1, context.temp_allocator)
+		testing.expect_value(
+			t,
+			verify_attestation(claimed, {nonce = NONCE, key = q.key}, context.temp_allocator).problem,
+			"quote was not made for this nonce, key and checkpoint",
+		)
+	}
+}
+
+// The chain value after record `number` of the fixture's log.
+@(private = "file")
+chain_after :: proc(f: ^Fixture, number: u64) -> string {
+	oldest := f.log.next - u64(queue.len(f.log.entries))
+	chain := queue.get(&f.log.entries, int(number - oldest)).chain
+	return strings.clone(to_hex(chain[:]), context.temp_allocator)
+}
+
+@(test)
+records_are_checked_against_an_attested_checkpoint :: proc(t: ^testing.T) {
+	f: Fixture
+	make_fixture(&f, 6)
+	report := fetch(&f, 2)
+
+	// Inside the records, at their start and at their end.
+	for at in ([]u64{4, 2, 6}) {
+		expected := Expectation {
+			nonce            = NONCE,
+			after            = 2,
+			checkpoint_last  = at,
+			checkpoint_chain = chain_after(&f, at),
+		}
+		verdict := verify_report(report, expected, context.temp_allocator)
+		testing.expect_value(t, verdict.problem, "")
+		testing.expect(t, verdict.checkpoint)
+	}
+
+	// Records that disagree with what the TPM vouched for, which is what a
+	// copied key signs.
+	disagrees := verify_report(
+		report,
+		{nonce = NONCE, after = 2, checkpoint_last = 4, checkpoint_chain = chain_after(&f, 5)},
+		context.temp_allocator,
+	)
+	testing.expect_value(t, disagrees.problem, "records do not match the attested checkpoint")
+
+	// A checkpoint the records do not reach yet is for a later report.
+	later := verify_report(
+		report,
+		{nonce = NONCE, after = 2, checkpoint_last = 7, checkpoint_chain = chain_after(&f, 5)},
+		context.temp_allocator,
+	)
+	testing.expect(t, later.valid)
+	testing.expect(t, !later.checkpoint)
 }
 
 @(test)
@@ -381,4 +482,52 @@ a_changed_quote_is_caught :: proc(t: ^testing.T) {
 
 	result := verify_attestation(changed, {nonce = NONCE, key = q.key}, context.temp_allocator)
 	testing.expect_value(t, result.problem, "bad signature")
+}
+
+// An EFI_SIGNATURE_LIST of SHA-256 entries, one per value, as efivarfs gives
+// it: attributes first.
+@(private = "file")
+sha256_signature_list :: proc(values: ..u8) -> []u8 {
+	b := make([dynamic]u8, context.temp_allocator)
+	append(&b, 0x07, 0, 0, 0) // attributes
+	sha256 := EFI_CERT_SHA256
+	append(&b, ..sha256[:])
+	size := 28 + 48 * len(values)
+	append(&b, u8(size), u8(size >> 8), 0, 0) // list size
+	append(&b, 0, 0, 0, 0) // header size
+	append(&b, 48, 0, 0, 0) // signature size: owner and hash
+	for value in values {
+		for _ in 0 ..< 16 {
+			append(&b, 0xee) // owner
+		}
+		for _ in 0 ..< 32 {
+			append(&b, value)
+		}
+	}
+	return b[:]
+}
+
+@(test)
+the_parts_of_a_split_variable_join_up :: proc(t: ^testing.T) {
+	parts := [][]u8{sha256_signature_list(1, 2), sha256_signature_list(3), sha256_signature_list(4)}
+	value, ok := join_efi_variable_parts(parts, context.temp_allocator)
+	testing.expect(t, ok)
+	entries := signature_list_entries(value, context.temp_allocator)
+	testing.expect_value(t, len(entries), 4)
+	for entry, i in entries {
+		hash: [32]u8
+		for &b in hash {
+			b = u8(i + 1)
+		}
+		testing.expect_value(t, entry, strings.concatenate({"sha256:", to_hex(hash[:])}, context.temp_allocator))
+	}
+}
+
+@(test)
+a_variable_without_its_first_part_is_missing :: proc(t: ^testing.T) {
+	value, ok := join_efi_variable_parts(nil, context.temp_allocator)
+	testing.expect(t, !ok)
+	b := strings.builder_make(context.temp_allocator)
+	write_json_strings(&b, signature_list_entries(value, context.temp_allocator), ok)
+	testing.expect_value(t, strings.to_string(b), "null")
 }

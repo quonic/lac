@@ -59,6 +59,29 @@ signature_list_entries :: proc(data: []u8, allocator := context.allocator) -> []
 	return entries[:]
 }
 
+// efivarfs puts a variable's attributes in front of its value.
+EFI_ATTRIBUTES_SIZE :: 4
+
+// Joins the parts of a variable that shim splits across several when it is
+// too large for one (MokListRT, MokListRT1, MokListRT2, ...), each part as
+// efivarfs gives it: its attributes, then its value. Each part holds whole
+// EFI_SIGNATURE_LISTs, so the values are concatenated as they are. With no
+// parts there is no variable; a part too short to hold its attributes ends
+// the list.
+join_efi_variable_parts :: proc(parts: [][]u8, allocator := context.allocator) -> (value: []u8, ok: bool) {
+	if len(parts) == 0 || len(parts[0]) < EFI_ATTRIBUTES_SIZE {
+		return nil, false
+	}
+	joined := make([dynamic]u8, allocator)
+	for part in parts {
+		if len(part) < EFI_ATTRIBUTES_SIZE {
+			break
+		}
+		append(&joined, ..part[EFI_ATTRIBUTES_SIZE:])
+	}
+	return joined[:], true
+}
+
 // How a certificate is named: "x509:" and the SHA-256 of its DER encoding.
 certificate_name :: proc(der: []u8, allocator := context.allocator) -> string {
 	digest: Digest

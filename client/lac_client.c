@@ -50,6 +50,7 @@ static const struct {
 	{ "too large", EFBIG },
 	{ "unknown ek", ENOKEY },
 	{ "refused", EKEYREJECTED },
+	{ "endorsement auth required", EACCES },
 };
 
 /*

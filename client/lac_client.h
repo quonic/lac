@@ -59,8 +59,9 @@ long lac_report(const char *socket_path, uint64_t after, const char *nonce,
  * Fetches a statement from the machine's TPM that ties the key lacd signs
  * with to the state the machine booted into. Arguments and result are as for
  * lac_report(). Returns -ENODEV if the machine has no usable TPM and -EBUSY
- * if lacd was asked too soon after the last time, in which case wait a
- * second. This can take several seconds on a slow TPM.
+ * if lacd was asked too soon after the last time, or while the TPM was still
+ * busy with another request, in which case wait a second. This can take
+ * several seconds on a slow TPM.
  */
 long lac_attest(const char *socket_path, const char *nonce, char *reply,
 		size_t size);
@@ -112,7 +113,9 @@ long lac_event_log_of(const char *socket_path, const char *log,
  *
  * Returns as lac_attest() does, and -ENOKEY if the challenge is for a kind of
  * endorsement key lacd does not make, -EKEYREJECTED if the TPM refused it:
- * it was made for another TPM, or for another of this TPM's keys.
+ * it was made for another TPM, or for another of this TPM's keys, and
+ * -EACCES if the TPM wants the endorsement hierarchy's password, which the
+ * machine's owner set and did not give lacd.
  */
 long lac_activate(const char *socket_path, const char *challenge, char *reply,
 		  size_t size);

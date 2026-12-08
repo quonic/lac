@@ -8,7 +8,9 @@
 #   roots.der           the trust anchors, DER certificates one after another
 #   intermediates.der   the authorities between them and the EK certificates
 #   MANIFEST            one line per certificate: its SHA-256, which file it
-#                       is in, its maker, where it came from, and its subject
+#                       is in, its maker, where it came from, and its subject;
+#                       then the intermediates that do not chain to a root
+#                       here and the certificates left out, each with why
 #
 # The source is the collection Microsoft publishes for Windows
 # (TrustedTpm.cab), which has each maker's roots and intermediates in a
@@ -17,15 +19,27 @@
 # are certificates Microsoft issues for Windows to keep, which no TPM holds,
 # and lacd only hands on what the TPM holds.
 #
-# Needs curl, cabextract and openssl. Run it, look at what changed in
-# MANIFEST, and commit the result.
+# The cab's Authenticode signature is checked with osslsigncode, against
+# Microsoft's code-signing root kept in tools/microsoft-root-ca-2011.pem,
+# where osslsigncode is installed; MANIFEST says whether it was. With
+# LAC_REQUIRE_SIGNATURE=1 the script stops instead if it cannot check it.
+# AMD's roots are pinned here by their SHA-256: a new one is a change to this
+# script, made after looking at it.
+#
+# A certificate openssl cannot read is left out, which is the case for
+# those that are not strict DER: lac-verify does not read them either.
+#
+# Needs curl, cabextract, openssl and odin, and osslsigncode to check the
+# cab's signature. Run it, look at what changed in MANIFEST, and commit the
+# result. docs/building.md says when.
 set -euo pipefail
 
 CAB_URL='https://go.microsoft.com/fwlink/?linkid=2097925'
-# Roots that intermediates in the collection are issued by, not in it.
+# Roots that intermediates in the collection are issued by, not in it:
+# <maker> <SHA-256 of the certificate, DER> <URL>.
 EXTRA_ROOTS=(
-	'AMD http://ftpm.amd.com/pki/aia/264D39A23CEB5D5B49D610044EEBD121'
-	'AMD http://ftpm.amd.com/pki/aia/23452201D41C5AB064032BD23F158FEF'
+	'AMD 67bd2472a546751caca5f358a78f80727531671338960a9bcfdfbe6a34d0c6a1 https://ftpm.amd.com/pki/aia/264D39A23CEB5D5B49D610044EEBD121'
+	'AMD 14aac9fd58471a612afd75d8c0955daf99f091b1863702f9e0d4113faf234f9d https://ftpm.amd.com/pki/aia/23452201D41C5AB064032BD23F158FEF'
 )
 MAKERS=(AMD Atmel Infineon Intel NationZ Nuvoton QC STMicro)
 
@@ -35,6 +49,20 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 curl -fsSL -o "$work/TrustedTpm.cab" "$CAB_URL"
+if command -v osslsigncode >/dev/null; then
+	if ! osslsigncode verify -in "$work/TrustedTpm.cab" -CAfile tools/microsoft-root-ca-2011.pem >"$work/signature" 2>&1; then
+		cat "$work/signature" >&2
+		echo "update-ek-roots: TrustedTpm.cab's signature does not check out" >&2
+		exit 1
+	fi
+	signature="checked with osslsigncode against tools/microsoft-root-ca-2011.pem"
+elif [ "${LAC_REQUIRE_SIGNATURE:-}" = 1 ]; then
+	echo "update-ek-roots: osslsigncode is not installed, and the cab's signature must be checked" >&2
+	exit 1
+else
+	echo "update-ek-roots: osslsigncode is not installed; TrustedTpm.cab's signature is not checked" >&2
+	signature="not checked (osslsigncode was not installed)"
+fi
 mkdir "$work/cab"
 cabextract -q -d "$work/cab" "$work/TrustedTpm.cab" 2>/dev/null
 # version.txt says when the collection was last updated, on its second line.
@@ -44,15 +72,24 @@ cab_sha256=$(sha256sum "$work/TrustedTpm.cab" | cut -d' ' -f1)
 : >"$work/roots.der"
 : >"$work/intermediates.der"
 : >"$work/manifest"
+: >"$work/left-out"
 declare -A seen
 
 # add <roots|intermediates> <maker> <source> <file>
 add() {
 	local kind=$1 maker=$2 source=$3 file=$4 der digest subject
 	der=$work/one.der
+	# PEM with carriage returns alone between lines, as some makers' are,
+	# is read as PEM with ordinary line ends.
 	if ! openssl x509 -in "$file" -inform DER -outform DER -out "$der" 2>/dev/null &&
-		! openssl x509 -in "$file" -inform PEM -outform DER -out "$der" 2>/dev/null; then
-		echo "update-ek-roots: not a certificate openssl can read, left out: $source" >&2
+		! openssl x509 -in "$file" -inform PEM -outform DER -out "$der" 2>/dev/null &&
+		! tr '\r' '\n' <"$file" | openssl x509 -inform PEM -outform DER -out "$der" 2>/dev/null; then
+		local reason=not-a-certificate
+		if openssl asn1parse -inform DER -in "$file" >/dev/null 2>&1; then
+			reason=not-strict-der
+		fi
+		echo "update-ek-roots: left out, $reason: $source" >&2
+		printf 'left-out %s %s %s\n' "$maker" "$reason" "$source" >>"$work/left-out"
 		return
 	fi
 	digest=$(sha256sum "$der" | cut -d' ' -f1)
@@ -73,17 +110,39 @@ for maker in "${MAKERS[@]}"; do
 	done
 done
 for entry in "${EXTRA_ROOTS[@]}"; do
-	maker=${entry%% *} url=${entry#* }
+	read -r maker pinned url <<<"$entry"
 	curl -fsSL -o "$work/extra" "$url"
+	digest=$(openssl x509 -in "$work/extra" -inform DER -outform DER 2>/dev/null | sha256sum | cut -d' ' -f1)
+	if [ "$digest" != "$pinned" ]; then
+		echo "update-ek-roots: $url is not the certificate pinned here (SHA-256 $digest)" >&2
+		exit 1
+	fi
 	add roots "$maker" "$url" "$work/extra"
 done
 
 mkdir -p "$out"
 cp "$work/roots.der" "$work/intermediates.der" "$out/"
+# Which intermediates do not chain is worked out by lac-verify's own code,
+# built with the new bundle in it.
+odin build tools/ekroots-unchained -out:"$work/ekroots-unchained"
+"$work/ekroots-unchained" >"$work/unchained"
 {
 	echo "# The certificates in roots.der and intermediates.der; see tools/update-ek-roots."
 	echo "# TrustedTpm.cab of $cab_version, SHA-256 $cab_sha256"
+	echo "# Its signature: $signature"
 	echo "# <SHA-256 of the certificate> <file> <maker> <source> <subject>"
 	sort -k2,2 -k3,3 -k4,4 "$work/manifest"
+	echo "#"
+	echo "# Intermediates that do not chain to a root here, checked as an EK"
+	echo "# certificate's chain is: as of their own start of validity, each issuer as"
+	echo "# of then or now (ekroots/unchained.odin says what each reason means):"
+	echo "# unchained <SHA-256 of the certificate> <reason> <subject>"
+	sort -k3,3 -k4 "$work/unchained"
+	echo "#"
+	echo "# Certificates in the collection that are left out: not strict DER, which"
+	echo "# lac-verify does not read, or not a certificate at all:"
+	echo "# left-out <maker> <reason> <source>"
+	sort "$work/left-out"
 } >"$out/MANIFEST"
-echo "update-ek-roots: $(grep -c ' roots ' "$out/MANIFEST") roots, $(grep -c ' intermediates ' "$out/MANIFEST") intermediates"
+echo "update-ek-roots: $(grep -c ' roots ' "$out/MANIFEST") roots, $(grep -c ' intermediates ' "$out/MANIFEST") intermediates," \
+	"$(grep -c '^unchained ' "$out/MANIFEST") of them not chaining, $(grep -c '^left-out ' "$out/MANIFEST") left out"

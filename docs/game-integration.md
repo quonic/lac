@@ -22,6 +22,22 @@ lacd registers itself as session 1 when it starts, so that a process reaching
 into lacd is reported the same way. Games are numbered from 2. At most 32
 sessions exist at a time; a game and everything it starts is one.
 
+### What a game learns
+
+A registered game can fetch the records about its own session and about the
+machine, as listed in [Who receives what](records.md#who-receives-what). The
+records about the machine tell it which kernel modules and eBPF programs are
+loaded, when performance probes or ways into kernel memory are opened, and
+which programs did these things, with their paths and hashes. It does not get
+what happens to other games, nor who reached into them.
+
+Everything lacd sends to any game is also in the journal, so the user can
+see what was sent:
+
+```sh
+journalctl -u lacd -o cat
+```
+
 With `NULL` for the path, the client looks for lacd where the environment
 variable `LAC_SOCKET` says, or else at `/run/lac/lacd.sock`.
 
@@ -52,6 +68,12 @@ then Wine, Wine's server, and the game, so all of them are in the session.
 - If lacd cannot be reached, `lac run` says so and starts the command all the
   same; the game finds out when it asks for a report. With `--require` it
   exits with status 125 instead.
+- If a Wine server of the same user is running, `lac run` first waits up to
+  four seconds for it to exit, since the game's Wine processes would use it
+  and it is not in the session. Wine keeps its server for three seconds after
+  the last Wine process of a prefix exits, so one left over from the last
+  launch is gone by then. If it stays, `lac run` says so and starts the
+  command; the game's connection to it is reported as `connect_out`.
 - `lac report <after> <nonce>`, `lac attest <nonce>`, `lac eventlog` and
   `lac activate <challenge>` print exactly what `lac_report()`,
   `lac_attest()`, `lac_event_log_of()` and `lac_activate()` return
@@ -101,4 +123,19 @@ and so is the reply:
 | `activate <challenge>` | The TPM's answer to the challenge, on one line |
 
 Any of them can be answered with `error <reason>` instead. A nonce is 1 to 64
-lower-case hex digits.
+lower-case hex digits. The reasons, and what `lac_client` returns for each:
+
+| Reason | Returned | Means |
+|---|---|---|
+| `not registered` | `-EPERM` | The asking process is in no session |
+| `too many sessions` | `-EUSERS` | lacd already has as many as it allows |
+| `bad request`, `no such record` | `-EINVAL` | The request was malformed or asked past the end |
+| `busy` | `-EBUSY` | The TPM was asked less than a second ago, or is still busy with another request |
+| `no tpm` | `-ENODEV` | The machine has no usable TPM |
+| `tpm failed` | `-EIO` | The TPM did not do what it was asked |
+| `no event log` | `-ENOENT` | The machine has no such event log, or lacd has not read it yet |
+| `withheld` | `-EACCES` | The machine's owner did not let lacd hand out IMA's log (`--ima-log`) |
+| `too large` | `-EFBIG` | The log grew larger than lacd keeps |
+| `unknown ek` | `-ENOKEY` | The challenge is for a kind of EK lacd does not make |
+| `refused` | `-EKEYREJECTED` | The TPM refused the challenge: it is for another TPM or another key |
+| `endorsement auth required` | `-EACCES` | The TPM wants its endorsement hierarchy's password, which the machine's owner set and did not give lacd; see [installing.md](installing.md#a-tpm-whose-endorsement-hierarchy-has-a-password) |

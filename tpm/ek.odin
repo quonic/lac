@@ -18,6 +18,7 @@ TPM_CC_NV_READ :: 0x014e
 TPM_CC_NV_READ_PUBLIC :: 0x0169
 TPM_CC_GET_CAPABILITY :: 0x017a
 TPM_CC_FLUSH_CONTEXT :: 0x0165
+TPM_CC_READ_PUBLIC :: 0x0173
 TPM_CAP_HANDLES :: 0x00000001
 TPM_CAP_TPM_PROPERTIES :: 0x00000006
 TPM_PT_NV_BUFFER_MAX :: 0x0000012c
@@ -68,17 +69,20 @@ POLICY_B_SHA384 := [48]u8 {
 
 // The templates lac knows, from the EK Credential Profile, by the NV index
 // their certificate is at. Others a TPM may have are listed as unknown.
+// `persistent` is the handle the TCG sets aside for keeping that EK in the
+// TPM, where tpm2-tools and Windows often leave it.
 Ek_Template :: struct {
-	name:     string,
-	nv_index: u32,
-	type:     u16, // TPM_ALG_RSA or TPM_ALG_ECC
-	curve:    u16, // for ECC
-	high:     bool,
+	name:       string,
+	nv_index:   u32,
+	type:       u16, // TPM_ALG_RSA or TPM_ALG_ECC
+	curve:      u16, // for ECC
+	high:       bool,
+	persistent: u32,
 }
 
 EK_TEMPLATES := [?]Ek_Template {
-	{name = "L-1", nv_index = 0x01c00002, type = TPM_ALG_RSA},
-	{name = "L-2", nv_index = 0x01c0000a, type = TPM_ALG_ECC, curve = TPM_ECC_NIST_P256},
+	{name = "L-1", nv_index = 0x01c00002, type = TPM_ALG_RSA, persistent = 0x81010001},
+	{name = "L-2", nv_index = 0x01c0000a, type = TPM_ALG_ECC, curve = TPM_ECC_NIST_P256, persistent = 0x81010002},
 	{name = "H-3", nv_index = 0x01c00016, type = TPM_ALG_ECC, curve = TPM_ECC_NIST_P384, high = true},
 }
 
@@ -91,11 +95,15 @@ Endorsement :: struct {
 	// The indices this TPM has in the range EK certificates and their
 	// templates are kept in, for telling which kinds a TPM has.
 	nv_present:  [dynamic]u32,
+	// Some EK could not be made because the endorsement hierarchy has a
+	// password lacd was not given.
+	auth_refused: bool,
 }
 
-// The EK's public area for `template`: a TPMT_PUBLIC.
-ek_template_public :: proc(template: Ek_Template) -> Command {
-	p := make(Command, context.temp_allocator)
+// The EK's public area for `template`: a TPMT_PUBLIC. Its last
+// `unique_size` bytes are the starting point the TPM replaces with the key.
+ek_template_public :: proc(template: Ek_Template) -> (p: Command, unique_size: int) {
+	p = make(Command, context.temp_allocator)
 	put(&p, u64(template.type), 2)
 	if template.high {
 		put(&p, TPM_ALG_SHA384 if template.curve == TPM_ECC_NIST_P384 else evidence.TPM_ALG_SHA256, 2)
@@ -123,6 +131,7 @@ ek_template_public :: proc(template: Ek_Template) -> Command {
 		for _ in 0 ..< size {
 			append(&p, 0)
 		}
+		unique_size = 2 + size
 	} else {
 		put(&p, u64(template.curve), 2)
 		put(&p, TPM_ALG_NULL, 2) // no key derivation function
@@ -133,20 +142,22 @@ ek_template_public :: proc(template: Ek_Template) -> Command {
 				append(&p, 0)
 			}
 		}
+		unique_size = 2 * (2 + size)
 	}
-	return p
+	return
 }
 
 // Has the TPM make the EK of `template`, and returns its handle, still
-// loaded, and its public area as the TPM gives it.
-create_ek :: proc(t: ^Tpm, template: Ek_Template) -> (handle: u32, public: []u8, ok: bool) {
+// loaded, and its public area as the TPM gives it. `refused` says the
+// endorsement hierarchy's password was wanted.
+create_ek :: proc(t: ^Tpm, template: Ek_Template) -> (handle: u32, public: []u8, ok: bool, refused: bool) {
 	c := begin_command(TPM_ST_SESSIONS, TPM_CC_CREATE_PRIMARY)
 	put(&c, TPM_RH_ENDORSEMENT, 4)
-	put_empty_password(&c)
+	put_password(&c, t.endorsement_auth)
 	put(&c, 4, 2) // the secret part: an empty password and no data
 	put(&c, 0, 2)
 	put(&c, 0, 2)
-	template_public := ek_template_public(template)
+	template_public, _ := ek_template_public(template)
 	put(&c, u64(len(template_public)), 2)
 	append(&c, ..template_public[:])
 	put(&c, 0, 2) // no outside information
@@ -157,9 +168,50 @@ create_ek :: proc(t: ^Tpm, template: Ek_Template) -> (handle: u32, public: []u8,
 	take(&r, 4) // size of the parameters
 	public = take_sized(&r)
 	if !r.ok || len(public) == 0 {
-		return 0, nil, false
+		return 0, nil, false, auth_refused(r.code)
 	}
-	return handle, clone_bytes(public), true
+	return handle, clone_bytes(public), true, false
+}
+
+// The EK of `template` kept at its persistent handle, if one is there and
+// is the key the template makes. Reading it needs no password.
+persistent_ek :: proc(t: ^Tpm, template: Ek_Template) -> (public: []u8, ok: bool) {
+	if template.persistent == 0 {
+		return nil, false
+	}
+	c := begin_command(TPM_ST_NO_SESSIONS, TPM_CC_READ_PUBLIC)
+	put(&c, u64(template.persistent), 4)
+	r := transact(t, &c)
+	public = take_sized(&r)
+	// All but the key itself must be as the template says. A low-range
+	// template starts the key from zeros of the key's size, so the sizes
+	// are the same too.
+	template_public, unique_size := ek_template_public(template)
+	described := len(template_public) - unique_size
+	if !r.ok || len(public) != len(template_public) || string(public[:described]) != string(template_public[:described]) {
+		return nil, false
+	}
+	return clone_bytes(public), true
+}
+
+// The EK of `template`: the one kept in the TPM if there is one, which
+// needs no password, or else made anew. `transient` says it is to be
+// flushed after use.
+endorsement_key :: proc(
+	t: ^Tpm,
+	template: Ek_Template,
+) -> (
+	handle: u32,
+	public: []u8,
+	transient: bool,
+	ok: bool,
+	refused: bool,
+) {
+	if public, ok = persistent_ek(t, template); ok {
+		return template.persistent, public, false, true, false
+	}
+	handle, public, ok, refused = create_ek(t, template)
+	return handle, public, ok, ok, refused
 }
 
 flush :: proc(t: ^Tpm, handle: u32) {
@@ -289,11 +341,14 @@ read_endorsement :: proc(t: ^Tpm) {
 		if !has_certificate && template.high {
 			continue
 		}
-		handle, public, made := create_ek(t, template)
+		handle, public, transient, made, refused := endorsement_key(t, template)
 		if !made {
+			e.auth_refused ||= refused
 			continue
 		}
-		flush(t, handle)
+		if transient {
+			flush(t, handle)
+		}
 		key := evidence.Ek {
 			template = template.name,
 			nv_index = template.nv_index,
