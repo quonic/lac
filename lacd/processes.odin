@@ -486,8 +486,7 @@ on_mapped_file_write_event :: proc(d: ^Daemon, ev: ^Mapped_File_Write_Event, exe
 			session, change, ev.file.dev, ev.file.ino, ev.file.size, ev.actor_session,
 		)
 		finish_with_actor(d, session, &b, &ev.actor)
-	}
-	if len(sessions) > 0 {
-		report_actor(d, &ev.actor, exe)
+		// Each session that is told of the write is told who made it.
+		report_actor(d, &ev.actor, session, exe)
 	}
 }

@@ -59,8 +59,8 @@ Daemon :: struct {
 	processes:    map[u32]^Process,
 	// Last given out to a Process; see settle_mapping.
 	process_serial: u64,
-	// Actors already reported.
-	actors:       map[Actor_Id]struct{},
+	// Actors already reported, and to which session.
+	actors:       map[Described_Actor]struct{},
 	// Digests of files as they were, and what waits for one; see hashing.odin.
 	digests:       map[File_Version]string,
 	hashing:       map[Hash_Key][dynamic]Digest_Waiter,

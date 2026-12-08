@@ -8,6 +8,10 @@ package main
 // hash, and the same for the processes that started it. The kernel side
 // supplies who the actor was and which file its program was, with that
 // file's path; the rest is read from /proc, which any user could do.
+//
+// The record goes where the event it follows goes: to the session the actor
+// reached into, or to every session for an event about the machine. One
+// game is not told which programs reached into another.
 
 import "core:fmt"
 import "core:os"
@@ -21,6 +25,12 @@ Actor_Id :: struct {
 	start_ns: u64,
 }
 
+// An actor as described to one session, or to all of them as session 0.
+Described_Actor :: struct {
+	using id: Actor_Id,
+	session:  u64,
+}
+
 MAX_KNOWN_ACTORS :: 4096
 MAX_ANCESTORS :: 4
 
@@ -28,9 +38,15 @@ MAX_ANCESTORS :: 4
 // every architecture Linux exposes them on.
 NS_PER_CLOCK_TICK :: 10_000_000
 
-// `exe_path` is the path of the actor's program, as the kernel side recorded it.
-report_actor :: proc(d: ^Daemon, actor: ^Actor, exe_path: string) {
-	id := Actor_Id{actor.tgid, actor.start_ns}
+// Describes `actor` to `session`, the session of the event it caused, or 0
+// if that event is about the machine, unless it was described to it before.
+// `exe_path` is the path of the actor's program, as the kernel side recorded
+// it.
+report_actor :: proc(d: ^Daemon, actor: ^Actor, session: u64, exe_path: string) {
+	// What happens to lacd itself goes to every session, as the machine's
+	// records do.
+	session := 0 if session == LACD_SESSION else session
+	id := Described_Actor{{actor.tgid, actor.start_ns}, session}
 	if id in d.actors {
 		return
 	}
@@ -54,9 +70,7 @@ report_actor :: proc(d: ^Daemon, actor: ^Actor, exe_path: string) {
 		request = look_at_recorded_file(d, actor.tgid, exe_path, &actor.exe)
 	}
 
-	// Not tied to the session that was reached into: the same process may
-	// turn to another game next, and is only described once.
-	r := begin_record(0)
+	r := begin_record(session)
 	b := &r.text
 	fmt.sbprintf(b, `{{"type":"actor","tgid":%d,"start_ns":%d,"comm":`, actor.tgid, actor.start_ns)
 	write_json_string(b, actor.comm[:])

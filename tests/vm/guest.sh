@@ -518,13 +518,25 @@ if in_report "\"session\":$session,"; then
 else
 	ok "a report leaves out what is about another game"
 fi
+# Who reached into the other game: each one that attached is described.
+others=$(sed -n "s/.*\"access\":\"attach\",\"mode\":[0-9]*,\"session\":$session,.*\"actor_session\":0,\"actor_tgid\":\([0-9]*\),.*\"actor_start_ns\":\([0-9]*\),.*/\1 \2/p" "$events" | sort -u)
+described=0 leaked=0
+while read -r tgid start; do
+	seen "\"type\":\"actor\",\"tgid\":$tgid,\"start_ns\":$start," && described=$((described + 1))
+	in_report "\"type\":\"actor\",\"tgid\":$tgid,\"start_ns\":$start," && leaked=$((leaked + 1))
+done <<<"$others"
+check "a report leaves out who reached into another game" [ "$described" -gt 0 -a "$leaked" -eq 0 ]
 
 "$build/poke" vmread "$rpid" || not_ok "fixture: poke vmread on the reporter"
 wait_for "\"session\":$rsession,\"target_tgid\":$rpid,.*\"actor_comm\":\"poke\"}"
+poker=$(sed -n "s/.*\"session\":$rsession,\"target_tgid\":$rpid,.*\"actor_tgid\":\([0-9]*\),.*\"actor_start_ns\":\([0-9]*\),\"actor_comm\":\"poke\"}/\1,\"start_ns\":\2,/p" "$events" | tail -n 1)
+poke_actor="\"type\":\"actor\",\"tgid\":$poker"
+wait_for "$poke_actor" || not_ok "fixture: the poke is described"
 before=$after
 check "a later report continues the earlier one" fetch_all
 check "what was done to the game since is in it" \
 	in_report "\"access\":\"attach\",\"mode\":[0-9]*,\"session\":$rsession,\"target_tgid\":$rpid,"
+check "and who did it" in_report "$poke_actor"
 
 # One more reply, to see that a changed one does not pass.
 nonce=$(new_nonce)

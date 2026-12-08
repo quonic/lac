@@ -106,7 +106,7 @@ on_access_event :: proc(d: ^Daemon, ev: ^Access_Event, exe: string) {
 	finish_with_actor(d, ev.target_session, &b, &ev.actor)
 
 	if attach {
-		report_actor(d, &ev.actor, exe)
+		report_actor(d, &ev.actor, ev.target_session, exe)
 	}
 }
 
@@ -120,7 +120,7 @@ on_connect_event :: proc(d: ^Daemon, ev: ^Connect_Event, exe: string) {
 	)
 	finish_with_actor(d, ev.target_session, &b, &ev.actor)
 
-	report_actor(d, &ev.actor, exe)
+	report_actor(d, &ev.actor, ev.target_session, exe)
 }
 
 // Starts an event record; the fields of its kind follow.

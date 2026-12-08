@@ -50,7 +50,7 @@ on_module_event :: proc(d: ^Daemon, ev: ^Module_Event, exe: string) {
 	strings.write_byte(&r.text, '}')
 	finish_record(d, r)
 
-	report_actor(d, &ev.actor, exe)
+	report_actor(d, &ev.actor, 0, exe)
 	// Loading a module is the usual way the taint flags change.
 	check_kernel_state(d)
 
@@ -116,7 +116,7 @@ on_bpf_prog_event :: proc(d: ^Daemon, ev: ^Bpf_Prog_Event, exe: string) {
 	strings.write_byte(&b, ',')
 	finish_with_actor(d, 0, &b, &ev.actor)
 
-	report_actor(d, &ev.actor, exe)
+	report_actor(d, &ev.actor, 0, exe)
 }
 
 // enum bpf_prog_type in include/uapi/linux/bpf.h; the numbers never change.
@@ -170,7 +170,7 @@ on_kernel_access_event :: proc(d: ^Daemon, ev: ^Kernel_Access_Event, exe: string
 	fmt.sbprintf(&b, `"access":"%s",`, access)
 	finish_with_actor(d, 0, &b, &ev.actor)
 
-	report_actor(d, &ev.actor, exe)
+	report_actor(d, &ev.actor, 0, exe)
 }
 
 on_perf_event :: proc(d: ^Daemon, ev: ^Perf_Event, exe: string) {
@@ -185,7 +185,7 @@ on_perf_event :: proc(d: ^Daemon, ev: ^Perf_Event, exe: string) {
 	)
 	finish_with_actor(d, ev.target_session, &b, &ev.actor)
 
-	report_actor(d, &ev.actor, exe)
+	report_actor(d, &ev.actor, ev.target_session, exe)
 }
 
 PMU_DIRECTORY :: "/sys/bus/event_source/devices"
