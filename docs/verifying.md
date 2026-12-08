@@ -184,8 +184,11 @@ the chain but the root:
 - `revoked`: a CRL lists one of them. `verified` is then false and `problem`
   `revoked`. A revocation counts whatever its date and however old the CRL
   is: the maker has withdrawn what the certificate said.
-- `good`: for each of them, a CRL from its issuer is current (its
-  `thisUpdate` has passed and its `nextUpdate` has not) and does not list it.
+- `good`: each of them is valid now, and for each, a CRL from its issuer is
+  current (its `thisUpdate` has passed and its `nextUpdate` has not) and does
+  not list it. A certificate that has expired is never `good`, since
+  authorities drop expired certificates from their CRLs; nor is a CRL with
+  no planned next update (`nextUpdate` 99991231235959Z) current.
 - `unknown`: otherwise, as always without `--crl`. `verified` is not changed.
 
 A CRL counts only if its signature checks with the key of the certificate's
@@ -193,7 +196,9 @@ issuer, whose certificate, if it says what its key may be used for, allows
 signing CRLs, and if it names that issuer as the certificate does. A CRL with
 a critical extension lac-verify does not know is not used: that rules out
 delta CRLs, indirect CRLs and CRLs that cover only part of what an
-authority issued. How fresh the answer is depends on how fresh the CRLs
+authority issued. If such a CRL is signed by the issuer and lists the
+certificate, the answer is `unknown`, not `good` (and not `revoked`, since a
+delta CRL can list a certificate to take it off the list). How fresh the answer is depends on how fresh the CRLs
 are, which is the receiver's to keep.
 
 The roots are those of the TPM makers in the collection Microsoft publishes

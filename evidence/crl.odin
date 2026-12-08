@@ -279,6 +279,14 @@ trust_store_add_crls :: proc(store: ^Trust_Store, data: []u8) -> bool {
 //
 // A revocation counts whatever its date and whether or not the CRL is still
 // current: the maker has withdrawn what the certificate said.
+//
+// A certificate that is not valid at `now` is never "good": authorities
+// drop a certificate from their CRLs once it has expired, so a current CRL
+// that does not list it says nothing about it. A correctly signed CRL from
+// the issuer that cannot be used, for a critical extension not understood
+// here (a delta CRL, say), still makes "good" impossible if it lists the
+// certificate; it is not taken as "revoked", since a delta CRL can list a
+// certificate to take it off the list (removeFromCRL).
 revocation_status :: proc(chain: []^x509.Certificate, crls: []Crl, now: time.Time) -> (status: string, weak: string) {
 	if len(chain) < 2 {
 		return "unknown", ""
@@ -287,8 +295,9 @@ revocation_status :: proc(chain: []^x509.Certificate, crls: []Crl, now: time.Tim
 	for i in 0 ..< len(chain) - 1 {
 		certificate, issuer := chain[i], chain[i + 1]
 		good := false
+		contested := false
 		for &crl in crls {
-			if !bytes.equal(crl.raw_issuer, issuer.raw_subject) || crl.unhandled_critical {
+			if !bytes.equal(crl.raw_issuer, issuer.raw_subject) {
 				continue
 			}
 			if issuer.has_key_usage && .CRL_Sign not_in issuer.key_usage {
@@ -302,10 +311,18 @@ revocation_status :: proc(chain: []^x509.Certificate, crls: []Crl, now: time.Tim
 			for serial in crl.revoked {
 				listed ||= bytes.equal(serial, certificate.serial)
 			}
+			if crl.unhandled_critical {
+				contested ||= listed
+				continue
+			}
 			if listed {
 				return "revoked", "sha1" if sha1 else ""
 			}
-			current := time.diff(crl.this_update, now) >= 0 && crl.next_update != {} && time.diff(now, crl.next_update) > 0
+			current :=
+				time.diff(crl.this_update, now) >= 0 &&
+				crl.next_update != {} &&
+				!no_next_update(crl.next_update) &&
+				time.diff(now, crl.next_update) > 0
 			if current && !good {
 				good = true
 				if sha1 {
@@ -313,10 +330,20 @@ revocation_status :: proc(chain: []^x509.Certificate, crls: []Crl, now: time.Tim
 				}
 			}
 		}
-		all_good &&= good
+		valid_now := time.diff(certificate.not_before, now) >= 0 && time.diff(now, certificate.not_after) > 0
+		all_good &&= good && !contested && valid_now
 	}
 	if !all_good {
 		return "unknown", ""
 	}
 	return "good", weak
+}
+
+// RFC 5280, section 5.1.2.5: a nextUpdate of 99991231235959Z means no next
+// CRL is planned, so the CRL is not known to be current. core:encoding/asn1
+// gives that, and any date past what time.Time holds (2262), as its largest
+// value.
+@(private = "file")
+no_next_update :: proc(t: time.Time) -> bool {
+	return t._nsec == max(i64)
 }

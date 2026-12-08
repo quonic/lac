@@ -64,11 +64,11 @@ root() { # root <name> <digest>
 	openssl x509 -in "$work/$1.pem" -outform DER -out "$1.der"
 }
 
-# issue <name> <key> <issuer> <digest> <extensions> <serial> [<from>]
+# issue <name> <key> <issuer> <digest> <extensions> <serial> [<from> [<until>]]
 issue() {
 	openssl req -new -key "$work/$2.key" -subj "/CN=LAC test $1" -out "$work/$1.csr" 2>/dev/null
 	openssl x509 -req -in "$work/$1.csr" -CA "$work/$3.pem" -CAkey "$work/$3.key" -"$4" \
-		-not_before "${7:-$FROM}" -not_after $UNTIL -set_serial "$6" \
+		-not_before "${7:-$FROM}" -not_after "${8:-$UNTIL}" -set_serial "$6" \
 		-extfile "$work/ext" -extensions "$5" -out "$work/$1.pem" 2>/dev/null
 	openssl x509 -in "$work/$1.pem" -outform DER -out "$1.der"
 	[ -e "$work/$1.key" ] || cp "$work/$2.key" "$work/$1.key"
@@ -107,13 +107,17 @@ key ek rsa
 root rsa-root sha256
 root p521-root sha512
 
-# Serials in hex: 1e is 30, 1f 31, 20 32, 22 34, 23 35.
+# Serials in hex: 1e is 30, 1f 31, 20 32, 22 34, 23 35, 25 37.
 issue ek-signed-rsa ek rsa-root sha256 ek 30 $EK_FROM
 issue crl-ca rsa-ca rsa-root sha256 ca 31
 issue ek-below-crl-ca ek crl-ca sha256 ek 32 $EK_FROM
 issue no-crlsign-ca rsa-ca rsa-root sha256 ca_no_crlsign 33
 issue ek-below-no-crlsign-ca ek no-crlsign-ca sha256 ek 34 $EK_FROM
 issue ek-signed-p521 ek p521-root sha512 ek 35 $EK_FROM
+# An authority that expired in 2022, and an EK certificate it issued in 2021:
+# current CRLs that do not list the authority say nothing about it.
+issue expired-ca rsa-ca rsa-root sha256 ca 36 $FROM 20220101000000Z
+issue ek-below-expired-ca ek expired-ca sha256 ek 37 20210101000000Z
 
 NOW=20250601000000Z
 LATER=20490101000000Z
@@ -124,10 +128,15 @@ crl root-revokes-ca rsa-root sha256 $NOW $LATER plain 1F
 crl root-expired rsa-root sha256 20200101000000Z 20210101000000Z plain
 crl root-expired-revokes-ek rsa-root sha256 20200101000000Z 20210101000000Z plain 1E
 crl root-critical rsa-root sha256 $NOW $LATER critical
+# A list that cannot be used, but that lists the EK certificate.
+crl root-critical-revokes-ek rsa-root sha256 $NOW $LATER critical 1E
+# "No next CRL is planned" (RFC 5280, 5.1.2.5).
+crl root-no-next rsa-root sha256 $NOW 99991231235959Z plain
 crl root-sha1-empty rsa-root sha1 $NOW $LATER plain
 crl root-sha1-revokes-ek rsa-root sha1 $NOW $LATER plain 1E
 crl ca-empty crl-ca sha256 $NOW $LATER plain
 crl ca-revokes-ek crl-ca sha256 $NOW $LATER plain 20
+crl expired-ca-empty expired-ca sha256 $NOW $LATER plain
 # The serial of ek-signed-rsa, which crl-ca did not issue.
 crl ca-revokes-serial-30 crl-ca sha256 $NOW $LATER plain 1E
 crl no-crlsign-ca-empty no-crlsign-ca sha256 $NOW $LATER plain

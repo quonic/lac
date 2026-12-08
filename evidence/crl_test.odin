@@ -33,6 +33,11 @@ File :: enum {
 	No_CRLSign_CA_Revokes_Serial_32,
 	P521_Root_Empty,
 	P521_Root_Revokes_EK,
+	Expired_CA,
+	EK_Below_Expired_CA,
+	Expired_CA_Empty,
+	Root_Critical_Revokes_EK,
+	Root_No_Next,
 }
 
 @(private = "file")
@@ -61,6 +66,11 @@ FILES := [File][]u8 {
 	.No_CRLSign_CA_Revokes_Serial_32 = #load("testdata/crls/no-crlsign-ca-revokes-serial-32.crl"),
 	.P521_Root_Empty         = #load("testdata/crls/p521-root-empty.crl"),
 	.P521_Root_Revokes_EK    = #load("testdata/crls/p521-root-revokes-ek.crl"),
+	.Expired_CA              = #load("testdata/crls/expired-ca.der"),
+	.EK_Below_Expired_CA     = #load("testdata/crls/ek-below-expired-ca.der"),
+	.Expired_CA_Empty        = #load("testdata/crls/expired-ca-empty.crl"),
+	.Root_Critical_Revokes_EK = #load("testdata/crls/root-critical-revokes-ek.crl"),
+	.Root_No_Next            = #load("testdata/crls/root-no-next.crl"),
 }
 
 // The CRLs are current from June 2025 to 2049; the expired ones were until
@@ -142,6 +152,18 @@ a_missing_or_expired_crl_is_unknown :: proc(t: ^testing.T) {
 	run(t, {.EK_Signed_RSA, root, {.Root_Empty}, true, "unknown", ""}, time.Time{2_524_608_000 * 1e9}) // 2050-01-01
 	// A revocation in an old list still counts.
 	run(t, {.EK_Signed_RSA, root, {.Root_Expired_Revokes_EK}, false, "revoked", ""})
+	// A list that plans no next one is not known to be current.
+	run(t, {.EK_Signed_RSA, root, {.Root_No_Next}, true, "unknown", ""})
+}
+
+@(test)
+a_certificate_expired_now_is_never_good :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	// The authority expired in 2022; its EK certificate is from 2021, so the
+	// chain verifies, and current lists that leave the authority out say
+	// nothing about it: authorities drop expired certificates from their lists.
+	chain := []File{.RSA_Root, .Expired_CA}
+	run(t, {.EK_Below_Expired_CA, chain, {.Root_Empty, .Expired_CA_Empty}, true, "unknown", ""})
 }
 
 @(test)
@@ -163,6 +185,11 @@ a_crl_that_cannot_be_trusted_is_ignored :: proc(t: ^testing.T) {
 
 	// A critical extension that is not understood.
 	run(t, {.EK_Signed_RSA, root, {.Root_Critical}, true, "unknown", ""})
+	// Such a list that names the certificate keeps another list from saying
+	// "good", though it does not revoke it (a delta CRL may list a
+	// certificate to take it off).
+	run(t, {.EK_Signed_RSA, root, {.Root_Empty, .Root_Critical_Revokes_EK}, true, "unknown", ""})
+	run(t, {.EK_Signed_RSA, root, {.Root_Empty, .Root_Critical}, true, "good", ""})
 	// Another authority listing the same serial number.
 	run(t, {.EK_Signed_RSA, {.RSA_Root, .CRL_CA}, {.Root_Empty, .CA_Revokes_Serial_30}, true, "good", ""})
 	// A list in another authority's name, signed with the issuer's key.
