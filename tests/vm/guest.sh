@@ -739,7 +739,11 @@ else
 
 	# Wine sets up its prefix first, and its server has exited before the
 	# launcher starts: setting up is not part of starting a game, and a
-	# server that is already running is not part of the session.
+	# server that is already running is not part of the session. The
+	# prefix holds copies of Wine's DLLs, more than the guest's /tmp has
+	# room for, so it gets a file system of its own.
+	mkdir "$work/wine"
+	mount -t tmpfs -o size=3G lac-wine "$work/wine"
 	"${wine_env[@]}" wine wineboot --init >"$work/wineboot.out" 2>&1
 	"${wine_env[@]}" wineserver --wait
 
@@ -769,6 +773,8 @@ else
 
 	"${wine_env[@]}" wineserver --kill
 	wait "$wine_launcher" 2>/dev/null
+	"${wine_env[@]}" wineserver --wait
+	umount "$work/wine"
 fi
 
 # --- Games in containers ---

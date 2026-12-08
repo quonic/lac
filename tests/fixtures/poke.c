@@ -52,20 +52,30 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+/*
+ * The first mapping that can be read: under Wine, the first ones are
+ * address space it keeps for itself, with no access.
+ */
 static unsigned long first_mapping(pid_t pid)
 {
-	char path[64];
-	unsigned long start = 0;
+	char path[64], line[512], perms[5];
+	unsigned long start;
 	FILE *maps;
 
 	snprintf(path, sizeof(path), "/proc/%d/maps", pid);
 	maps = fopen(path, "r");
-	if (!maps || fscanf(maps, "%lx-", &start) != 1) {
+	if (!maps) {
 		perror(path);
 		exit(1);
 	}
-	fclose(maps);
-	return start;
+	while (fgets(line, sizeof(line), maps)) {
+		if (sscanf(line, "%lx-%*x %4s", &start, perms) == 2 && perms[0] == 'r') {
+			fclose(maps);
+			return start;
+		}
+	}
+	fprintf(stderr, "%s: no readable mapping\n", path);
+	exit(1);
 }
 
 static int do_vmread(pid_t pid)
