@@ -238,6 +238,9 @@ check_endorsement :: proc(t: ^tpm.Tpm, result: evidence.Attestation) {
 		note("issued by: %s", ek.issuer)
 	} else {
 		note("root: %s", ek.root)
+		if ek.weak != "" {
+			note("the chain holds only with a %s signature", ek.weak)
+		}
 	}
 	note("TPM maker %s, model %s, version %s", ek.manufacturer, ek.model, ek.version)
 }

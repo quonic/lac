@@ -2,6 +2,7 @@
 package evidence
 
 import "core:crypto/x509"
+import "core:slice"
 import "core:strings"
 import "core:testing"
 
@@ -232,4 +233,204 @@ the_ek_check_is_written_for_a_verdict :: proc(t: ^testing.T) {
 	testing.expect(t, strings.has_prefix(verdict, `"ek":{"verified":true,"template":"L-1","certificate":"x509:`))
 	testing.expect(t, strings.contains(verdict, `"manufacturer":"id:00001014","model":"swtpm","version":"id:20240125"`))
 	testing.expect(t, !strings.contains(verdict, `"problem"`))
+}
+
+// Chains with SHA-1 and P-521 signatures, from testdata/chains/generate.
+@(private = "file")
+Chain_File :: enum {
+	RSA_Root,
+	P521_Root,
+	SHA1_CA,
+	P521_CA,
+	EK_Below_SHA1_CA,
+	EK_Signed_SHA1,
+	EK_Below_P521_CA,
+	EK_Signed_P521,
+	SHA1_Not_CA,
+	EK_Below_Not_CA,
+	SHA1_No_Keycertsign,
+	EK_Below_No_Keycertsign,
+	SHA1_Critical,
+	EK_Below_Critical,
+	SHA1_Name_Constraints,
+	EK_Below_Name_Constraints,
+	SHA1_Expired,
+	EK_Below_Expired,
+	SHA1_Pathlen0,
+	SHA1_Below_Pathlen0,
+	EK_Below_Pathlen0,
+}
+
+@(private = "file")
+CHAINS := [Chain_File][]u8 {
+	.RSA_Root                  = #load("testdata/chains/rsa-root.der"),
+	.P521_Root                 = #load("testdata/chains/p521-root.der"),
+	.SHA1_CA                   = #load("testdata/chains/sha1-ca.der"),
+	.P521_CA                   = #load("testdata/chains/p521-ca.der"),
+	.EK_Below_SHA1_CA          = #load("testdata/chains/ek-below-sha1-ca.der"),
+	.EK_Signed_SHA1            = #load("testdata/chains/ek-signed-sha1.der"),
+	.EK_Below_P521_CA          = #load("testdata/chains/ek-below-p521-ca.der"),
+	.EK_Signed_P521            = #load("testdata/chains/ek-signed-p521.der"),
+	.SHA1_Not_CA               = #load("testdata/chains/sha1-not-ca.der"),
+	.EK_Below_Not_CA           = #load("testdata/chains/ek-below-not-ca.der"),
+	.SHA1_No_Keycertsign       = #load("testdata/chains/sha1-no-keycertsign.der"),
+	.EK_Below_No_Keycertsign   = #load("testdata/chains/ek-below-no-keycertsign.der"),
+	.SHA1_Critical             = #load("testdata/chains/sha1-critical.der"),
+	.EK_Below_Critical         = #load("testdata/chains/ek-below-critical.der"),
+	.SHA1_Name_Constraints     = #load("testdata/chains/sha1-name-constraints.der"),
+	.EK_Below_Name_Constraints = #load("testdata/chains/ek-below-name-constraints.der"),
+	.SHA1_Expired              = #load("testdata/chains/sha1-expired.der"),
+	.EK_Below_Expired          = #load("testdata/chains/ek-below-expired.der"),
+	.SHA1_Pathlen0             = #load("testdata/chains/sha1-pathlen0.der"),
+	.SHA1_Below_Pathlen0       = #load("testdata/chains/sha1-below-pathlen0.der"),
+	.EK_Below_Pathlen0         = #load("testdata/chains/ek-below-pathlen0.der"),
+}
+
+// A store of the given roots and intermediates; a nil entry is skipped.
+@(private = "file")
+chain_store :: proc(roots: []Chain_File, intermediates: [][]u8) -> (store: Trust_Store) {
+	for root in roots {
+		trust_store_add(&store, CHAINS[root], true)
+	}
+	for intermediate in intermediates {
+		trust_store_add(&store, intermediate, false)
+	}
+	assert(store.unreadable == 0)
+	return
+}
+
+@(private = "file")
+check_chain_ek :: proc(ek: Chain_File, store: ^Trust_Store) -> Ek_Check {
+	certificate := CHAINS[ek]
+	keys := []Ek{{template = "L-1", public = public_for(certificate), certificate = certificate}}
+	return check_ek(keys, nil, nil, store, context.temp_allocator)
+}
+
+// The signature of a certificate with its last byte changed.
+@(private = "file")
+tampered :: proc(der: []u8) -> []u8 {
+	copy := slice.clone(der, context.temp_allocator)
+	copy[len(copy) - 1] ~= 0x01
+	return copy
+}
+
+@(test)
+an_ek_below_a_sha1_authority_verifies_and_says_so :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	store := chain_store({.RSA_Root}, {CHAINS[.SHA1_CA]})
+	check := check_chain_ek(.EK_Below_SHA1_CA, &store)
+	testing.expect_value(t, check.problem, "")
+	testing.expect(t, check.verified)
+	testing.expect_value(t, check.weak, "sha1")
+	testing.expect_value(t, check.root, "CN=LAC test rsa-root")
+
+	b := strings.builder_make(context.temp_allocator)
+	write_ek_check(&b, check)
+	testing.expect(t, strings.contains(strings.to_string(b), `"root":"CN=LAC test rsa-root","weak":"sha1"`))
+
+	// An EK certificate that is itself signed with SHA-1.
+	store = chain_store({.RSA_Root}, nil)
+	check = check_chain_ek(.EK_Signed_SHA1, &store)
+	testing.expect(t, check.verified)
+	testing.expect_value(t, check.weak, "sha1")
+}
+
+@(test)
+an_ek_below_a_p521_authority_verifies :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	store := chain_store({.P521_Root}, {CHAINS[.P521_CA]})
+	check := check_chain_ek(.EK_Below_P521_CA, &store)
+	testing.expect_value(t, check.problem, "")
+	testing.expect(t, check.verified)
+	testing.expect_value(t, check.weak, "")
+	testing.expect_value(t, check.root, "CN=LAC test p521-root")
+
+	b := strings.builder_make(context.temp_allocator)
+	write_ek_check(&b, check)
+	testing.expect(t, !strings.contains(strings.to_string(b), `"weak"`))
+
+	// An EK certificate signed by the P-521 key itself.
+	store = chain_store({.P521_Root}, nil)
+	check = check_chain_ek(.EK_Signed_P521, &store)
+	testing.expect(t, check.verified)
+	testing.expect_value(t, check.weak, "")
+}
+
+@(test)
+a_bad_sha1_or_p521_signature_does_not_verify :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	store := chain_store({.RSA_Root}, {tampered(CHAINS[.SHA1_CA])})
+	check := check_chain_ek(.EK_Below_SHA1_CA, &store)
+	testing.expect(t, !check.verified)
+	testing.expect_value(t, check.problem, "unknown issuer")
+
+	store = chain_store({.P521_Root}, {tampered(CHAINS[.P521_CA])})
+	check = check_chain_ek(.EK_Below_P521_CA, &store)
+	testing.expect(t, !check.verified)
+	testing.expect_value(t, check.problem, "unknown issuer")
+
+	// The right names, the wrong keys: each root in the other's place
+	// cannot have signed, whatever the algorithm.
+	store = chain_store({.P521_Root}, nil)
+	check = check_chain_ek(.EK_Signed_SHA1, &store)
+	testing.expect(t, !check.verified)
+}
+
+// The rules LAC's own walk keeps, which x509.verify_chain keeps for the
+// chains it can check. Each of these authorities signs with SHA-1, so only
+// the walk could get past it; each breaks one rule.
+@(test)
+the_chain_walk_keeps_the_path_rules :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	Case :: struct {
+		ek:            Chain_File,
+		intermediates: []Chain_File,
+		verifies:      bool,
+	}
+	cases := []Case {
+		{.EK_Below_SHA1_CA, {.SHA1_CA}, true},
+		{.EK_Below_Not_CA, {.SHA1_Not_CA}, false},
+		{.EK_Below_No_Keycertsign, {.SHA1_No_Keycertsign}, false},
+		{.EK_Below_Critical, {.SHA1_Critical}, false},
+		{.EK_Below_Name_Constraints, {.SHA1_Name_Constraints}, false},
+		{.EK_Below_Expired, {.SHA1_Expired}, false},
+		{.EK_Below_Pathlen0, {.SHA1_Pathlen0, .SHA1_Below_Pathlen0}, false},
+		// Without the authority between, nothing chains.
+		{.EK_Below_SHA1_CA, {}, false},
+	}
+	for c in cases {
+		intermediates := make([dynamic][]u8, context.temp_allocator)
+		for i in c.intermediates {
+			append(&intermediates, CHAINS[i])
+		}
+		store := chain_store({.RSA_Root}, intermediates[:])
+		leaf, err := x509.parse(CHAINS[c.ek], context.temp_allocator)
+		testing.expect_value(t, err, x509.Error.None)
+
+		chain, walk_err := walk_chain(&leaf, store.roots[:], store.intermediates[:], leaf.not_before, true, context.temp_allocator)
+		testing.expectf(t, (walk_err == .None) == c.verifies, "%v: %v", c.ek, walk_err)
+		if c.verifies {
+			testing.expect_value(t, len(chain), 3)
+		}
+		check := check_chain_ek(c.ek, &store)
+		testing.expectf(t, check.verified == c.verifies, "%v: %v", c.ek, check.problem)
+	}
+
+	// The walk without SHA-1 says it saw a signature it cannot check.
+	store := chain_store({.RSA_Root}, {CHAINS[.SHA1_CA]})
+	leaf, _ := x509.parse(CHAINS[.EK_Below_SHA1_CA], context.temp_allocator)
+	_, err := walk_chain(&leaf, store.roots[:], store.intermediates[:], leaf.not_before, false, context.temp_allocator)
+	testing.expect_value(t, err, x509.Error.Unsupported_Algorithm)
+}
+
+// A chain x509 can check is not walked again, and says nothing weak.
+@(test)
+a_chain_x509_checks_is_not_weak :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	store := swtpm_store()
+	certificate := SWTPM_EK_RSA
+	keys := []Ek{{template = "L-1", public = public_for(certificate), certificate = certificate}}
+	check := check_ek(keys, nil, nil, &store, context.temp_allocator)
+	testing.expect(t, check.verified)
+	testing.expect_value(t, check.weak, "")
 }

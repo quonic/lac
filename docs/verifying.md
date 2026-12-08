@@ -156,6 +156,7 @@ lac-verify attest … [--ek-roots <directory>] [--ek-cert <file>] < attestation
 | `certificate` | `x509:` and the SHA-256 of the certificate |
 | `manufacturer`, `model`, `version` | What the certificate says the TPM is, as the TCG's attributes write it |
 | `issuer`, `root` | The authority that issued the certificate, and the root it chains to |
+| `weak` | `sha1` if the chain verified only by accepting a signature made with SHA-1; absent otherwise |
 | `not_before`, `not_after` | The certificate's validity |
 | `public` | The EK's public area, as the TPM gives it |
 
@@ -166,10 +167,20 @@ issued them, and a TPM is not less genuine when they expire. A failed check
 leaves the attestation valid; whether to accept a TPM without a verified EK
 is for the receiver to decide.
 
+Some makers' older authorities sign with SHA-1, and some sign on the P-521
+curve; core:crypto/x509 checks neither, so for those chains lac-verify walks
+the chain itself by the same rules (evidence/chain.odin). A chain that holds
+only because a SHA-1 signature was accepted says `"weak":"sha1"`: SHA-1 is
+broken for collisions, though forging such a certificate would have taken a
+collision against the maker's authority at the time it signed. A receiver
+that does not want that can refuse it. P-521 is not weak and is not flagged.
+
 The roots are those of the TPM makers in the collection Microsoft publishes
 for Windows (`TrustedTpm.cab`), plus AMD's, built into lac-verify from
 `ekroots/`. `tools/update-ek-roots` fetches them again; `ekroots/MANIFEST`
-lists each certificate and where it came from. `--ek-roots` checks against the
+lists each certificate and where it came from, the intermediates that do not
+chain to a root and why, and the certificates of the collection that are
+left out and why. `--ek-roots` checks against the
 certificates in a directory instead. Some firmware TPMs keep no certificate;
 their makers hand it out online, and `--ek-cert` passes one in. lac-verify
 fetches nothing itself.
