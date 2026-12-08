@@ -6,6 +6,8 @@
  * reported comes from kernel objects; tools/check-bpf-no-usermem enforces it
  * on the compiled object.
  */
+/* Declared below, as vmlinux.h made by an older bpftool would not have them. */
+#define BPF_NO_KFUNC_PROTOTYPES
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_core_read.h>
@@ -14,20 +16,36 @@
 
 char LICENSE[] SEC("license") = "GPL";
 
+/* Linux 6.12. The kernel only offers these to LSM programs. */
+extern struct file *bpf_get_task_exe_file(struct task_struct *task) __ksym;
+extern void bpf_put_file(struct file *file) __ksym;
+extern int bpf_path_d_path(const struct path *path, char *buf, size_t buf__sz) __ksym;
+extern void *bpf_rdonly_cast(const void *obj__ign, __u32 btf_id__k) __ksym;
+
 /* Not in vmlinux.h: these are macros in the kernel headers. */
 #define AF_UNIX    1
+#define SOCK_DGRAM 2
+#define ENOENT     2
+#define EOPNOTSUPP 95
+#define CAP_SYS_MODULE 16
 /* From include/linux/ptrace.h. */
 #define PTRACE_MODE_ATTACH 0x02
 #define PROT_WRITE 0x2
 #define PROT_EXEC  0x4
+#define MAP_SHARED 0x1 /* also set in MAP_SHARED_VALIDATE */
 #define VM_WRITE   0x2
 #define VM_EXEC    0x4
+#define VM_SHARED  0x8
+#define MAY_WRITE   0x2
+#define FMODE_WRITE 0x2
 #define TMPFS_MAGIC     0x01021994
 #define HUGETLBFS_MAGIC 0x958458f6
 #define SB_KERNMOUNT    (1UL << 22)
 
 /* At most one mapping event per process in this long; see exec_map_event. */
 #define MAP_EVENT_INTERVAL_NS 1000000000ULL
+/* A change to a mapped file that goes on is reported again after this long. */
+#define FILE_CHANGE_INTERVAL_NS 1000000000ULL
 
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
@@ -55,6 +73,56 @@ struct {
 } events SEC(".maps");
 
 /*
+ * Where an event that ends in a path is put together, so that it takes only
+ * as much of the ring buffer as the path needs. The largest such event is a
+ * module_load.
+ */
+struct path_event_space {
+	/* Set while a program on this CPU uses the space. */
+	__u32 busy;
+	__u32 pad;
+	char data[sizeof(struct lac_module_event) + LAC_PATH_LEN];
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct path_event_space);
+} path_event_space SEC(".maps");
+
+/*
+ * The program of a thread that is loading or removing a module, noted when
+ * the kernel checks that it may (CAP_SYS_MODULE). The module_load and
+ * module_free tracepoints cannot ask for it themselves.
+ */
+struct module_actor {
+	struct lac_file_id exe;
+	__s32 path_len;
+	__u32 pad;
+	char path[LAC_PATH_LEN];
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_TASK_STORAGE);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, int);
+	__type(value, struct module_actor);
+} module_actors SEC(".maps");
+
+/*
+ * The program of a thread that is using a way into kernel memory, noted by
+ * lac_note_locked_down for lac_locked_down, which cannot ask for it itself.
+ * Only there if the LSMs before the BPF one let the operation through.
+ */
+struct {
+	__uint(type, BPF_MAP_TYPE_TASK_STORAGE);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, int);
+	__type(value, struct module_actor);
+} kernel_access_actors SEC(".maps");
+
+/*
  * Which process has already been reported for which kernel interface, and
  * with which verdict: a refused attempt and a later allowed one are both
  * reported.
@@ -72,7 +140,11 @@ struct {
 	__type(value, __u64); /* the process's start time */
 } kernel_access_seen SEC(".maps");
 
-/* The file a thread has handed to the kernel as a module; see lac_module_load. */
+/*
+ * The file a thread has handed to the kernel as a module; see
+ * lac_module_load. Kept with the thread, so that the path, up to PATH_MAX,
+ * is written straight into it rather than on the stack.
+ */
 struct module_file {
 	__u64 ino;
 	__u64 size;
@@ -83,9 +155,9 @@ struct module_file {
 };
 
 struct {
-	__uint(type, BPF_MAP_TYPE_LRU_HASH);
-	__uint(max_entries, 64);
-	__type(key, __u64); /* pid_tgid */
+	__uint(type, BPF_MAP_TYPE_TASK_STORAGE);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, int);
 	__type(value, struct module_file);
 } module_files SEC(".maps");
 
@@ -116,11 +188,31 @@ struct {
 	__type(value, __u64);
 } listening_sockets SEC(".maps");
 
-/* Which process has already been reported for connecting to which session. */
-struct connect_key {
+/*
+ * A unix datagram socket that a process of a session made, and that
+ * process. Datagram sockets do not listen, so they are marked when made.
+ */
+struct datagram_owner {
 	__u64 session;
 	__u32 tgid;
 	__u32 pad;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_SK_STORAGE);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, int);
+	__type(value, struct datagram_owner);
+} datagram_sockets SEC(".maps");
+
+/*
+ * Which process has already been reported for connecting to which session,
+ * by which type of socket.
+ */
+struct connect_key {
+	__u64 session;
+	__u32 tgid;
+	__u32 socket_type;
 };
 
 struct {
@@ -129,6 +221,61 @@ struct {
 	__type(key, struct connect_key);
 	__type(value, __u64); /* the process's start time */
 } connect_seen SEC(".maps");
+
+/* Which session has already been reported for connecting to which process. */
+struct connect_out_key {
+	__u64 session;
+	__u32 listener_tgid;
+	__u32 pad;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 4096);
+	__type(key, struct connect_out_key);
+	__type(value, __u64); /* the listener's start time */
+} connect_out_seen SEC(".maps");
+
+/*
+ * Marks a file that a session has mapped executable, with the sessions that
+ * did, so that a change to it is reported to them and to no other. The mark
+ * goes away with the inode.
+ */
+struct mapped_file {
+	__u64 sessions[LAC_FILE_SESSIONS];
+	/* Mappings by sessions that did not fit, counted. */
+	__u32 overflow;
+	__u32 pad;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_INODE_STORAGE);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, int);
+	__type(value, struct mapped_file);
+} mapped_files SEC(".maps");
+
+/* Which process has already been reported for which change to which file. */
+struct file_change_key {
+	__u64 ino;
+	__u32 dev;
+	__u32 tgid;
+	__u32 change;
+	__u32 pad;
+};
+
+struct file_change_seen {
+	/* The process's start time. */
+	__u64 start_ns;
+	__u64 last_ns;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 4096);
+	__type(key, struct file_change_key);
+	__type(value, struct file_change_seen);
+} file_changes_seen SEC(".maps");
 
 /* Indexed by enum lac_counter. */
 struct {
@@ -139,6 +286,9 @@ struct {
 } counters SEC(".maps");
 
 static __u64 next_seq;
+
+extern struct task_struct *bpf_task_from_pid(s32 pid) __ksym;
+extern void bpf_task_release(struct task_struct *p) __ksym;
 
 static __always_inline void count(__u32 which)
 {
@@ -198,27 +348,110 @@ static __always_inline void *reserve_event(__u32 kind, __u64 size)
 	return header;
 }
 
-/* Describes the calling process. */
-static __always_inline void fill_actor(struct lac_actor *actor)
+/*
+ * Reserves an event that ends in a path and fills in its header; `size` is
+ * the size of its struct. The path is written to `size` bytes in, and may be
+ * up to LAC_PATH_LEN long. Hand the event to submit_path_event afterwards.
+ *
+ * The event is put together in this CPU's path_event_space, unless another
+ * program that was interrupted on this CPU is using it; then it is reserved
+ * in the ring buffer at its largest. NULL if the buffer is full.
+ */
+static __always_inline void *reserve_path_event(__u32 kind, __u32 size,
+						struct path_event_space **space)
+{
+	struct lac_event_header *header;
+	__u32 zero = 0;
+	__u64 seq;
+
+	*space = bpf_map_lookup_elem(&path_event_space, &zero);
+	if (*space && __sync_val_compare_and_swap(&(*space)->busy, 0, 1) != 0)
+		*space = NULL;
+	seq = __sync_fetch_and_add(&next_seq, 1);
+	if (*space) {
+		header = (void *)(*space)->data;
+	} else {
+		header = bpf_ringbuf_reserve(&events, size + LAC_PATH_LEN, 0);
+		if (!header) {
+			count(LAC_COUNTER_DROPPED);
+			return NULL;
+		}
+	}
+	header->ts_boot_ns = bpf_ktime_get_boot_ns();
+	header->seq = seq;
+	header->kind = kind;
+	header->pad = 0;
+	return header;
+}
+
+/* Sends an event from reserve_path_event, with `path_len` bytes of path. */
+static __always_inline void submit_path_event(void *ev, __u32 size, __s32 path_len,
+					      struct path_event_space *space)
+{
+	__s32 len = path_len;
+
+	if (!space) {
+		bpf_ringbuf_submit(ev, 0);
+		return;
+	}
+	/*
+	 * One bound at a time, each on the value that is used afterwards: the
+	 * verifier cannot follow the compiler's shorter ways of checking both.
+	 */
+	if (len < 0)
+		len = 0;
+	barrier_var(len);
+	if (len > LAC_PATH_LEN)
+		len = LAC_PATH_LEN;
+	barrier_var(len);
+	if (bpf_ringbuf_output(&events, space->data, size + len, 0))
+		count(LAC_COUNTER_DROPPED);
+	space->busy = 0;
+}
+
+static __always_inline void fill_file_id(struct lac_file_id *id, struct inode *inode)
+{
+	id->ino = inode->i_ino;
+	id->size = inode->i_size;
+	/* The top bits of the nanoseconds are flags. */
+	id->ctime_sec = inode->i_ctime_sec;
+	id->ctime_nsec = inode->i_ctime_nsec & 0x3fffffff;
+	id->dev = inode->i_sb->s_dev;
+}
+
+/* Describes the calling process, apart from its program. */
+static __always_inline void fill_actor_task(struct lac_actor *actor)
 {
 	struct task_struct *task = bpf_get_current_task_btf();
 	__u64 pid_tgid = bpf_get_current_pid_tgid();
-	struct mm_struct *mm = task->mm;
-	struct file *exe = mm ? mm->exe_file : NULL;
 
 	actor->start_ns = task->group_leader->start_boottime;
-	actor->exe_ino = 0;
-	actor->exe_dev = 0;
-	if (exe) {
-		actor->exe_ino = exe->f_inode->i_ino;
-		actor->exe_dev = exe->f_inode->i_sb->s_dev;
-	}
+	__builtin_memset(&actor->exe, 0, sizeof(actor->exe));
 	actor->tgid = pid_tgid >> 32;
 	actor->pid = (__u32)pid_tgid;
 	actor->ppid = task->real_parent->tgid;
 	actor->uid = (__u32)bpf_get_current_uid_gid();
+	actor->exe_path_len = -ENOENT;
 	actor->pad = 0;
 	bpf_get_current_comm(actor->comm, sizeof(actor->comm));
+}
+
+/*
+ * Describes the calling process and its program, whose path goes to `path`.
+ * Only for LSM programs. A kernel thread has no program; its path is then
+ * -ENOENT.
+ */
+static __always_inline void fill_actor(struct lac_actor *actor, char *path)
+{
+	struct file *exe;
+
+	fill_actor_task(actor);
+	exe = bpf_get_task_exe_file(bpf_get_current_task_btf());
+	if (!exe)
+		return;
+	fill_file_id(&actor->exe, exe->f_inode);
+	actor->exe_path_len = bpf_path_d_path(&exe->f_path, path, LAC_PATH_LEN);
+	bpf_put_file(exe);
 }
 
 static __always_inline void process_event(__u64 session, __u32 change,
@@ -242,26 +475,39 @@ static __always_inline void process_event(__u64 session, __u32 change,
  * marked too, so that a thread which later becomes the leader by calling
  * exec keeps the session.
  *
- * Known gap: the new task can be looked up by id for a moment before this
- * runs, while it has not yet been scheduled.
+ * The kernel asks this while copy_process() builds the new task, before the
+ * task gets an id by which anything could look it up, with the task that
+ * starts it as current. If the clone fails later, the kernel frees the mark
+ * along with the task.
  */
-SEC("tp_btf/sched_process_fork")
-int BPF_PROG(lac_fork, struct task_struct *parent, struct task_struct *child)
+SEC("lsm/task_alloc")
+int BPF_PROG(lac_task_alloc, struct task_struct *task, unsigned long clone_flags,
+	     int ret)
 {
-	__u64 session = session_of(parent);
+	__u64 session = session_of(bpf_get_current_task_btf());
 	struct lac_task *record;
 
 	if (!session)
-		return 0;
-
-	record = bpf_task_storage_get(&protected_tasks, child, 0,
+		return ret;
+	record = bpf_task_storage_get(&protected_tasks, task, 0,
 				      BPF_LOCAL_STORAGE_GET_F_CREATE);
-	if (!record)
-		return 0;
-	record->session = session;
+	if (record)
+		record->session = session;
+	return ret;
+}
 
-	if (child->pid == child->tgid)
-		process_event(session, LAC_PROCESS_FORK, child->tgid, parent->tgid);
+/* A new process in a session, once it has its id. */
+SEC("tp_btf/sched_process_fork")
+int BPF_PROG(lac_fork, struct task_struct *parent, struct task_struct *child)
+{
+	struct lac_task *record;
+
+	if (child->pid != child->tgid)
+		return 0;
+	record = bpf_task_storage_get(&protected_tasks, child, 0, 0);
+	if (record)
+		process_event(record->session, LAC_PROCESS_FORK, child->tgid,
+			      parent->tgid);
 	return 0;
 }
 
@@ -309,6 +555,7 @@ SEC("lsm/ptrace_access_check")
 int BPF_PROG(lac_ptrace_access_check, struct task_struct *child,
 	     unsigned int mode, int ret)
 {
+	struct path_event_space *space;
 	struct lac_access_event *ev;
 	__u64 target_session;
 
@@ -338,17 +585,112 @@ int BPF_PROG(lac_ptrace_access_check, struct task_struct *child,
 		bpf_map_update_elem(&reads_seen, &key, &now, BPF_ANY);
 	}
 
-	ev = reserve_event(LAC_EVENT_ACCESS, sizeof(*ev));
+	ev = reserve_path_event(LAC_EVENT_ACCESS, sizeof(*ev), &space);
 	if (!ev)
 		return ret;
 	ev->target_session = target_session;
 	ev->actor_session = session_of(bpf_get_current_task_btf());
 	ev->mode = mode;
 	ev->target_tgid = child->tgid;
-	fill_actor(&ev->actor);
-	bpf_ringbuf_submit(ev, 0);
+	fill_actor(&ev->actor, (char *)(ev + 1));
+	submit_path_event(ev, sizeof(*ev), ev->actor.exe_path_len, space);
 
 	return ret;
+}
+
+/*
+ * Reports a change to a file that sessions have mapped executable, to those
+ * sessions, unless this process was reported for this change to this file
+ * less than FILE_CHANGE_INTERVAL_NS ago.
+ */
+static __always_inline void report_file_change(struct inode *inode,
+					       struct mapped_file *mark,
+					       __u32 change)
+{
+	struct task_struct *task = bpf_get_current_task_btf();
+	struct lac_file_write_event *ev;
+	struct file_change_key key = {};
+	struct path_event_space *space;
+	struct file_change_seen now;
+	struct file_change_seen *seen;
+
+	key.ino = inode->i_ino;
+	key.dev = inode->i_sb->s_dev;
+	key.tgid = bpf_get_current_pid_tgid() >> 32;
+	key.change = change;
+	now.start_ns = task->group_leader->start_boottime;
+	now.last_ns = bpf_ktime_get_boot_ns();
+	seen = bpf_map_lookup_elem(&file_changes_seen, &key);
+	if (seen && seen->start_ns == now.start_ns &&
+	    now.last_ns - seen->last_ns < FILE_CHANGE_INTERVAL_NS)
+		return;
+	bpf_map_update_elem(&file_changes_seen, &key, &now, BPF_ANY);
+
+	ev = reserve_path_event(LAC_EVENT_MAPPED_FILE_WRITE, sizeof(*ev), &space);
+	if (!ev)
+		return;
+	fill_file_id(&ev->file, inode);
+	__builtin_memcpy(ev->sessions, mark->sessions, sizeof(ev->sessions));
+	ev->overflow = mark->overflow;
+	ev->change = change;
+	ev->actor_session = session_of(task);
+	fill_actor(&ev->actor, (char *)(ev + 1));
+	submit_path_event(ev, sizeof(*ev), ev->actor.exe_path_len, space);
+}
+
+/*
+ * What every hook that sees a file change does first: one lookup, which
+ * finds nothing for a file no session has mapped executable.
+ */
+static __always_inline void file_change(struct inode *inode, __u32 change)
+{
+	struct mapped_file *mark;
+
+	mark = bpf_inode_storage_get(&mapped_files, inode, 0, 0);
+	if (mark)
+		report_file_change(inode, mark, change);
+}
+
+/* Adds `session` to the file's mark. */
+static __always_inline void mark_mapped_file(struct inode *inode, __u64 session)
+{
+	struct mapped_file *mark;
+	int i;
+
+	mark = bpf_inode_storage_get(&mapped_files, inode, 0,
+				     BPF_LOCAL_STORAGE_GET_F_CREATE);
+	if (!mark)
+		return;
+	for (i = 0; i < LAC_FILE_SESSIONS; i++) {
+		if (mark->sessions[i] == session)
+			return;
+		if (mark->sessions[i] == 0 &&
+		    __sync_val_compare_and_swap(&mark->sessions[i], 0, session) == 0)
+			break;
+		if (mark->sessions[i] == session)
+			return;
+	}
+	if (i == LAC_FILE_SESSIONS) {
+		__sync_fetch_and_add(&mark->overflow, 1);
+		return;
+	}
+	/*
+	 * A writable shared mapping made earlier changes the file without
+	 * anything a hook sees.
+	 */
+	if (inode->i_mapping->i_mmap_writable.counter > 0)
+		report_file_change(inode, mark, LAC_FILE_SHARED_MAPPING_BEFORE);
+}
+
+/*
+ * memfd and shared anonymous memory live on a tmpfs the kernel mounts for
+ * itself. A file in /tmp or /dev/shm does not, and counts as a file even
+ * after it is deleted.
+ */
+static __always_inline bool is_memory_backed(struct super_block *sb)
+{
+	return (sb->s_flags & SB_KERNMOUNT) &&
+	       (sb->s_magic == TMPFS_MAGIC || sb->s_magic == HUGETLBFS_MAGIC);
 }
 
 /*
@@ -360,17 +702,27 @@ int BPF_PROG(lac_ptrace_access_check, struct task_struct *child,
  * looks at the address space again after the interval has passed, so what a
  * suppressed event would have pointed at is still found.
  */
-static __always_inline void exec_map_event(__u32 flags)
+/*
+ * `with_path` only where `file` is a trusted pointer: in file_mprotect,
+ * vma->vm_file is not one on 6.12, and neither bpf_path_d_path nor bpf_d_path
+ * is allowed there.
+ */
+static __always_inline void exec_map_event(__u32 flags, struct file *file,
+					   bool with_path)
 {
 	struct task_struct *task = bpf_get_current_task_btf();
 	struct lac_task *record = record_of(task);
+	struct path_event_space *space;
 	struct lac_map_event *ev;
 	__u32 suppressed = 0;
+	struct inode *inode;
 	__u64 pid_tgid;
 	__u64 now;
 
 	if (!record)
 		return;
+	if (file)
+		mark_mapped_file(file->f_inode, record->session);
 
 	if (flags & (LAC_MAP_ANONYMOUS | LAC_MAP_MPROTECT)) {
 		now = bpf_ktime_get_boot_ns();
@@ -383,16 +735,35 @@ static __always_inline void exec_map_event(__u32 flags)
 		record->suppressed_map_events = 0;
 	}
 
-	ev = reserve_event(LAC_EVENT_EXEC_MAP, sizeof(*ev));
+	ev = reserve_path_event(LAC_EVENT_EXEC_MAP, sizeof(*ev), &space);
 	if (!ev)
 		return;
 	pid_tgid = bpf_get_current_pid_tgid();
 	ev->session = record->session;
 	ev->tgid = pid_tgid >> 32;
 	ev->pid = (__u32)pid_tgid;
-	ev->flags = flags;
 	ev->suppressed = suppressed;
-	bpf_ringbuf_submit(ev, 0);
+	__builtin_memset(&ev->file, 0, sizeof(ev->file));
+	ev->path_len = 0;
+	ev->pad = 0;
+	/*
+	 * Which file, so that lacd can report it even if the mapping is gone
+	 * by the time lacd looks.
+	 */
+	if (file) {
+		inode = file->f_inode;
+		fill_file_id(&ev->file, inode);
+		if (inode->i_nlink == 0)
+			flags |= LAC_MAP_DELETED;
+		if (is_memory_backed(inode->i_sb))
+			flags |= LAC_MAP_MEMORY;
+		ev->path_len = -EOPNOTSUPP;
+		if (with_path)
+			ev->path_len = bpf_path_d_path(&file->f_path, (char *)(ev + 1),
+						       LAC_PATH_LEN);
+	}
+	ev->flags = flags;
+	submit_path_event(ev, sizeof(*ev), ev->path_len, space);
 }
 
 /* A new executable mapping: a library being loaded, or memory for new code. */
@@ -404,13 +775,23 @@ int BPF_PROG(lac_mmap_file, struct file *file, unsigned long reqprot,
 
 	if (is_lacd(bpf_get_current_pid_tgid() >> 32))
 		count(LAC_COUNTER_MMAP_FILE);
+	/*
+	 * `file` is NULL for anonymous memory, but 6.12 treats the arguments of
+	 * LSM hooks as never NULL and drops checks like `if (file)` when it
+	 * loads the program. A copy cast to an untrusted pointer is checked as
+	 * written; from here on `file` is NULL or a real file.
+	 */
+	if (!bpf_rdonly_cast(file, bpf_core_type_id_kernel(struct file)))
+		file = NULL;
+	if (file && (prot & PROT_WRITE) && (flags & MAP_SHARED))
+		file_change(file->f_inode, LAC_FILE_SHARED_MAPPING);
 	if (!(prot & PROT_EXEC))
 		return ret;
 	if (!file)
 		map_flags |= LAC_MAP_ANONYMOUS;
 	if (prot & PROT_WRITE)
 		map_flags |= LAC_MAP_WRITABLE;
-	exec_map_event(map_flags);
+	exec_map_event(map_flags, file, true);
 	return ret;
 }
 
@@ -423,20 +804,67 @@ int BPF_PROG(lac_file_mprotect, struct vm_area_struct *vma,
 	     unsigned long reqprot, unsigned long prot, int ret)
 {
 	unsigned long vm_flags = vma->vm_flags;
+	struct file *file = vma->vm_file;
 	__u32 map_flags = LAC_MAP_MPROTECT;
 
 	if (is_lacd(bpf_get_current_pid_tgid() >> 32))
 		count(LAC_COUNTER_FILE_MPROTECT);
+	if (file && (prot & PROT_WRITE) && (vm_flags & VM_SHARED))
+		file_change(file->f_inode, LAC_FILE_SHARED_MAPPING);
 	if (!(prot & PROT_EXEC))
 		return ret;
 	if ((vm_flags & VM_EXEC) && (!(prot & PROT_WRITE) || (vm_flags & VM_WRITE)))
 		return ret;
 
-	if (!vma->vm_file)
+	if (!file)
 		map_flags |= LAC_MAP_ANONYMOUS;
 	if (prot & PROT_WRITE)
 		map_flags |= LAC_MAP_WRITABLE;
-	exec_map_event(map_flags);
+	exec_map_event(map_flags, file, false);
+	return ret;
+}
+
+/*
+ * A file opened for writing. The kernel refuses this for a running
+ * program's own file, but not for a library mapped with mmap.
+ */
+SEC("lsm/file_open")
+int BPF_PROG(lac_file_open, struct file *file, int ret)
+{
+	if (file->f_mode & FMODE_WRITE)
+		file_change(file->f_inode, LAC_FILE_OPEN);
+	return ret;
+}
+
+/*
+ * The kernel asks this before every read and write of a file, and before
+ * fallocate. A write through a descriptor opened before the file was
+ * mapped is only seen here.
+ */
+SEC("lsm/file_permission")
+int BPF_PROG(lac_file_permission, struct file *file, int mask, int ret)
+{
+	if (mask & MAY_WRITE)
+		file_change(file->f_inode, LAC_FILE_WRITE);
+	return ret;
+}
+
+/* truncate(2), and open with O_TRUNC on older kernels. */
+SEC("lsm/path_truncate")
+int BPF_PROG(lac_path_truncate, const struct path *path, int ret)
+{
+	struct inode *inode = path->dentry->d_inode;
+
+	if (inode)
+		file_change(inode, LAC_FILE_TRUNCATE);
+	return ret;
+}
+
+/* ftruncate(2), and open with O_TRUNC. */
+SEC("lsm/file_truncate")
+int BPF_PROG(lac_file_truncate, struct file *file, int ret)
+{
+	file_change(file->f_inode, LAC_FILE_TRUNCATE);
 	return ret;
 }
 
@@ -461,51 +889,235 @@ int BPF_PROG(lac_socket_listen, struct socket *sock, int backlog, int ret)
 }
 
 /*
- * A process from outside a session connecting to a socket of that session.
- * Nothing is wrong with that in itself, but it is how a process gets one
- * that is inside to act for it: under Wine, any program that joins a game's
- * Wine session can ask its server to read and write the game's memory, and
- * the kernel then only sees the server, which belongs to the game, doing it.
- * One event per connecting process and session.
+ * Reports the calling process for reaching a socket of `session` from
+ * outside it, once per process, session and type of socket.
+ */
+static __always_inline void connect_event(__u64 session, __u64 actor_session,
+					  __u32 listener_tgid, __u32 socket_type)
+{
+	struct task_struct *task = bpf_get_current_task_btf();
+	struct path_event_space *space;
+	struct lac_connect_event *ev;
+	struct connect_key key = {};
+	__u64 start_ns;
+	__u64 *seen;
+
+	key.session = session;
+	key.tgid = bpf_get_current_pid_tgid() >> 32;
+	key.socket_type = socket_type;
+	start_ns = task->group_leader->start_boottime;
+	seen = bpf_map_lookup_elem(&connect_seen, &key);
+	if (seen && *seen == start_ns)
+		return;
+	bpf_map_update_elem(&connect_seen, &key, &start_ns, BPF_ANY);
+
+	ev = reserve_path_event(LAC_EVENT_CONNECT, sizeof(*ev), &space);
+	if (!ev)
+		return;
+	fill_actor(&ev->actor, (char *)(ev + 1));
+	ev->target_session = session;
+	ev->actor_session = actor_session;
+	ev->listener_tgid = listener_tgid;
+	ev->socket_type = socket_type;
+	submit_path_event(ev, sizeof(*ev), ev->actor.exe_path_len, space);
+}
+
+/*
+ * The process that made a unix socket listen, which the kernel keeps in the
+ * socket, or NULL if it is gone. It must be released.
+ */
+static __always_inline struct task_struct *listener_task(struct pid *listener)
+{
+	struct task_struct *task;
+
+	if (!listener)
+		return NULL;
+	task = bpf_task_from_pid(listener->numbers[0].nr);
+	if (!task)
+		return NULL;
+	/* The number may have gone to another process since. */
+	if (task->thread_pid != listener) {
+		bpf_task_release(task);
+		return NULL;
+	}
+	return task;
+}
+
+/*
+ * Describes a process other than the calling one, and its program, whose
+ * path goes to `path`, as fill_actor does for the calling one. Only for LSM
+ * programs, and `task` must be one the program holds a reference to.
+ */
+static __always_inline void describe_task(struct lac_actor *actor,
+					  struct task_struct *task, char *path)
+{
+	struct file *exe;
+
+	actor->start_ns = task->group_leader->start_boottime;
+	actor->tgid = task->tgid;
+	actor->pid = task->pid;
+	actor->ppid = task->real_parent->tgid;
+	actor->uid = BPF_CORE_READ(task, real_cred, uid.val);
+	bpf_probe_read_kernel_str(actor->comm, sizeof(actor->comm), task->comm);
+	exe = bpf_get_task_exe_file(task);
+	if (!exe)
+		return;
+	fill_file_id(&actor->exe, exe->f_inode);
+	actor->exe_path_len = bpf_path_d_path(&exe->f_path, path, LAC_PATH_LEN);
+	bpf_put_file(exe);
+}
+
+/*
+ * Reports that a process of `session` connected to a socket that a process
+ * outside it listens on, once per session and listening process.
+ */
+static __always_inline void connect_out_event(__u64 session, __u64 listener_session,
+					      __u32 listener_tgid,
+					      struct task_struct *listener,
+					      __u32 socket_type)
+{
+	struct connect_out_key key = {};
+	struct lac_connect_out_event *ev;
+	struct path_event_space *space;
+	__u64 start_ns = 0;
+	__u64 *seen;
+
+	key.session = session;
+	key.listener_tgid = listener_tgid;
+	if (listener)
+		start_ns = listener->group_leader->start_boottime;
+	seen = bpf_map_lookup_elem(&connect_out_seen, &key);
+	if (seen && *seen == start_ns)
+		return;
+	bpf_map_update_elem(&connect_out_seen, &key, &start_ns, BPF_ANY);
+
+	ev = reserve_path_event(LAC_EVENT_CONNECT_OUT, sizeof(*ev), &space);
+	if (!ev)
+		return;
+	/*
+	 * The path after the event is the listener's program: it is the
+	 * listener that lacd describes in an actor record.
+	 */
+	fill_actor_task(&ev->actor);
+	__builtin_memset(&ev->listener, 0, sizeof(ev->listener));
+	ev->listener.tgid = listener_tgid;
+	ev->listener.exe_path_len = -ENOENT;
+	if (listener)
+		describe_task(&ev->listener, listener, (char *)(ev + 1));
+	ev->session = session;
+	ev->listener_session = listener_session;
+	ev->socket_type = socket_type;
+	ev->pad = 0;
+	submit_path_event(ev, sizeof(*ev), ev->listener.exe_path_len, space);
+}
+
+/*
+ * A connection between a process of a session and a socket that a process
+ * outside it listens on, in either direction.
+ *
+ * Inward, nothing is wrong with it in itself, but it is how a process gets
+ * one that is inside to act for it: under Wine, any program that joins a
+ * game's Wine session can ask its server to read and write the game's
+ * memory, and the kernel then only sees the server, which belongs to the
+ * game, doing it. One event per connecting process and session.
+ *
+ * Outward, the game asks something outside the session to act for it. If
+ * that is a Wine server that was already running when the game started, it
+ * can do anything to the game on the game's behalf. One event per session
+ * and listening process.
+ *
+ * A listening socket is the session's if it was marked when it started to
+ * listen, or if the process that made it listen is in the session now: it
+ * may have registered only after it started listening.
  */
 SEC("lsm/unix_stream_connect")
 int BPF_PROG(lac_unix_stream_connect, struct sock *sock, struct sock *other,
 	     struct sock *newsk, int ret)
 {
-	struct task_struct *task = bpf_get_current_task_btf();
-	struct lac_connect_event *ev;
-	struct connect_key key = {};
-	struct pid *listener;
+	struct pid *listener = other->sk_peer_pid;
+	__u32 listener_tgid = listener ? listener->numbers[0].nr : 0;
+	struct task_struct *owner = NULL;
 	__u64 actor_session;
-	__u64 start_ns;
 	__u64 *target;
-	__u64 *seen;
+	__u64 session = 0;
 
+	actor_session = session_of(bpf_get_current_task_btf());
 	target = bpf_sk_storage_get(&listening_sockets, other, 0, 0);
-	if (!target)
+	if (target && !actor_session) {
+		connect_event(*target, 0, listener_tgid, other->sk_type);
 		return ret;
-	actor_session = session_of(task);
-	if (actor_session == *target)
+	}
+	if (!target && !actor_session && !listener)
 		return ret;
 
-	key.session = *target;
-	key.tgid = bpf_get_current_pid_tgid() >> 32;
-	start_ns = task->group_leader->start_boottime;
-	seen = bpf_map_lookup_elem(&connect_seen, &key);
-	if (seen && *seen == start_ns)
+	owner = listener_task(listener);
+	/* Whatever registers connects to lacd's own socket. */
+	if (owner && is_lacd(owner->tgid)) {
+		bpf_task_release(owner);
 		return ret;
-	bpf_map_update_elem(&connect_seen, &key, &start_ns, BPF_ANY);
+	}
+	if (target) {
+		session = *target;
+	} else if (owner) {
+		session = session_of(owner);
+		/* So that the next connect finds it marked. */
+		if (session)
+			bpf_sk_storage_get(&listening_sockets, other, &session,
+					   BPF_SK_STORAGE_GET_F_CREATE);
+	}
+	if (session != actor_session) {
+		if (session)
+			connect_event(session, actor_session, listener_tgid, other->sk_type);
+		if (actor_session && listener_tgid)
+			connect_out_event(actor_session, session, listener_tgid, owner,
+					  other->sk_type);
+	}
+	if (owner)
+		bpf_task_release(owner);
+	return ret;
+}
 
-	ev = reserve_event(LAC_EVENT_CONNECT, sizeof(*ev));
-	if (!ev)
+/* A game process making a unix datagram socket, which is marked as its own. */
+SEC("lsm/socket_post_create")
+int BPF_PROG(lac_socket_post_create, struct socket *sock, int family, int type,
+	     int protocol, int kern, int ret)
+{
+	struct datagram_owner owner = {};
+	struct sock *sk = sock->sk;
+
+	if (ret || kern || family != AF_UNIX || sock->type != SOCK_DGRAM || !sk)
 		return ret;
-	fill_actor(&ev->actor);
-	ev->target_session = key.session;
-	ev->actor_session = actor_session;
-	listener = other->sk_peer_pid;
-	ev->listener_tgid = listener ? listener->numbers[0].nr : 0;
-	ev->pad = 0;
-	bpf_ringbuf_submit(ev, 0);
+	owner.session = session_of(bpf_get_current_task_btf());
+	owner.tgid = bpf_get_current_pid_tgid() >> 32;
+	if (!owner.session || is_lacd(owner.tgid))
+		return ret;
+	bpf_sk_storage_get(&datagram_sockets, sk, &owner,
+			   BPF_SK_STORAGE_GET_F_CREATE);
+	return ret;
+}
+
+/*
+ * A datagram being sent to a unix socket, or a datagram socket being
+ * connected to one: the kernel asks this on connect() and on every send.
+ * A process from outside a session sending to a game's datagram socket is
+ * reported like a connect, once per process and session.
+ */
+SEC("lsm/unix_may_send")
+int BPF_PROG(lac_unix_may_send, struct socket *sock, struct socket *other, int ret)
+{
+	struct datagram_owner *owner;
+	struct sock *sk = other->sk;
+	__u64 actor_session;
+
+	if (!sk)
+		return ret;
+	owner = bpf_sk_storage_get(&datagram_sockets, sk, 0, 0);
+	if (!owner)
+		return ret;
+	actor_session = session_of(bpf_get_current_task_btf());
+	if (actor_session == owner->session)
+		return ret;
+	connect_event(owner->session, actor_session, owner->tgid, SOCK_DGRAM);
 	return ret;
 }
 
@@ -522,6 +1134,7 @@ int BPF_PROG(lac_perf_event_alloc, struct perf_event *event, int ret)
 {
 	struct task_struct *target = event->hw.target;
 	__u32 type = event->attr.type;
+	struct path_event_space *space;
 	struct lac_perf_event *ev;
 	struct lac_config *cfg;
 	__u64 target_session = 0;
@@ -543,10 +1156,10 @@ int BPF_PROG(lac_perf_event_alloc, struct perf_event *event, int ret)
 			return ret;
 	}
 
-	ev = reserve_event(LAC_EVENT_PERF, sizeof(*ev));
+	ev = reserve_path_event(LAC_EVENT_PERF, sizeof(*ev), &space);
 	if (!ev)
 		return ret;
-	fill_actor(&ev->actor);
+	fill_actor(&ev->actor, (char *)(ev + 1));
 	ev->target_session = target_session;
 	ev->actor_session = session_of(bpf_get_current_task_btf());
 	ev->config = event->attr.config;
@@ -554,7 +1167,7 @@ int BPF_PROG(lac_perf_event_alloc, struct perf_event *event, int ret)
 	ev->type = type;
 	ev->bp_type = type == PERF_TYPE_BREAKPOINT ? event->attr.bp_type : 0;
 	ev->pad = 0;
-	bpf_ringbuf_submit(ev, 0);
+	submit_path_event(ev, sizeof(*ev), ev->actor.exe_path_len, space);
 	return ret;
 }
 
@@ -567,8 +1180,7 @@ SEC("lsm/kernel_read_file")
 int BPF_PROG(lac_kernel_read_file, struct file *file,
 	     enum kernel_read_file_id id, bool contents, int ret)
 {
-	__u64 pid_tgid = bpf_get_current_pid_tgid();
-	struct module_file remembered = {};
+	struct module_file *remembered;
 	struct inode *inode;
 	bool is_module;
 
@@ -579,22 +1191,22 @@ int BPF_PROG(lac_kernel_read_file, struct file *file,
 	if (!is_module)
 		return ret;
 
+	remembered = bpf_task_storage_get(&module_files, bpf_get_current_task_btf(), 0,
+					  BPF_LOCAL_STORAGE_GET_F_CREATE);
+	if (!remembered)
+		return ret;
 	inode = file->f_inode;
-	remembered.ino = inode->i_ino;
-	remembered.size = inode->i_size;
+	remembered->ino = inode->i_ino;
+	remembered->size = inode->i_size;
 	/*
 	 * The change time lets lacd tell whether the file it hashes later is
-	 * still what the kernel read. Kernels before 6.11 keep it elsewhere;
-	 * there it stays 0 and lacd compares the rest. The top bits of the
-	 * nanoseconds are flags on newer kernels.
+	 * still what the kernel read. The top bits of the nanoseconds are
+	 * flags.
 	 */
-	if (bpf_core_field_exists(inode->i_ctime_sec)) {
-		remembered.ctime_sec = inode->i_ctime_sec;
-		remembered.ctime_nsec = inode->i_ctime_nsec & 0x3fffffff;
-	}
-	remembered.path_len = bpf_d_path(&file->f_path, remembered.path,
-					 sizeof(remembered.path));
-	bpf_map_update_elem(&module_files, &pid_tgid, &remembered, BPF_ANY);
+	remembered->ctime_sec = inode->i_ctime_sec;
+	remembered->ctime_nsec = inode->i_ctime_nsec & 0x3fffffff;
+	remembered->path_len = bpf_d_path(&file->f_path, remembered->path,
+					  sizeof(remembered->path));
 	return ret;
 }
 
@@ -607,25 +1219,68 @@ SEC("lsm/kernel_load_data")
 int BPF_PROG(lac_kernel_load_data, enum kernel_load_data_id id, bool contents,
 	     int ret)
 {
-	__u64 pid_tgid = bpf_get_current_pid_tgid();
-
 	if (id == bpf_core_enum_value(enum kernel_load_data_id, LOADING_MODULE))
-		bpf_map_delete_elem(&module_files, &pid_tgid);
+		bpf_task_storage_delete(&module_files, bpf_get_current_task_btf());
 	return ret;
+}
+
+/*
+ * Notes the program of a thread that the kernel lets load or remove a
+ * module: init_module, finit_module and delete_module all ask first.
+ */
+SEC("lsm/capable")
+int BPF_PROG(lac_capable, const struct cred *cred, struct user_namespace *ns,
+	     int cap, unsigned int opts, int ret)
+{
+	struct task_struct *task;
+	struct module_actor *noted;
+	struct file *exe;
+
+	if (cap != CAP_SYS_MODULE)
+		return ret;
+	task = bpf_get_current_task_btf();
+	noted = bpf_task_storage_get(&module_actors, task, 0,
+				     BPF_LOCAL_STORAGE_GET_F_CREATE);
+	if (!noted)
+		return ret;
+	noted->path_len = -ENOENT;
+	__builtin_memset(&noted->exe, 0, sizeof(noted->exe));
+	exe = bpf_get_task_exe_file(task);
+	if (!exe)
+		return ret;
+	fill_file_id(&noted->exe, exe->f_inode);
+	noted->path_len = bpf_path_d_path(&exe->f_path, noted->path, sizeof(noted->path));
+	bpf_put_file(exe);
+	return ret;
+}
+
+/* fill_actor for the module tracepoints, from what lac_capable noted. */
+static __always_inline void fill_module_actor(struct lac_actor *actor, char *path)
+{
+	struct module_actor *noted;
+
+	fill_actor_task(actor);
+	noted = bpf_task_storage_get(&module_actors, bpf_get_current_task_btf(), 0, 0);
+	if (!noted)
+		return;
+	actor->exe = noted->exe;
+	actor->exe_path_len = noted->path_len;
+	bpf_probe_read_kernel(path, LAC_PATH_LEN, noted->path);
 }
 
 /* A module passed the kernel's checks and is about to be initialised. */
 SEC("tp_btf/module_load")
 int BPF_PROG(lac_module_load, struct module *mod)
 {
-	__u64 pid_tgid = bpf_get_current_pid_tgid();
+	struct task_struct *task = bpf_get_current_task_btf();
+	struct path_event_space *space;
 	struct lac_module_event *ev;
 	struct module_file *file;
 
-	ev = reserve_event(LAC_EVENT_MODULE, sizeof(*ev));
+	ev = reserve_path_event(LAC_EVENT_MODULE, sizeof(*ev), &space);
 	if (!ev)
 		return 0;
-	fill_actor(&ev->actor);
+	fill_module_actor(&ev->actor, (char *)(ev + 1));
 	ev->taints = mod->taints;
 	ev->file_ino = 0;
 	ev->file_size = 0;
@@ -635,9 +1290,9 @@ int BPF_PROG(lac_module_load, struct module *mod)
 	ev->file_ctime_nsec = 0;
 	ev->pad = 0;
 	__builtin_memcpy(ev->name, mod->name, sizeof(ev->name));
-	__builtin_memset(ev->path, 0, sizeof(ev->path));
+	ev->path[0] = 0;
 
-	file = bpf_map_lookup_elem(&module_files, &pid_tgid);
+	file = bpf_task_storage_get(&module_files, task, 0, 0);
 	if (file) {
 		ev->flags |= LAC_MODULE_FROM_FILE;
 		ev->file_ino = file->ino;
@@ -645,10 +1300,10 @@ int BPF_PROG(lac_module_load, struct module *mod)
 		ev->file_ctime_sec = file->ctime_sec;
 		ev->file_ctime_nsec = file->ctime_nsec;
 		ev->path_len = file->path_len;
-		__builtin_memcpy(ev->path, file->path, sizeof(ev->path));
-		bpf_map_delete_elem(&module_files, &pid_tgid);
+		bpf_probe_read_kernel(ev->path, sizeof(ev->path), file->path);
+		bpf_task_storage_delete(&module_files, task);
 	}
-	bpf_ringbuf_submit(ev, 0);
+	submit_path_event(ev, sizeof(*ev), ev->actor.exe_path_len, space);
 	return 0;
 }
 
@@ -661,13 +1316,14 @@ SEC("tp_btf/module_free")
 int BPF_PROG(lac_module_free, struct module *mod)
 {
 	struct lac_module_free_event *ev;
+	struct path_event_space *space;
 
-	ev = reserve_event(LAC_EVENT_MODULE_FREE, sizeof(*ev));
+	ev = reserve_path_event(LAC_EVENT_MODULE_FREE, sizeof(*ev), &space);
 	if (!ev)
 		return 0;
-	fill_actor(&ev->actor);
+	fill_module_actor(&ev->actor, (char *)(ev + 1));
 	__builtin_memcpy(ev->name, mod->name, sizeof(ev->name));
-	bpf_ringbuf_submit(ev, 0);
+	submit_path_event(ev, sizeof(*ev), ev->actor.exe_path_len, space);
 	return 0;
 }
 
@@ -682,6 +1338,7 @@ int BPF_PROG(lac_module_free, struct module *mod)
 SEC("lsm/bpf_prog_load")
 int BPF_PROG(lac_bpf_prog_load, struct bpf_prog *prog, union bpf_attr *attr)
 {
+	struct path_event_space *space;
 	struct lac_bpf_prog_event *ev;
 
 	if (is_lacd(bpf_get_current_pid_tgid() >> 32)) {
@@ -689,14 +1346,14 @@ int BPF_PROG(lac_bpf_prog_load, struct bpf_prog *prog, union bpf_attr *attr)
 		return 0;
 	}
 
-	ev = reserve_event(LAC_EVENT_BPF_PROG, sizeof(*ev));
+	ev = reserve_path_event(LAC_EVENT_BPF_PROG, sizeof(*ev), &space);
 	if (!ev)
 		return 0;
-	fill_actor(&ev->actor);
+	fill_actor(&ev->actor, (char *)(ev + 1));
 	ev->prog_type = attr->prog_type;
 	ev->attach_type = attr->expected_attach_type;
 	__builtin_memcpy(ev->name, attr->prog_name, sizeof(ev->name));
-	bpf_ringbuf_submit(ev, 0);
+	submit_path_event(ev, sizeof(*ev), ev->actor.exe_path_len, space);
 	return 0;
 }
 
@@ -743,16 +1400,86 @@ static __always_inline __u32 kernel_access_of(enum lockdown_reason what)
  * to see /dev/mem, /proc/kcore, MSR writes, raw port and PCI access, and
  * kexec. The rest of that list (debugfs, tracefs and so on) is ignored.
  *
- * This runs when the function returns, after every LSM has answered, so it
- * sees attempts that lockdown refuses as well as the ones it allows. An
- * lsm/locked_down program would run only if the LSMs before it in the boot's
- * order let the operation through, and lockdown usually comes first.
+ * lac_locked_down runs when the function returns, after every LSM has
+ * answered, so it sees attempts that lockdown refuses as well as the ones it
+ * allows. An lsm/locked_down program runs only if the LSMs before it in the
+ * boot's order let the operation through, and lockdown usually comes first;
+ * this one only notes the program of the process for lac_locked_down, which,
+ * not being an LSM program, cannot read its path.
  */
+SEC("lsm/locked_down")
+int BPF_PROG(lac_note_locked_down, enum lockdown_reason what, int ret)
+{
+	struct kernel_access_key key = {};
+	struct module_actor *noted;
+	struct task_struct *task;
+	struct file *exe;
+	__u64 *seen;
+
+	key.access = kernel_access_of(what);
+	if (!key.access)
+		return ret;
+	key.tgid = bpf_get_current_pid_tgid() >> 32;
+	if (is_lacd(key.tgid))
+		return ret;
+	/* Most likely to be allowed, then; no need if that was reported. */
+	task = bpf_get_current_task_btf();
+	seen = bpf_map_lookup_elem(&kernel_access_seen, &key);
+	if (seen && *seen == task->group_leader->start_boottime)
+		return ret;
+
+	noted = bpf_task_storage_get(&kernel_access_actors, task, 0,
+				     BPF_LOCAL_STORAGE_GET_F_CREATE);
+	if (!noted)
+		return ret;
+	noted->path_len = -ENOENT;
+	__builtin_memset(&noted->exe, 0, sizeof(noted->exe));
+	exe = bpf_get_task_exe_file(task);
+	if (!exe)
+		return ret;
+	fill_file_id(&noted->exe, exe->f_inode);
+	noted->path_len = bpf_path_d_path(&exe->f_path, noted->path, sizeof(noted->path));
+	bpf_put_file(exe);
+	return ret;
+}
+
+/*
+ * fill_actor for lac_locked_down: the program lac_note_locked_down noted, or
+ * if it did not run, because the operation was refused before it, the
+ * program's file without its path (-EOPNOTSUPP).
+ */
+static __always_inline void fill_kernel_access_actor(struct lac_actor *actor,
+						     struct module_actor *noted,
+						     char *path)
+{
+	struct task_struct *task = bpf_get_current_task_btf();
+	struct mm_struct *mm;
+	struct file *exe;
+
+	fill_actor_task(actor);
+	if (noted) {
+		actor->exe = noted->exe;
+		actor->exe_path_len = noted->path_len;
+		bpf_probe_read_kernel(path, LAC_PATH_LEN, noted->path);
+		return;
+	}
+	mm = task->mm;
+	if (!mm)
+		return;
+	exe = mm->exe_file;
+	if (!exe)
+		return;
+	fill_file_id(&actor->exe, exe->f_inode);
+	actor->exe_path_len = -EOPNOTSUPP;
+}
+
 SEC("fexit/security_locked_down")
 int BPF_PROG(lac_locked_down, enum lockdown_reason what, int ret)
 {
 	struct lac_kernel_access_event *ev;
 	struct kernel_access_key key = {};
+	struct path_event_space *space;
+	struct module_actor *noted;
 	struct task_struct *task;
 	__u64 start_ns;
 	__u64 *seen;
@@ -766,19 +1493,24 @@ int BPF_PROG(lac_locked_down, enum lockdown_reason what, int ret)
 	key.refused = ret != 0;
 
 	task = bpf_get_current_task_btf();
+	/* Noted for this call only; it must not be taken for a later one. */
+	noted = bpf_task_storage_get(&kernel_access_actors, task, 0, 0);
 	start_ns = task->group_leader->start_boottime;
 	seen = bpf_map_lookup_elem(&kernel_access_seen, &key);
 	if (seen && *seen == start_ns)
-		return 0;
+		goto out;
 	bpf_map_update_elem(&kernel_access_seen, &key, &start_ns, BPF_ANY);
 
-	ev = reserve_event(LAC_EVENT_KERNEL_ACCESS, sizeof(*ev));
+	ev = reserve_path_event(LAC_EVENT_KERNEL_ACCESS, sizeof(*ev), &space);
 	if (!ev)
-		return 0;
-	fill_actor(&ev->actor);
+		goto out;
+	fill_kernel_access_actor(&ev->actor, noted, (char *)(ev + 1));
 	ev->access = key.access;
 	ev->refused = key.refused;
-	bpf_ringbuf_submit(ev, 0);
+	submit_path_event(ev, sizeof(*ev), ev->actor.exe_path_len, space);
+out:
+	if (noted)
+		bpf_task_storage_delete(&kernel_access_actors, task);
 	return 0;
 }
 
@@ -820,13 +1552,7 @@ int lac_dump_exec_vmas(struct bpf_iter__task_vma *ctx)
 		record.dev = sb->s_dev;
 		if (inode->i_nlink == 0)
 			record.flags |= LAC_VMA_DELETED;
-		/*
-		 * memfd and shared anonymous memory live on a tmpfs the kernel
-		 * mounts for itself. A file in /tmp or /dev/shm does not, and
-		 * counts as a file even after it is deleted.
-		 */
-		if ((sb->s_flags & SB_KERNMOUNT) &&
-		    (sb->s_magic == TMPFS_MAGIC || sb->s_magic == HUGETLBFS_MAGIC))
+		if (is_memory_backed(sb))
 			record.flags |= LAC_VMA_MEMORY;
 	}
 
@@ -880,6 +1606,52 @@ int lac_dump_bpf_progs(struct bpf_iter__bpf_prog *ctx)
 	record.attach_type = prog->expected_attach_type;
 	record.uid = aux->user->uid.val;
 	__builtin_memcpy(record.name, aux->name, sizeof(record.name));
+	bpf_seq_write(seq, &record, sizeof(record));
+	return 0;
+}
+
+/* The module whose symbols lac_dump_modules went through last. */
+static char last_module[LAC_MODULE_NAME_LEN];
+
+/*
+ * Writes one lac_module_record for each loaded module that has symbols, which
+ * every module has. The kernel's symbol table goes through the same list of
+ * modules /proc/modules does, but by other code, so lacd compares the two.
+ */
+SEC("iter/ksym")
+int lac_dump_modules(struct bpf_iter__ksym *ctx)
+{
+	struct seq_file *seq = ctx->meta->seq;
+	struct kallsym_iter *iter = ctx->ksym;
+	struct lac_module_record record = {};
+	bool same = true;
+	int i;
+
+	if (ctx->meta->seq_num == 0)
+		__builtin_memset(last_module, 0, sizeof(last_module));
+	/*
+	 * The kernel's own symbols have no module name. After the modules'
+	 * come those of eBPF programs, ftrace and kprobes, under names such as
+	 * "bpf" that are not modules.
+	 */
+	if (!iter || (iter->pos_mod_end && iter->pos >= iter->pos_mod_end))
+		return 0;
+	__builtin_memcpy(record.name, iter->module_name, sizeof(record.name));
+	if (!record.name[0])
+		return 0;
+
+	/* A module's symbols come one after the other. */
+	for (i = 0; i < LAC_MODULE_NAME_LEN; i++) {
+		if (record.name[i] != last_module[i]) {
+			same = false;
+			break;
+		}
+		if (!record.name[i])
+			break;
+	}
+	if (same)
+		return 0;
+	__builtin_memcpy(last_module, record.name, sizeof(last_module));
 	bpf_seq_write(seq, &record, sizeof(record));
 	return 0;
 }
