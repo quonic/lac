@@ -125,6 +125,20 @@ struct {
 	__type(value, __u64); /* the process's start time */
 } connect_seen SEC(".maps");
 
+/* Which process has already been reported for probing which file. */
+struct uprobe_key {
+	__u64 ino;
+	__u32 dev;
+	__u32 tgid;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 4096);
+	__type(key, struct uprobe_key);
+	__type(value, __u64); /* the process's start time */
+} uprobes_seen SEC(".maps");
+
 /* Indexed by enum lac_counter. */
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
@@ -551,6 +565,51 @@ int BPF_PROG(lac_perf_event_alloc, struct perf_event *event, int ret)
 	ev->pad = 0;
 	bpf_ringbuf_submit(ev, 0);
 	return ret;
+}
+
+/*
+ * A user-space probe being placed. The kernel has no security hook for
+ * this, but every way of placing one ends up here: a probe defined in
+ * tracefs when it is enabled, a perf event of the uprobe kind, and an eBPF
+ * uprobe_multi link, which registers each of its offsets. It runs in the
+ * context of the process that places the probe.
+ *
+ * A probe is placed on a file and fires in every process that runs that
+ * code, where an eBPF program attached to it can read the process's memory.
+ * So every probe is reported; lacd says which session maps the file. A
+ * kernel without uprobes has no such function, and lacd then leaves this
+ * program out.
+ */
+SEC("fentry/uprobe_register")
+int BPF_PROG(lac_uprobe_register, struct inode *inode, loff_t offset,
+	     loff_t ref_ctr_offset, struct uprobe_consumer *uc)
+{
+	struct task_struct *task = bpf_get_current_task_btf();
+	struct lac_uprobe_event *ev;
+	struct uprobe_key key = {};
+	__u64 start_ns;
+	__u64 *seen;
+
+	key.ino = inode->i_ino;
+	key.dev = inode->i_sb->s_dev;
+	key.tgid = bpf_get_current_pid_tgid() >> 32;
+	start_ns = task->group_leader->start_boottime;
+	seen = bpf_map_lookup_elem(&uprobes_seen, &key);
+	if (seen && *seen == start_ns)
+		return 0;
+	bpf_map_update_elem(&uprobes_seen, &key, &start_ns, BPF_ANY);
+
+	ev = reserve_event(LAC_EVENT_UPROBE, sizeof(*ev));
+	if (!ev)
+		return 0;
+	fill_actor(&ev->actor);
+	ev->actor_session = session_of(task);
+	ev->ino = key.ino;
+	ev->offset = offset;
+	ev->dev = key.dev;
+	ev->pad = 0;
+	bpf_ringbuf_submit(ev, 0);
+	return 0;
 }
 
 /*

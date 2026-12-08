@@ -235,6 +235,40 @@ check "a hardware breakpoint in the game is reported" wait_for "$(perf_event "$s
 cp "$build/libinject.so" "$work/probed"
 "$build/poke" uprobe "$work/probed" || not_ok "fixture: poke uprobe"
 check "a user-space probe is reported whatever it is aimed at" wait_for "$(perf_event 0 0 uprobe)"
+
+# Placing a user-space probe, whichever way it is done.
+uprobe_event() { # uprobe_event <session> <file> <offset> <placer's program>
+	echo "\"kind\":\"uprobe\",\"session\":$1,\"dev\":[0-9]*,\"ino\":$(stat -c %i "$2"),\"offset\":$3,.*\"actor_comm\":\"$4\"}"
+}
+check "a probe opened as a perf event is reported with its file and offset" \
+	wait_for "$(uprobe_event 0 "$work/probed" 0 poke)"
+tracing=/sys/kernel/tracing
+mountpoint -q "$tracing" || mount -t tracefs tracefs "$tracing"
+tracefs_probe() { # tracefs_probe <name> <file> <offset>: defines and enables a probe
+	sh -c 'echo "p:$2 $3:$4" >>"$1/uprobe_events" && echo 1 >"$1/events/uprobes/$2/enable"' \
+		tracefs "$tracing" "$@"
+}
+tracefs_probe lac_probed "$work/probed" 0 || not_ok "fixture: a probe through tracefs"
+check "a probe placed through tracefs is reported with its file and offset" \
+	wait_for "$(uprobe_event 0 "$work/probed" 0 sh)"
+"$build/poke" uprobe-multi "$work/probed" 32 || not_ok "fixture: poke uprobe-multi"
+check "a probe placed by a uprobe_multi link is reported with its file and offset" \
+	wait_for "$(uprobe_event 0 "$work/probed" 32 poke)"
+check "a link that probes a file in two places is reported once" \
+	[ "$(count "$(uprobe_event 0 "$work/probed" '\(32\|48\)' poke)")" -eq 1 ]
+# The game's own program, at its entry point, where an instruction starts.
+entry=$(od -An -t u8 -j 24 -N 8 "$build/game" | tr -d ' ')
+entry=$(readelf -lW "$build/game" | awk -v at="$entry" '$1 == "LOAD" {
+	offset = strtonum($2); start = strtonum($3)
+	if (at >= start && at < start + strtonum($5)) { print at - start + offset; exit }
+}')
+tracefs_probe lac_game "$build/game" "$entry" || not_ok "fixture: a probe on the game through tracefs"
+check "a probe on a file the game maps names the game's session and the file" \
+	wait_for "\"kind\":\"uprobe\",\"session\":$session,\"dev\":[0-9]*,\"ino\":$(stat -c %i "$build/game"),\"offset\":$entry,\"path\":\"[^\"]*/game\",.*\"actor_comm\":\"sh\"}"
+for name in lac_probed lac_game; do
+	echo 0 >"$tracing/events/uprobes/$name/enable"
+	echo "-:$name" >>"$tracing/uprobe_events"
+done
 "$build/poke" perf "$bystander" || not_ok "fixture: poke perf on the bystander"
 sleep 0.3
 if seen '"kind":"perf","session":0,.*"pmu":"software"'; then

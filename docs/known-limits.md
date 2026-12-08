@@ -67,8 +67,10 @@
   hardware can be a noticeable fraction of a second.
 - A performance event opened on a whole CPU instead of on a process observes
   the game too, and is not reported.
-- User-space probes created through tracefs are not reported. Probes attached
-  as an eBPF link show up only as the `bpf_prog` event of their program.
+- A user-space probe names a session only if that session had the file
+  mapped when the probe was placed. One placed before the game maps the file
+  is reported with session 0, and is not reported again when the game maps
+  it. Probes placed before lacd started are not reported.
 - `kernel_access` covers what the kernel allowed. With lockdown on, the
   kernel refuses most of these operations before LAC is asked, and a refused
   attempt is not reported.

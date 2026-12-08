@@ -191,6 +191,59 @@ on_perf_event :: proc(d: ^Daemon, ev: ^Perf_Event) {
 	report_actor(d, &ev.actor)
 }
 
+// A user-space probe is placed on a file, and fires in every process that
+// runs the code it is on. The record goes to each session that has the file
+// mapped as executable, naming it; if none has, it goes to every game, with
+// session 0.
+on_uprobe_event :: proc(d: ^Daemon, ev: ^Uprobe_Event) {
+	id := File_Id{ev.dev, ev.ino}
+	path := ""
+	sessions := make(map[u64]struct{}, context.temp_allocator)
+	for tgid, p in d.processes {
+		if id not_in p.files {
+			continue
+		}
+		sessions[p.session] = {}
+		if path == "" {
+			path = mapped_path(d, tgid, id)
+		}
+	}
+	if len(sessions) == 0 {
+		sessions[0] = {}
+	}
+
+	b := strings.builder_make(context.temp_allocator)
+	for session in sessions {
+		strings.builder_reset(&b)
+		begin_event(&b, &ev.header, "uprobe")
+		fmt.sbprintf(&b, `"session":%d,"dev":%d,"ino":%d,"offset":%d,"path":`, session, ev.dev, ev.ino, ev.offset)
+		write_json_string_or_null(&b, path)
+		fmt.sbprintf(&b, `,"actor_session":%d,`, ev.actor_session)
+		finish_with_actor(d, session, &b, &ev.actor)
+	}
+
+	report_actor(d, &ev.actor)
+}
+
+// The path of a file that process `tgid` maps as executable, as the process
+// sees it, found the way report_mapping finds it; "" if it is not mapped.
+// The result lasts until the temporary allocator is next emptied.
+mapped_path :: proc(d: ^Daemon, tgid: u32, id: File_Id) -> string {
+	info := Bpf_Iter_Task_Info {
+		tid = tgid,
+	}
+	data, _ := read_iterator(d.vma_iterator, &info)
+	for offset := 0; offset + size_of(Vma_Record) <= len(data); offset += size_of(Vma_Record) {
+		record := (^Vma_Record)(&data[offset])
+		if .File not_in record.flags || record.dev != id.dev || record.ino != id.ino {
+			continue
+		}
+		link := fmt.ctprintf("/proc/%d/map_files/%x-%x", tgid, record.start, record.end)
+		return strings.trim_suffix(read_link(link), " (deleted)")
+	}
+	return ""
+}
+
 PMU_DIRECTORY :: "/sys/bus/event_source/devices"
 
 // What the kernel calls the kind of performance event numbered `type`, such

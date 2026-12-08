@@ -18,6 +18,11 @@
  *   poke watch  <pid>    hardware breakpoint on a write to <pid>'s memory
  *   poke uprobe <file>   user-space probe at the start of <file>
  *
+ * The same through an eBPF link, which places a probe at <offset> and at 16
+ * bytes past it, attached to a program that does nothing:
+ *
+ *   poke uprobe-multi <file> <offset>
+ *
  * Loading a kernel module from memory, as a loader that leaves no file behind
  * would. With a decoy, it first offers the kernel that file, which must not
  * be a module:
@@ -37,6 +42,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/bpf.h>
 #include <linux/hw_breakpoint.h>
 #include <linux/perf_event.h>
 #include <stdint.h>
@@ -163,6 +169,44 @@ static int do_uprobe(const char *path)
 	return open_perf_event(&attr, -1, 0);
 }
 
+static int do_uprobe_multi(const char *path, unsigned long offset)
+{
+	struct bpf_insn insns[] = {
+		{ .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_0 },
+		{ .code = BPF_JMP | BPF_EXIT },
+	};
+	unsigned long offsets[] = { offset, offset + 16 };
+	union bpf_attr attr;
+	int prog, link;
+
+	memset(&attr, 0, sizeof(attr));
+	attr.prog_type = BPF_PROG_TYPE_KPROBE;
+	attr.expected_attach_type = BPF_TRACE_UPROBE_MULTI;
+	attr.insns = (uintptr_t)insns;
+	attr.insn_cnt = sizeof(insns) / sizeof(insns[0]);
+	attr.license = (uintptr_t)"GPL";
+	prog = syscall(SYS_bpf, BPF_PROG_LOAD, &attr, sizeof(attr));
+	if (prog < 0) {
+		perror("poke: load program");
+		return 1;
+	}
+
+	memset(&attr, 0, sizeof(attr));
+	attr.link_create.prog_fd = prog;
+	attr.link_create.attach_type = BPF_TRACE_UPROBE_MULTI;
+	attr.link_create.uprobe_multi.path = (uintptr_t)path;
+	attr.link_create.uprobe_multi.offsets = (uintptr_t)offsets;
+	attr.link_create.uprobe_multi.cnt = sizeof(offsets) / sizeof(offsets[0]);
+	link = syscall(SYS_bpf, BPF_LINK_CREATE, &attr, sizeof(attr));
+	if (link < 0) {
+		perror("poke: uprobe_multi link");
+		return 1;
+	}
+	close(link);
+	close(prog);
+	return 0;
+}
+
 static int do_initmod(const char *module, const char *decoy)
 {
 	struct stat st;
@@ -247,12 +291,15 @@ int main(int argc, char **argv)
 		return do_idle(argv[2]);
 	if (argc == 3 && !strcmp(argv[1], "uprobe"))
 		return do_uprobe(argv[2]);
+	if (argc == 4 && !strcmp(argv[1], "uprobe-multi"))
+		return do_uprobe_multi(argv[2], strtoul(argv[3], NULL, 0));
 	if ((argc == 3 || argc == 4) && !strcmp(argv[1], "initmod"))
 		return do_initmod(argv[2], argc == 4 ? argv[3] : NULL);
 	linger = argc == 4 && !strcmp(argv[3], "linger");
 	if ((argc != 3 && !linger) || (pid = atoi(argv[2])) <= 0) {
 		fprintf(stderr, "usage: poke vmread|procmem|ptrace|perf|watch <pid> [linger]\n"
 				"       poke uprobe <file>\n"
+				"       poke uprobe-multi <file> <offset>\n"
 				"       poke initmod <module> [<decoy>]\n"
 				"       poke connect <socket>\n"
 				"       poke idle <socket>\n");
