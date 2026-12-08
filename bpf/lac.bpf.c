@@ -20,6 +20,7 @@ char LICENSE[] SEC("license") = "GPL";
 extern struct file *bpf_get_task_exe_file(struct task_struct *task) __ksym;
 extern void bpf_put_file(struct file *file) __ksym;
 extern int bpf_path_d_path(const struct path *path, char *buf, size_t buf__sz) __ksym;
+extern void *bpf_rdonly_cast(const void *obj__ign, __u32 btf_id__k) __ksym;
 
 /* Not in vmlinux.h: these are macros in the kernel headers. */
 #define AF_UNIX    1
@@ -582,6 +583,14 @@ int BPF_PROG(lac_mmap_file, struct file *file, unsigned long reqprot,
 
 	if (is_lacd(bpf_get_current_pid_tgid() >> 32))
 		count(LAC_COUNTER_MMAP_FILE);
+	/*
+	 * `file` is NULL for anonymous memory, but 6.12 treats the arguments of
+	 * LSM hooks as never NULL and drops checks like `if (file)` when it
+	 * loads the program. A copy cast to an untrusted pointer is checked as
+	 * written; from here on `file` is NULL or a real file.
+	 */
+	if (!bpf_rdonly_cast(file, bpf_core_type_id_kernel(struct file)))
+		file = NULL;
 	if (!(prot & PROT_EXEC))
 		return ret;
 	if (!file)
