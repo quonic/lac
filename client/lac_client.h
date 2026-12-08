@@ -59,8 +59,9 @@ long lac_report(const char *socket_path, uint64_t after, const char *nonce,
  * Fetches a statement from the machine's TPM that ties the key lacd signs
  * with to the state the machine booted into. Arguments and result are as for
  * lac_report(). Returns -ENODEV if the machine has no usable TPM and -EBUSY
- * if lacd was asked too soon after the last time, in which case wait a
- * second. This can take several seconds on a slow TPM.
+ * if lacd was asked too soon after the last time, or while the TPM was still
+ * busy with another request, in which case wait a second. This can take
+ * several seconds on a slow TPM.
  */
 long lac_attest(const char *socket_path, const char *nonce, char *reply,
 		size_t size);

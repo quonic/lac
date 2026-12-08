@@ -101,7 +101,7 @@ own license. [Integrating a game](docs/game-integration.md) and
 
 ## Installing
 
-LAC needs Linux 6.9 or later with BTF and the BPF LSM active (`bpf` in
+LAC needs Linux 6.12 or later with BTF and the BPF LSM active (`bpf` in
 `/sys/kernel/security/lsm`). To build and install it:
 
 ```sh
