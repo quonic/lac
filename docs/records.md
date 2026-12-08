@@ -37,6 +37,7 @@ dropped. Their `kind` is one of:
 | `bpf_prog` | An eBPF program was loaded | `prog_type`, `attach_type`, `name`, `actor_*` |
 | `kernel_access` | A process opened a way into kernel or physical memory | `access`, `actor_*` |
 | `connect` | A process from outside a session connected to a unix socket that a process of the session listens on, or sent a datagram to a unix socket that a process of the session made | `session`, `listener_tgid`, `actor_session`, `socket_type`, `actor_*` |
+| `connect_out` | A process of a session connected to a unix socket that a process outside the session listens on | `session`, `listener_tgid`, `listener_session`, `listener_comm`, `socket_type`, `actor_*` |
 | `mapped_file_write` | A file that a process of the session mapped executable is being changed | `session`, `change`, `dev`, `ino`, `size`, `actor_session`, `actor_*` |
 
 In an `access_check`, `actor_session` is 0 unless the actor is itself part of
@@ -59,9 +60,20 @@ session's if a process of the session made it; sending to it, or connecting
 a datagram socket to it, is a `connect` with `socket_type` `dgram`, and
 `listener_tgid` is the process that made it.
 
+A `connect_out` is the other direction: a process of a session connected to
+a socket whose listening process is outside the session, in no session
+(`listener_session` 0) or in another one. It goes to that session only, and
+is sent once per session and listening process; the listener is described in
+an `actor` record, with its program and hash. A Wine server that was already
+running when the game started is not part of the game's session, and can do
+anything to the game on the game's behalf, so this is how it shows up. So do
+the display server, the sound server, D-Bus and the Steam client, which a
+game also talks to.
+
 An `actor` record follows the first attach-level `access_check` by a process,
 and its first `perf`, `module_load`, `bpf_prog`, `kernel_access`, `connect`
-or `mapped_file_write` event.
+or `mapped_file_write` event. The listening process of a `connect_out` gets
+one too.
 
 A file mapping shares the file's pages, so a write to a library that a game
 has mapped changes the code the game runs. A `mapped_file_write` says so,
@@ -89,7 +101,7 @@ own session and the records about the machine:
 | `platform`, `key`, `existing_bpf_prog(s)`, `existing_module(s)`, `ready`, `kernel_state`, `heartbeat`, `mismatch` | Every game |
 | `module_load`, `module_free`, `bpf_prog`, `kernel_access` events, and `module` | Every game |
 | A `perf` event for a probe placed anywhere | Every game |
-| `access_check`, `connect`, `perf` on a process, `exec_map`, `process`, `mapping`, `anon_exec` | The session they are about |
+| `access_check`, `connect`, `connect_out`, `perf` on a process, `exec_map`, `process`, `mapping`, `anon_exec` | The session they are about |
 | `mapped_file_write` | Each session that mapped the file, in a record of its own |
 | `session` | That session, except lacd's, which goes to every game |
 | What is done to lacd itself | Every game |

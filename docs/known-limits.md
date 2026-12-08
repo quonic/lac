@@ -11,8 +11,11 @@
   the game made it after it registered; one made before, which under
   `lac run` none is, is not covered.
 - A Wine server that was already running when the game was started through
-  `lac run` is not part of the session. What it does to the game is then
-  reported as access from outside, and connections to it are not reported.
+  `lac run` is not part of the session. `lac run` waits up to four seconds
+  for this user's Wine servers to exit, which a server left over from the
+  last launch does three seconds after its last client. One that stays is
+  reported through the game's `connect_out` to it, and what it does to the
+  game as access from outside.
 - The SELinux module has not been used where SELinux refuses things; see
   [installing.md](installing.md#selinux).
 - There is no distribution package. One would need the Odin compiler to be
