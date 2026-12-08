@@ -8,7 +8,9 @@
 #   roots.der           the trust anchors, DER certificates one after another
 #   intermediates.der   the authorities between them and the EK certificates
 #   MANIFEST            one line per certificate: its SHA-256, which file it
-#                       is in, its maker, where it came from, and its subject
+#                       is in, its maker, where it came from, and its subject;
+#                       then the intermediates that do not chain to a root
+#                       here and the certificates left out, each with why
 #
 # The source is the collection Microsoft publishes for Windows
 # (TrustedTpm.cab), which has each maker's roots and intermediates in a
@@ -17,7 +19,10 @@
 # are certificates Microsoft issues for Windows to keep, which no TPM holds,
 # and lacd only hands on what the TPM holds.
 #
-# Needs curl, cabextract and openssl. Run it, look at what changed in
+# A certificate openssl cannot read is left out, which is the case for
+# those that are not strict DER: lac-verify does not read them either.
+#
+# Needs curl, cabextract, openssl and odin. Run it, look at what changed in
 # MANIFEST, and commit the result.
 set -euo pipefail
 
@@ -44,15 +49,24 @@ cab_sha256=$(sha256sum "$work/TrustedTpm.cab" | cut -d' ' -f1)
 : >"$work/roots.der"
 : >"$work/intermediates.der"
 : >"$work/manifest"
+: >"$work/left-out"
 declare -A seen
 
 # add <roots|intermediates> <maker> <source> <file>
 add() {
 	local kind=$1 maker=$2 source=$3 file=$4 der digest subject
 	der=$work/one.der
+	# PEM with carriage returns alone between lines, as some makers' are,
+	# is read as PEM with ordinary line ends.
 	if ! openssl x509 -in "$file" -inform DER -outform DER -out "$der" 2>/dev/null &&
-		! openssl x509 -in "$file" -inform PEM -outform DER -out "$der" 2>/dev/null; then
-		echo "update-ek-roots: not a certificate openssl can read, left out: $source" >&2
+		! openssl x509 -in "$file" -inform PEM -outform DER -out "$der" 2>/dev/null &&
+		! tr '\r' '\n' <"$file" | openssl x509 -inform PEM -outform DER -out "$der" 2>/dev/null; then
+		local reason=not-a-certificate
+		if openssl asn1parse -inform DER -in "$file" >/dev/null 2>&1; then
+			reason=not-strict-der
+		fi
+		echo "update-ek-roots: left out, $reason: $source" >&2
+		printf 'left-out %s %s %s\n' "$maker" "$reason" "$source" >>"$work/left-out"
 		return
 	fi
 	digest=$(sha256sum "$der" | cut -d' ' -f1)
@@ -80,10 +94,26 @@ done
 
 mkdir -p "$out"
 cp "$work/roots.der" "$work/intermediates.der" "$out/"
+# Which intermediates do not chain is worked out by lac-verify's own code,
+# built with the new bundle in it.
+odin build tools/ekroots-unchained -out:"$work/ekroots-unchained"
+"$work/ekroots-unchained" >"$work/unchained"
 {
 	echo "# The certificates in roots.der and intermediates.der; see tools/update-ek-roots."
 	echo "# TrustedTpm.cab of $cab_version, SHA-256 $cab_sha256"
 	echo "# <SHA-256 of the certificate> <file> <maker> <source> <subject>"
 	sort -k2,2 -k3,3 -k4,4 "$work/manifest"
+	echo "#"
+	echo "# Intermediates that do not chain to a root here, checked as of their own"
+	echo "# start of validity as an EK certificate's chain is (ekroots/unchained.odin"
+	echo "# says what each reason means):"
+	echo "# unchained <SHA-256 of the certificate> <reason> <subject>"
+	sort -k3,3 -k4 "$work/unchained"
+	echo "#"
+	echo "# Certificates in the collection that are left out: not strict DER, which"
+	echo "# lac-verify does not read, or not a certificate at all:"
+	echo "# left-out <maker> <reason> <source>"
+	sort "$work/left-out"
 } >"$out/MANIFEST"
-echo "update-ek-roots: $(grep -c ' roots ' "$out/MANIFEST") roots, $(grep -c ' intermediates ' "$out/MANIFEST") intermediates"
+echo "update-ek-roots: $(grep -c ' roots ' "$out/MANIFEST") roots, $(grep -c ' intermediates ' "$out/MANIFEST") intermediates," \
+	"$(grep -c '^unchained ' "$out/MANIFEST") of them not chaining, $(grep -c '^left-out ' "$out/MANIFEST") left out"

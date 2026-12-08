@@ -49,12 +49,16 @@
 - The EK certificate identifies the machine's TPM, and so the machine, to
   every receiver of an attestation, the same way every time.
 - Whether an EK certificate was revoked is not checked.
-- Some makers' chains cannot be checked, and such a TPM fails with
-  `unsupported signature algorithm`: certificates signed with SHA-1 (older
-  Infineon and Nuvoton ones) or with P-521 keys (some Infineon, NationZ and
-  Nuvoton ones). Seven of the collection's certificates are not strict DER,
-  and are left out of the roots. Of its 334 intermediate authorities, 260
-  chain to a root LAC knows.
+- Chains with certificates signed with SHA-1 (among the bundled authorities,
+  older Infineon ones) verify, and say `"weak":"sha1"`; those with P-521 keys
+  (roots of Infineon, NationZ, Nuvoton, Qualcomm and STMicro) verify too.
+  Six of the collection's certificates (STMicro intermediates) are not strict
+  DER, and are left out of the roots. Of its 335 intermediate authorities,
+  328 chain to a root LAC knows; `ekroots/MANIFEST` lists the other seven and
+  why. Four name their STMicro root in other string types than the root's
+  own certificate does, and names are matched byte for byte; three start
+  before their issuer does, so an EK certificate below them chains only if it
+  was issued after the issuer's start.
 - The roots are as of the last `tools/update-ek-roots`; a maker's new
   authority is unknown until then.
 - lac-verify checks one reply at a time and keeps nothing; remembering keys

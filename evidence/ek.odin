@@ -219,6 +219,9 @@ Ek_Check :: struct {
 	issuer:       string,
 	// The root the chain ends at, if it verified.
 	root:         string,
+	// "sha1" if the chain verified only by accepting a signature made with
+	// SHA-1, which is broken for collisions; "" if it relied on nothing weak.
+	weak:         string,
 	not_before:   string,
 	not_after:    string,
 	// The EK's public area, in hex.
@@ -308,27 +311,36 @@ check_one :: proc(key: Ek, der: []u8, store: ^Trust_Store, intermediates: []^x50
 		return
 	}
 
-	verified, err := x509.verify_chain(
+	verified, weak, err := verify_certificate_chain(
 		leaf,
-		{roots = store.roots[:], intermediates = intermediates, current_time = leaf.not_before},
+		store.roots[:],
+		intermediates,
+		leaf.not_before,
 		context.temp_allocator,
 	)
-	#partial switch err {
-	case .None:
+	if err == .None {
 		check.verified = true
 		check.root = name_string(verified[len(verified) - 1].raw_subject)
-	case .Unknown_Authority:
-		check.problem = "unknown issuer"
-	case .Unsupported_Algorithm:
-		check.problem = "unsupported signature algorithm"
-	case .Signature_Invalid:
-		check.problem = "bad signature"
-	case .Unhandled_Critical_Extension:
-		check.problem = "unhandled critical extension"
-	case:
-		check.problem = strings.to_lower(fmt.tprint(err))
+		check.weak = weak
+	} else {
+		check.problem = chain_problem(err)
 	}
 	return
+}
+
+// What a chain that did not verify is reported as.
+chain_problem :: proc(err: x509.Error) -> string {
+	#partial switch err {
+	case .Unknown_Authority:
+		return "unknown issuer"
+	case .Unsupported_Algorithm:
+		return "unsupported signature algorithm"
+	case .Signature_Invalid:
+		return "bad signature"
+	case .Unhandled_Critical_Extension:
+		return "unhandled critical extension"
+	}
+	return strings.to_lower(fmt.tprint(err))
 }
 
 // Whether the certificate is for the key whose public area is `public`.
@@ -459,6 +471,7 @@ write_ek_check :: proc(b: ^strings.Builder, check: Ek_Check) {
 		{"version", check.version},
 		{"issuer", check.issuer},
 		{"root", check.root},
+		{"weak", check.weak},
 		{"not_before", check.not_before},
 		{"not_after", check.not_after},
 		{"public", check.public},
