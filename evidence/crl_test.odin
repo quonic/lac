@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package evidence
+
+import "core:slice"
+import "core:strings"
+import "core:testing"
+import "core:time"
+
+// From testdata/crls/generate.
+@(private = "file")
+File :: enum {
+	RSA_Root,
+	P521_Root,
+	CRL_CA,
+	No_CRLSign_CA,
+	EK_Signed_RSA,
+	EK_Below_CRL_CA,
+	EK_Below_No_CRLSign_CA,
+	EK_Signed_P521,
+	Root_Empty,
+	Root_Empty_PEM,
+	Root_Revokes_EK,
+	Root_Revokes_CA,
+	Root_Expired,
+	Root_Expired_Revokes_EK,
+	Root_Critical,
+	Root_SHA1_Empty,
+	Root_SHA1_Revokes_EK,
+	CA_Empty,
+	CA_Revokes_EK,
+	CA_Revokes_Serial_30,
+	No_CRLSign_CA_Empty,
+	No_CRLSign_CA_Revokes_Serial_32,
+	P521_Root_Empty,
+	P521_Root_Revokes_EK,
+}
+
+@(private = "file")
+FILES := [File][]u8 {
+	.RSA_Root                = #load("testdata/crls/rsa-root.der"),
+	.P521_Root               = #load("testdata/crls/p521-root.der"),
+	.CRL_CA                  = #load("testdata/crls/crl-ca.der"),
+	.No_CRLSign_CA           = #load("testdata/crls/no-crlsign-ca.der"),
+	.EK_Signed_RSA           = #load("testdata/crls/ek-signed-rsa.der"),
+	.EK_Below_CRL_CA         = #load("testdata/crls/ek-below-crl-ca.der"),
+	.EK_Below_No_CRLSign_CA  = #load("testdata/crls/ek-below-no-crlsign-ca.der"),
+	.EK_Signed_P521          = #load("testdata/crls/ek-signed-p521.der"),
+	.Root_Empty              = #load("testdata/crls/root-empty.crl"),
+	.Root_Empty_PEM          = #load("testdata/crls/root-empty.crl.pem"),
+	.Root_Revokes_EK         = #load("testdata/crls/root-revokes-ek.crl"),
+	.Root_Revokes_CA         = #load("testdata/crls/root-revokes-ca.crl"),
+	.Root_Expired            = #load("testdata/crls/root-expired.crl"),
+	.Root_Expired_Revokes_EK = #load("testdata/crls/root-expired-revokes-ek.crl"),
+	.Root_Critical           = #load("testdata/crls/root-critical.crl"),
+	.Root_SHA1_Empty         = #load("testdata/crls/root-sha1-empty.crl"),
+	.Root_SHA1_Revokes_EK    = #load("testdata/crls/root-sha1-revokes-ek.crl"),
+	.CA_Empty                = #load("testdata/crls/ca-empty.crl"),
+	.CA_Revokes_EK           = #load("testdata/crls/ca-revokes-ek.crl"),
+	.CA_Revokes_Serial_30    = #load("testdata/crls/ca-revokes-serial-30.crl"),
+	.No_CRLSign_CA_Empty     = #load("testdata/crls/no-crlsign-ca-empty.crl"),
+	.No_CRLSign_CA_Revokes_Serial_32 = #load("testdata/crls/no-crlsign-ca-revokes-serial-32.crl"),
+	.P521_Root_Empty         = #load("testdata/crls/p521-root-empty.crl"),
+	.P521_Root_Revokes_EK    = #load("testdata/crls/p521-root-revokes-ek.crl"),
+}
+
+// The CRLs are current from June 2025 to 2049; the expired ones were until
+// 2021.
+@(private = "file")
+NOW :: time.Time{1_780_000_000 * 1e9} // May 2026
+
+@(private = "file")
+Case :: struct {
+	ek:            File,
+	authorities:   []File,
+	crls:          []File,
+	verified:      bool,
+	revocation:    string,
+	weak:          string,
+}
+
+@(private = "file")
+run :: proc(t: ^testing.T, c: Case, now := NOW, loc := #caller_location) -> Ek_Check {
+	store: Trust_Store
+	for authority, i in c.authorities {
+		trust_store_add(&store, FILES[authority], i == 0)
+	}
+	for crl in c.crls {
+		testing.expect(t, trust_store_add_crls(&store, FILES[crl]), loc = loc)
+	}
+	certificate := FILES[c.ek]
+	keys := []Ek{{template = "L-1", public = public_for(certificate), certificate = certificate}}
+	check := check_ek(keys, nil, nil, &store, context.temp_allocator, now)
+	testing.expectf(t, check.verified == c.verified, "%v %v: verified %v, %q", c.ek, c.crls, check.verified, check.problem, loc = loc)
+	testing.expectf(t, check.revocation == c.revocation, "%v %v: revocation %q", c.ek, c.crls, check.revocation, loc = loc)
+	testing.expectf(t, check.weak == c.weak, "%v %v: weak %q", c.ek, c.crls, check.weak, loc = loc)
+	if c.revocation == "revoked" {
+		testing.expect_value(t, check.problem, "revoked", loc = loc)
+	} else {
+		testing.expect_value(t, check.problem, "", loc = loc)
+	}
+	return check
+}
+
+@(test)
+a_revoked_ek_certificate_is_not_verified :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	root := []File{.RSA_Root}
+	run(t, {.EK_Signed_RSA, root, nil, true, "unknown", ""})
+	run(t, {.EK_Signed_RSA, root, {.Root_Empty}, true, "good", ""})
+	run(t, {.EK_Signed_RSA, root, {.Root_Empty_PEM}, true, "good", ""})
+	check := run(t, {.EK_Signed_RSA, root, {.Root_Revokes_EK}, false, "revoked", ""})
+	// One list that revokes it is enough, whatever the others say.
+	run(t, {.EK_Signed_RSA, root, {.Root_Empty, .Root_Revokes_EK}, false, "revoked", ""})
+
+	b := strings.builder_make(context.temp_allocator)
+	write_ek_check(&b, check)
+	verdict := strings.to_string(b)
+	testing.expect(t, strings.has_prefix(verdict, `"ek":{"verified":false,"problem":"revoked",`))
+	testing.expect(t, strings.contains(verdict, `"root":"CN=LAC test rsa-root","revocation":"revoked"`))
+}
+
+@(test)
+an_ek_certificate_below_a_revoked_authority_is_not_verified :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	chain := []File{.RSA_Root, .CRL_CA}
+	// The authority between has to be covered as well.
+	run(t, {.EK_Below_CRL_CA, chain, {.Root_Empty}, true, "unknown", ""})
+	run(t, {.EK_Below_CRL_CA, chain, {.CA_Empty}, true, "unknown", ""})
+	run(t, {.EK_Below_CRL_CA, chain, {.Root_Empty, .CA_Empty}, true, "good", ""})
+	run(t, {.EK_Below_CRL_CA, chain, {.Root_Revokes_CA, .CA_Empty}, false, "revoked", ""})
+	run(t, {.EK_Below_CRL_CA, chain, {.Root_Revokes_CA}, false, "revoked", ""})
+	run(t, {.EK_Below_CRL_CA, chain, {.Root_Empty, .CA_Revokes_EK}, false, "revoked", ""})
+}
+
+@(test)
+a_missing_or_expired_crl_is_unknown :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	root := []File{.RSA_Root}
+	run(t, {.EK_Signed_RSA, root, {.Root_Expired}, true, "unknown", ""})
+	// Not yet current, and no longer.
+	run(t, {.EK_Signed_RSA, root, {.Root_Empty}, true, "unknown", ""}, time.Time{1_735_689_600 * 1e9}) // 2025-01-01
+	run(t, {.EK_Signed_RSA, root, {.Root_Empty}, true, "unknown", ""}, time.Time{2_524_608_000 * 1e9}) // 2050-01-01
+	// A revocation in an old list still counts.
+	run(t, {.EK_Signed_RSA, root, {.Root_Expired_Revokes_EK}, false, "revoked", ""})
+}
+
+@(test)
+a_crl_that_cannot_be_trusted_is_ignored :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	root := []File{.RSA_Root}
+
+	// A bad signature.
+	store: Trust_Store
+	trust_store_add(&store, FILES[.RSA_Root], true)
+	bad := slice.clone(FILES[.Root_Revokes_EK], context.temp_allocator)
+	bad[len(bad) - 1] ~= 0x01
+	testing.expect(t, trust_store_add_crls(&store, bad))
+	certificate := FILES[.EK_Signed_RSA]
+	keys := []Ek{{template = "L-1", public = public_for(certificate), certificate = certificate}}
+	check := check_ek(keys, nil, nil, &store, context.temp_allocator, NOW)
+	testing.expect(t, check.verified)
+	testing.expect_value(t, check.revocation, "unknown")
+
+	// A critical extension that is not understood.
+	run(t, {.EK_Signed_RSA, root, {.Root_Critical}, true, "unknown", ""})
+	// Another authority listing the same serial number.
+	run(t, {.EK_Signed_RSA, {.RSA_Root, .CRL_CA}, {.Root_Empty, .CA_Revokes_Serial_30}, true, "good", ""})
+	// A list in another authority's name, signed with the issuer's key.
+	run(t, {.EK_Below_CRL_CA, {.RSA_Root, .CRL_CA}, {.Root_Empty, .CA_Empty, .No_CRLSign_CA_Revokes_Serial_32}, true, "good", ""})
+	// An authority that may not sign CRLs.
+	run(t, {.EK_Below_No_CRLSign_CA, {.RSA_Root, .No_CRLSign_CA}, {.Root_Empty, .No_CRLSign_CA_Empty}, true, "unknown", ""})
+	// The P-521 root's list for an RSA root's certificate.
+	run(t, {.EK_Signed_RSA, root, {.P521_Root_Empty}, true, "unknown", ""})
+}
+
+@(test)
+crls_signed_with_sha1_or_on_p521_are_checked :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	root := []File{.RSA_Root}
+	run(t, {.EK_Signed_RSA, root, {.Root_SHA1_Empty}, true, "good", "sha1"})
+	run(t, {.EK_Signed_RSA, root, {.Root_SHA1_Revokes_EK}, false, "revoked", "sha1"})
+	run(t, {.EK_Signed_P521, {.P521_Root}, {.P521_Root_Empty}, true, "good", ""})
+	run(t, {.EK_Signed_P521, {.P521_Root}, {.P521_Root_Revokes_EK}, false, "revoked", ""})
+}
+
+@(test)
+crls_are_read :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	crl, ok := parse_crl(FILES[.Root_Revokes_EK])
+	testing.expect(t, ok)
+	testing.expect_value(t, len(crl.revoked), 1)
+	testing.expect(t, !crl.unhandled_critical)
+	testing.expect(t, crl.next_update != {})
+
+	critical, critical_ok := parse_crl(FILES[.Root_Critical])
+	testing.expect(t, critical_ok && critical.unhandled_critical)
+
+	// Two one after another, and things that are not CRLs.
+	store: Trust_Store
+	both := make([dynamic]u8, context.temp_allocator)
+	append(&both, ..FILES[.Root_Empty])
+	append(&both, ..FILES[.CA_Empty])
+	testing.expect(t, trust_store_add_crls(&store, both[:]))
+	testing.expect_value(t, len(store.crls), 2)
+	testing.expect(t, !trust_store_add_crls(&store, FILES[.RSA_Root]))
+	testing.expect(t, !trust_store_add_crls(&store, transmute([]u8)string("not a CRL")))
+	testing.expect(t, !trust_store_add_crls(&store, FILES[.Root_Empty][:len(FILES[.Root_Empty]) - 1]))
+	pem_certificate := transmute([]u8)string("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n")
+	testing.expect(t, !trust_store_add_crls(&store, pem_certificate))
+}

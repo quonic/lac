@@ -555,6 +555,48 @@ if [ -e /dev/tpmrm0 ]; then
 		echo "skipped - the EK certificate (the TPM has none; install swtpm_setup)"
 	fi
 
+	# --- Whether the EK certificate was revoked ---
+	# An authority made here issues a certificate for lacd's RSA EK, as a
+	# maker would, and a revocation list that revokes nothing, then one that
+	# revokes it.
+	if command -v tpm2_createek >/dev/null; then
+		crl=$work/crl
+		mkdir -p "$crl/roots" "$crl/lists"
+		openssl req -new -x509 -newkey rsa:2048 -nodes -keyout "$crl/ca.key" -subj "/CN=LAC test EK authority" \
+			-days 3650 -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" \
+			-out "$crl/roots/ca.pem" 2>/dev/null || not_ok "fixture: openssl req"
+		tpm2_createek -c "$work/ek.ctx" -G rsa -u "$crl/ek.pem" -f pem >/dev/null 2>&1 ||
+			not_ok "fixture: tpm2_createek -G rsa"
+		tpm2_flushcontext -t >/dev/null 2>&1
+		openssl x509 -new -force_pubkey "$crl/ek.pem" -subj "/CN=LAC test EK" -CA "$crl/roots/ca.pem" \
+			-CAkey "$crl/ca.key" -set_serial 2 -days 3650 -outform DER -out "$crl/ek.der" 2>/dev/null ||
+			not_ok "fixture: openssl x509 -new"
+		printf '[ca]\ndefault_ca = test\n[test]\ndatabase = %s\ndefault_md = sha256\ndefault_crl_days = 30\n' \
+			"$crl/index.txt" >"$crl/ca.cnf"
+		make_crl() { # make_crl <file> [<revoked serial in hex>]
+			: >"$crl/index.txt"
+			[ -n "${2:-}" ] && printf 'R\t491231235959Z\t250101000000Z\t%s\tunknown\t/CN=LAC test EK\n' "$2" >"$crl/index.txt"
+			openssl ca -batch -gencrl -config "$crl/ca.cnf" -cert "$crl/roots/ca.pem" -keyfile "$crl/ca.key" \
+				-out "$1" 2>/dev/null || not_ok "fixture: openssl ca -gencrl"
+		}
+		make_crl "$crl/none.crl"
+		make_crl "$crl/lists/revoked.crl" 02
+		attested_ek() { attested --nonce "$nonce" --key "$key" --ek-roots "$crl/roots" --ek-cert "$crl/ek.der" "$@" <"$work/attestation"; }
+		check "without revocation lists, the EK certificate verifies, its revocation unknown" \
+			eval 'attested_ek && grep -q "\"ek\":{\"verified\":true,.*\"revocation\":\"unknown\"" "$work/verdict"'
+		grep -o '"ek":{[^}]*}' "$work/verdict" | cut -c1-300
+		check "with a list from its authority that does not revoke it, it is good" \
+			eval 'attested_ek --crl "$crl/none.crl" && grep -q "\"ek\":{\"verified\":true,.*\"revocation\":\"good\"" "$work/verdict"'
+		check "with one that revokes it, it is not verified, and the attestation stays valid" \
+			eval 'attested_ek --crl "$crl/lists" &&
+				grep -q "\"ek\":{\"verified\":false,\"problem\":\"revoked\",.*\"revocation\":\"revoked\"" "$work/verdict"'
+		grep -o '"ek":{[^}]*}' "$work/verdict" | cut -c1-300
+		check "lac-verify refuses a revocation list it cannot read" \
+			eval '! attested_ek --crl "$crl/ek.pem" 2>/dev/null'
+	else
+		echo "skipped - revocation of the EK certificate (install tpm2-tools)"
+	fi
+
 	# --- The TPM's signing key, shown to be in the TPM the EK is ---
 	ek_public() {
 		sed -n "s/.*\"template\":\"$1\",\"nv_index\":\"[0-9a-f]*\",\"public\":\"\([0-9a-f]*\)\".*/\1/p" "$work/attestation"
