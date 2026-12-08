@@ -21,8 +21,9 @@
 #
 # The cab's Authenticode signature is checked with osslsigncode, against
 # Microsoft's code-signing root kept in tools/microsoft-root-ca-2011.pem,
-# where osslsigncode is installed; MANIFEST says whether it was. With
-# LAC_REQUIRE_SIGNATURE=1 the script stops instead if it cannot check it.
+# where osslsigncode is installed; MANIFEST says whether it was, and the
+# tests of ekroots, which make runs, fail on a MANIFEST that says it was not.
+# With LAC_REQUIRE_SIGNATURE=1 the script stops instead if it cannot check it.
 # AMD's roots are pinned here by their SHA-256: a new one is a change to this
 # script, made after looking at it.
 #

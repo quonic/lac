@@ -33,7 +33,11 @@ jobs:
         run: |
           dnf install -y --setopt=install_weak_deps=False \
             git curl cabextract openssl osslsigncode clang nodejs python3
-      - uses: https://code.forgejo.org/actions/checkout@v4
+      # actions/checkout v4.4.0, pinned by its commit: a tag can be moved by
+      # whoever owns it, and this job's token can push. It leaves the token
+      # in .git/config as an extra header for the server (persist-credentials
+      # is on by default), which is what the last step pushes with.
+      - uses: https://code.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0
       - name: Install Odin
@@ -69,11 +73,15 @@ jobs:
           git add ekroots
           git commit -q -m "Refresh the bundled EK roots from TrustedTpm.cab of $version" \
             -m "Made by .forgejo/workflows/update-ek-roots.yml; look at what changed in ekroots/MANIFEST before merging."
-          git push -q "https://x-access-token:${TOKEN}@${SERVER#https://}/${REPOSITORY}.git" "$branch"
+          # The token stays off every command line, where other processes
+          # could read it: the push uses the header actions/checkout left in
+          # .git/config for origin, and curl reads its header from stdin.
+          git push -q origin "$branch"
           body=$(printf '%s\n\n```\n%s\n```\n' \
             "tools/update-ek-roots found changes. Every change here changes what receivers trust: look at the MANIFEST diff before merging." \
             "$(git diff --stat HEAD~1 -- ekroots)")
-          curl -fsS -X POST -H "Authorization: token ${TOKEN}" -H "Content-Type: application/json" \
-            "${SERVER}/api/v1/repos/${REPOSITORY}/pulls" \
-            --data "$(python3 -c 'import json,sys; print(json.dumps({"head": sys.argv[1], "base": sys.argv[2], "title": sys.argv[3], "body": sys.argv[4]}))' \
-              "$branch" "$BASE" "Refresh the bundled EK roots from TrustedTpm.cab of $version" "$body")"
+          printf 'Authorization: token %s\n' "$TOKEN" |
+            curl -fsS -X POST -H @- -H "Content-Type: application/json" \
+              "${SERVER}/api/v1/repos/${REPOSITORY}/pulls" \
+              --data "$(python3 -c 'import json,sys; print(json.dumps({"head": sys.argv[1], "base": sys.argv[2], "title": sys.argv[3], "body": sys.argv[4]}))' \
+                "$branch" "$BASE" "Refresh the bundled EK roots from TrustedTpm.cab of $version" "$body")"

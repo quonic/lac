@@ -41,6 +41,21 @@ the_bundle_says_how_old_it_is :: proc(t: ^testing.T) {
 	}
 }
 
+// tools/update-ek-roots goes on without checking the cab's signature where
+// osslsigncode is not installed, and says so on MANIFEST's third line. A
+// bundle made that way would have every receiver trust authorities nobody
+// checked came from Microsoft, so it fails here, and with it `make`, rather
+// than relying on whoever refreshed it to read that line.
+@(test)
+the_bundle_was_made_from_a_checked_cab :: proc(t: ^testing.T) {
+	CHECKED :: "# Its signature: checked with osslsigncode against tools/microsoft-root-ca-2011.pem"
+	text := MANIFEST
+	_, _ = strings.split_lines_iterator(&text)
+	_, _ = strings.split_lines_iterator(&text)
+	line, _ := strings.split_lines_iterator(&text)
+	testing.expectf(t, line == CHECKED, "MANIFEST's third line is %q; run tools/update-ek-roots again with osslsigncode installed", line)
+}
+
 @(test)
 every_bundled_certificate_is_read :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
