@@ -35,6 +35,8 @@ BuildRequires:  gcc
 BuildRequires:  clang
 BuildRequires:  llvm
 BuildRequires:  llvm-devel
+# Odin assembles the static client's entry point with it.
+BuildRequires:  nasm
 BuildRequires:  bpftool
 BuildRequires:  libbpf-devel
 BuildRequires:  checkpolicy
@@ -78,8 +80,10 @@ A domain of its own for lacd, lacd_t, and a label for its socket.
 %setup -q -T -D -a 1 -n lac-%{version}
 
 %build
+# Odin is only used to build LAC and is not shipped. build_odin.sh wants
+# clang++, and Fedora's C++ flags, exported by %%build, break it under g++.
 pushd Odin-%{odin_version}
-./build_odin.sh release
+env -u CFLAGS -u CXXFLAGS -u LDFLAGS CC=clang CXX=clang++ ./build_odin.sh release
 popd
 %make_build build %{lac_make}
 make selinux

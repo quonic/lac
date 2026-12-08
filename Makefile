@@ -21,10 +21,14 @@ LIBBPF_INCLUDEDIR ?= $(or $(shell pkg-config --variable=includedir libbpf 2>/dev
 LIBBPF_LIBDIR     ?=
 LIBBPF_DEP        :=
 LACD_FLAGS        := -define:LAC_SYSTEM_LIBBPF=true $(if $(LIBBPF_LIBDIR),-extra-linker-flags:"-L$(LIBBPF_LIBDIR)")
+# libbpf before 1.7 declares bpf_d_path() as taking a path that is not
+# const, while the kernel's file->f_path is: a warning there, not an error.
+BPF_CFLAGS        := -Wno-error=incompatible-pointer-types-discards-qualifiers
 else ifeq ($(LIBBPF),bundled)
 LIBBPF_INCLUDEDIR := $(LIBBPF_OUT)
 LIBBPF_DEP        := $(LIBBPF_A)
 LACD_FLAGS        :=
+BPF_CFLAGS        :=
 else
 $(error LIBBPF must be "bundled" or "system")
 endif
@@ -79,7 +83,7 @@ $(BUILD)/vmlinux.h:
 # vmlinux.h reproduces that; without the flag those members are dropped.
 $(BUILD)/lac.bpf.o: bpf/lac.bpf.c bpf/lac_event.h $(BUILD)/vmlinux.h $(LIBBPF_DEP)
 	$(CLANG) -g -O2 -Wall -Werror -target bpf -mcpu=v3 -D__TARGET_ARCH_$(BPF_ARCH) \
-		-fms-extensions -Wno-microsoft-anon-tag \
+		-fms-extensions -Wno-microsoft-anon-tag $(BPF_CFLAGS) \
 		-I$(BUILD) -I$(LIBBPF_INCLUDEDIR) -Ibpf -c $< -o $(BUILD)/lac.bpf.unlinked.o
 	$(BPFTOOL) gen object $@ $(BUILD)/lac.bpf.unlinked.o
 
