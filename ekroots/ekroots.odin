@@ -41,3 +41,32 @@ from_directory :: proc(directory: string) -> (store: evidence.Trust_Store, probl
 	}
 	return
 }
+
+// Adds to `store` the revocation lists in the file at `path`, or in the
+// files of the directory at `path`, DER or PEM.
+add_crls :: proc(store: ^evidence.Trust_Store, path: string) -> (problem: string) {
+	files := []string{path}
+	if os.is_directory(path) {
+		entries, err := os.read_all_directory_by_path(path, context.allocator)
+		if err != nil {
+			return strings.concatenate({"cannot read ", path})
+		}
+		list := make([dynamic]string)
+		for entry in entries {
+			if entry.type == .Regular {
+				append(&list, entry.fullpath)
+			}
+		}
+		files = list[:]
+	}
+	for file in files {
+		data, err := os.read_entire_file(file, context.allocator)
+		if err != nil {
+			return strings.concatenate({"cannot read ", file})
+		}
+		if !evidence.trust_store_add_crls(store, data) {
+			return strings.concatenate({"not a revocation list lac-verify can read: ", file})
+		}
+	}
+	return
+}

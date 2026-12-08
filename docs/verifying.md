@@ -139,24 +139,25 @@ attestation. lac-verify checks that a certificate is for one of those keys
 and chains to a TPM maker's root:
 
 ```sh
-lac-verify attest … [--ek-roots <directory>] [--ek-cert <file>] < attestation
+lac-verify attest … [--ek-roots <directory>] [--ek-cert <file>] [--crl <file or directory>] < attestation
 ```
 
 ```json
 "ek":{"verified":true,"template":"L-1","certificate":"x509:9f2c…","manufacturer":"id:49465800","model":"…","version":"…",
       "issuer":"CN=Infineon OPTIGA(TM) RSA Manufacturing CA …","root":"CN=Infineon OPTIGA(TM) RSA Root CA,…",
-      "not_before":"…","not_after":"…","public":"0001000b…"}
+      "revocation":"good","not_before":"…","not_after":"…","public":"0001000b…"}
 ```
 
 | Field | Meaning |
 |---|---|
-| `verified` | The certificate is for the TPM's EK and chains to a known root |
-| `problem` | Why not: `no endorsement key`, `no certificate`, `certificate not readable`, `malformed endorsement key`, `key does not match`, `unknown issuer`, `unsupported signature algorithm`, `bad signature`, `unhandled critical extension` |
+| `verified` | The certificate is for the TPM's EK, chains to a known root, and is not revoked |
+| `problem` | Why not: `no endorsement key`, `no certificate`, `certificate not readable`, `malformed endorsement key`, `key does not match`, `unknown issuer`, `unsupported signature algorithm`, `bad signature`, `unhandled critical extension`, `revoked` |
 | `template` | Which TCG template the key was made from: `L-1` (RSA 2048), `L-2` (ECC P-256), `H-3` (ECC P-384) |
 | `certificate` | `x509:` and the SHA-256 of the certificate |
 | `manufacturer`, `model`, `version` | What the certificate says the TPM is, as the TCG's attributes write it |
 | `issuer`, `root` | The authority that issued the certificate, and the root it chains to |
-| `weak` | `sha1` if the chain verified only by accepting a signature made with SHA-1; absent otherwise |
+| `weak` | `sha1` if the chain verified only by accepting a signature made with SHA-1, or a revocation list signed with SHA-1 was relied on; absent otherwise |
+| `revocation` | Where the chain verified: `revoked`, `good` or `unknown`; see below |
 | `not_before`, `not_after` | The certificate's validity |
 | `public` | The EK's public area, as the TPM gives it |
 
@@ -174,6 +175,33 @@ only because a SHA-1 signature was accepted says `"weak":"sha1"`: SHA-1 is
 broken for collisions, though forging such a certificate would have taken a
 collision against the maker's authority at the time it signed. A receiver
 that does not want that can refuse it. P-521 is not weak and is not flagged.
+
+Makers withdraw EK certificates, and the authorities below their roots, in
+certificate revocation lists (CRLs), which they publish at the addresses in
+their certificates. lac-verify fetches nothing, so the receiver fetches them
+and passes them with `--crl`: a file of CRLs, DER one after another or PEM,
+or a directory of such files. lac-verify then looks up every certificate of
+the chain but the root:
+
+- `revoked`: a CRL lists one of them. `verified` is then false and `problem`
+  `revoked`. A revocation counts whatever its date and however old the CRL
+  is: the maker has withdrawn what the certificate said.
+- `good`: each of them is valid now, and for each, a CRL from its issuer is
+  current (its `thisUpdate` has passed and its `nextUpdate` has not) and does
+  not list it. A certificate that has expired is never `good`, since
+  authorities drop expired certificates from their CRLs; nor is a CRL with
+  no planned next update (`nextUpdate` 99991231235959Z) current.
+- `unknown`: otherwise, as always without `--crl`. `verified` is not changed.
+
+A CRL counts only if its signature checks with the key of the certificate's
+issuer, whose certificate, if it says what its key may be used for, allows
+signing CRLs, and if it names that issuer as the certificate does. A CRL with
+a critical extension lac-verify does not know is not used: that rules out
+delta CRLs, indirect CRLs and CRLs that cover only part of what an
+authority issued. If such a CRL is signed by the issuer and lists the
+certificate, the answer is `unknown`, not `good` (and not `revoked`, since a
+delta CRL can list a certificate to take it off the list). How fresh the answer is depends on how fresh the CRLs
+are, which is the receiver's to keep.
 
 The roots are those of the TPM makers in the collection Microsoft publishes
 for Windows (`TrustedTpm.cab`), plus AMD's, built into lac-verify from

@@ -86,7 +86,12 @@
   flaws that let their keys be taken out of them.
 - The EK certificate identifies the machine's TPM, and so the machine, to
   every receiver of an attestation, the same way every time.
-- Whether an EK certificate was revoked is not checked.
+- Whether an EK certificate, or an authority above it, was revoked is
+  checked only against the revocation lists the receiver passes with
+  `--crl`, and is as fresh as they are; without them it is `unknown`. Delta
+  CRLs, indirect CRLs and CRLs that cover only part of an authority's
+  certificates are not used, nor is a CRL signed by any key but the issuer's
+  own.
 - Chains with certificates signed with SHA-1 (among the bundled authorities,
   older Infineon ones) verify, and say `"weak":"sha1"`; those with P-521 keys
   (roots of Infineon, NationZ, Nuvoton, Qualcomm and STMicro) verify too.

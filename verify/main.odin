@@ -10,7 +10,7 @@ package main
 //   lac-verify report --nonce N [--after A] [--key K] [--chain C]
 //                     [--require R,...] < report
 //   lac-verify attest --nonce N --key K [--ak A] [--event-log F]
-//                     [--ek-roots D] [--ek-cert C] < attestation
+//                     [--ek-roots D] [--ek-cert C] [--crl L] < attestation
 //   lac-verify challenge --ak A --ek E
 //   lac-verify activation --answer S < reply
 //
@@ -34,8 +34,10 @@ package main
 // The makers' authorities it checks against are built in (ekroots/);
 // --ek-roots names a directory of certificates to use instead, DER or PEM,
 // those that issued themselves as roots. --ek-cert names a file with the EK
-// certificate, for a TPM that does not hold its own. Either way, the
-// attestation stays valid if the check fails.
+// certificate, for a TPM that does not hold its own. --crl names a file of
+// certificate revocation lists, or a directory of them, DER or PEM, from the
+// makers' authorities; without it, whether the certificate was revoked is
+// "unknown". Either way, the attestation stays valid if the check fails.
 //
 // A verified EK says that a TPM maker made a TPM with that key, not that it
 // is the TPM whose key (the AK) signed the attestation. "challenge" makes a
@@ -132,6 +134,7 @@ main :: proc() {
 		log_path, has_log := take_option(&options, "event-log")
 		roots_path, has_roots := take_option(&options, "ek-roots")
 		cert_path, has_cert := take_option(&options, "ek-cert")
+		crl_path, has_crl := take_option(&options, "crl")
 		if !has_key || len(options) != 0 {
 			usage()
 		}
@@ -146,6 +149,12 @@ main :: proc() {
 			if has_roots {
 				problem: string
 				if store, problem = ekroots.from_directory(roots_path); problem != "" {
+					fmt.eprintfln("lac-verify: %s", problem)
+					os.exit(2)
+				}
+			}
+			if has_crl {
+				if problem := ekroots.add_crls(&store, crl_path); problem != "" {
 					fmt.eprintfln("lac-verify: %s", problem)
 					os.exit(2)
 				}
@@ -330,7 +339,8 @@ usage :: proc() -> ! {
 	fmt.eprintln("usage: lac-verify report --nonce <nonce> [--after <number>] [--key <key>] [--chain <chain>]")
 	fmt.eprintln("                         [--require iommu] < report")
 	fmt.eprintln("       lac-verify attest --nonce <nonce> --key <key> [--ak <tpm key>] [--event-log <file>]")
-	fmt.eprintln("                         [--ek-roots <directory>] [--ek-cert <file>] < attestation")
+	fmt.eprintln("                         [--ek-roots <directory>] [--ek-cert <file>] [--crl <file or directory>]")
+	fmt.eprintln("                         < attestation")
 	fmt.eprintln("       lac-verify challenge --ak <tpm key> --ek <endorsement key>")
 	fmt.eprintln("       lac-verify activation --answer <answer> < reply")
 	os.exit(2)

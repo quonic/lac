@@ -126,6 +126,8 @@ Trust_Store :: struct {
 	intermediates: [dynamic]^x509.Certificate,
 	// Certificates given that could not be read.
 	unreadable:    int,
+	// Revocation lists the receiver gave; see crl.odin.
+	crls:          [dynamic]Crl,
 }
 
 // Adds DER certificates, one after another, to the store. With `sort`,
@@ -220,8 +222,14 @@ Ek_Check :: struct {
 	// The root the chain ends at, if it verified.
 	root:         string,
 	// "sha1" if the chain verified only by accepting a signature made with
-	// SHA-1, which is broken for collisions; "" if it relied on nothing weak.
+	// SHA-1, which is broken for collisions, or a revocation list signed so
+	// was relied on; "" if nothing weak was.
 	weak:         string,
+	// For a chain that verified: "revoked" if a revocation list the receiver
+	// gave withdraws a certificate of it (and then `verified` is false and
+	// `problem` "revoked"), "good" if current lists from every issuer in it
+	// say none is, and "unknown" otherwise. See crl.odin.
+	revocation:   string,
 	not_before:   string,
 	not_after:    string,
 	// The EK's public area, in hex.
@@ -236,9 +244,23 @@ Ek_Check :: struct {
 // A chain is checked as of the EK certificate's own start of validity: an
 // EK certificate is a maker's statement about a key it made, which does not
 // stop being true when an intermediate authority expires, and makers' EK
-// certificates often outlive theirs.
-check_ek :: proc(keys: []Ek, chain: [][]u8, extra: []u8, store: ^Trust_Store, allocator := context.allocator) -> (check: Ek_Check) {
+// certificates often outlive theirs. Whether a revocation list is current is
+// judged as of `now`, the time of the check if zero.
+check_ek :: proc(
+	keys: []Ek,
+	chain: [][]u8,
+	extra: []u8,
+	store: ^Trust_Store,
+	allocator := context.allocator,
+	now := time.Time{},
+) -> (
+	check: Ek_Check,
+) {
 	context.allocator = allocator
+	now := now
+	if now == {} {
+		now = time.now()
+	}
 	if len(keys) == 0 {
 		check.problem = "no endorsement key"
 		return
@@ -273,12 +295,15 @@ check_ek :: proc(keys: []Ek, chain: [][]u8, extra: []u8, store: ^Trust_Store, al
 
 	first: Ek_Check
 	for candidate, i in candidates {
-		result := check_one(candidate.key, candidate.certificate, store, given[:])
+		result := check_one(candidate.key, candidate.certificate, store, given[:], now)
 		if result.verified {
 			return result
 		}
-		// With a fetched certificate, the keys it is not for say little.
-		if i == 0 || (first.problem == "key does not match" && result.problem != "key does not match") {
+		// With a fetched certificate, the keys it is not for say little; a
+		// revoked certificate says the most.
+		if i == 0 ||
+		   (first.problem == "key does not match" && result.problem != "key does not match") ||
+		   (result.problem == "revoked" && first.problem != "revoked") {
 			first = result
 		}
 	}
@@ -286,7 +311,7 @@ check_ek :: proc(keys: []Ek, chain: [][]u8, extra: []u8, store: ^Trust_Store, al
 }
 
 @(private = "file")
-check_one :: proc(key: Ek, der: []u8, store: ^Trust_Store, intermediates: []^x509.Certificate) -> (check: Ek_Check) {
+check_one :: proc(key: Ek, der: []u8, store: ^Trust_Store, intermediates: []^x509.Certificate, now: time.Time) -> (check: Ek_Check) {
 	check.template = key.template
 	check.public = strings.clone(to_hex(key.public))
 	check.certificate = certificate_name(der)
@@ -322,6 +347,15 @@ check_one :: proc(key: Ek, der: []u8, store: ^Trust_Store, intermediates: []^x50
 		check.verified = true
 		check.root = name_string(verified[len(verified) - 1].raw_subject)
 		check.weak = weak
+		crl_weak: string
+		check.revocation, crl_weak = revocation_status(verified, store.crls[:], now)
+		if check.weak == "" {
+			check.weak = crl_weak
+		}
+		if check.revocation == "revoked" {
+			check.verified = false
+			check.problem = "revoked"
+		}
 	} else {
 		check.problem = chain_problem(err)
 	}
@@ -472,6 +506,7 @@ write_ek_check :: proc(b: ^strings.Builder, check: Ek_Check) {
 		{"issuer", check.issuer},
 		{"root", check.root},
 		{"weak", check.weak},
+		{"revocation", check.revocation},
 		{"not_before", check.not_before},
 		{"not_after", check.not_after},
 		{"public", check.public},

@@ -34,7 +34,7 @@ put_be :: proc(b: ^[dynamic]u8, value: u64, size: int) {
 
 // The public area a TPM would give for the key in `der`, as an EK of the
 // template its kind of key has.
-@(private = "file")
+@(private)
 public_for :: proc(der: []u8) -> []u8 {
 	certificate, err := x509.parse(der, context.temp_allocator)
 	assert(err == .None)
