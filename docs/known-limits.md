@@ -2,9 +2,14 @@
 
 - None of this has been tried with a real game under Proton or Wine. What the
   tests run is the Steam Linux Runtime container, with a stand-in for the
-  game inside it, and a stand-in for Wine's server. Steam installed as a
-  Flatpak has not been tried at all; there, `lac` and lacd's socket both
-  have to be made visible to the sandbox first.
+  game inside it, and a stand-in for Wine's server.
+- Under the Steam Flatpak, `lac run %command%` does not cover a game in the
+  Steam Linux Runtime, which includes every game under Proton: the runtime
+  has `flatpak-portal` start the game, outside the session. A native game
+  there can register itself; a Windows game cannot. `lac` and lacd's socket
+  also have to be made visible to the sandbox first, and none of this has
+  been tried with the Steam Flatpak itself. See
+  [game-integration.md](game-integration.md#steam-as-a-flatpak).
 - A `connect` covers unix sockets only, and no other way processes have of
   asking things of each other, such as signals, shared memory, or TCP and
   UDP on the loopback address. A datagram socket counts as a game's only if

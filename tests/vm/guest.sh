@@ -1370,6 +1370,82 @@ else
 	echo "skipped - games in the Steam Linux Runtime (none found)"
 fi
 
+# --- Steam as a Flatpak ---
+
+# A sandbox like the Steam Flatpak's: the machine's /run, /usr/local, home
+# and /tmp are not in it, only a directory of Steam's own, which stands for
+# ~/.var/app/com.valvesoftware.Steam. With --override, lacd's socket is
+# shown read-only at its own path, as "flatpak override
+# --filesystem=/run/lac:ro" has Flatpak do.
+if command -v bwrap >/dev/null; then
+	app=$work/var-app
+	mkdir -p "$app/game"
+	cp "$build/lac" "$app/lac"
+	cp "$build/lac" "$app/game/lac"
+	flatpak_box() { # flatpak_box [--override] <command...>
+		local share=()
+		if [ "$1" = --override ]; then
+			share=(--ro-bind "${socket%/*}" "${socket%/*}")
+			shift
+		fi
+		bwrap --unshare-pid --unshare-ipc --dev-bind / / --proc /proc \
+			--tmpfs /run --tmpfs /usr/local --tmpfs /home --tmpfs /tmp \
+			--bind "$app" "$app" "${share[@]}" --chdir "$app" "$@"
+	}
+
+	flatpak_box "$app/lac" report 0 "$(new_nonce)" >/dev/null 2>"$work/flatpak.err"
+	check "in a Flatpak-like sandbox lacd cannot be reached without the override" \
+		grep -qx "lac: lacd is not running" "$work/flatpak.err"
+
+	nonce=$(new_nonce)
+	flatpak_box --override "$app/lac" run -- sh -c '"$1" report 0 "$2" >"$3/flatpak.report"' \
+		game "$app/lac" "$nonce" "$app" 2>"$work/flatpak.err"
+	"$build/lac-verify" report --nonce "$nonce" <"$app/flatpak.report" >"$work/verdict" 2>/dev/null
+	verified=$?
+	fsession=$(verdict session)
+	check "with it, lac copied where the sandbox sees it runs a game that gets a report that verifies" \
+		[ "$verified" -eq 0 -a -n "$fsession" ]
+	[ -s "$app/flatpak.report" ] || cat "$work/flatpak.err"
+
+	# The Steam Linux Runtime under Flatpak does not start the game itself:
+	# pressure-vessel asks flatpak-portal, a service outside the sandbox, to
+	# start it in a new one, and waits for it. This stands in for the portal,
+	# started outside any session, as flatpak-portal is.
+	mkfifo "$app/portal"
+	(while read -r script <"$app/portal"; do flatpak_box --override sh "$script" & done) &
+	portal=$!
+	through_portal() { # through_portal <script>: as pressure-vessel would
+		flatpak_box --override "$app/lac" run -- sh -c '
+			echo "$1" >"$2/portal"
+			for _ in $(seq 100); do [ -e "$1.done" ] && exit 0; sleep 0.1; done
+			exit 1' pressure-vessel "$1" "$app"
+	}
+
+	nonce=$(new_nonce)
+	cat >"$app/proton.sh" <<-SCRIPT
+		"$app/lac" report 0 $nonce >"$app/proton.report" 2>"$app/proton.err"
+		touch "$app/proton.sh.done"
+	SCRIPT
+	through_portal "$app/proton.sh"
+	check "a game started through flatpak-portal is not in the session lac run made" \
+		grep -qx "lac: not registered" "$app/proton.err"
+
+	nonce=$(new_nonce)
+	cat >"$app/native.sh" <<-SCRIPT
+		"$app/game/lac" run -- sh -c '"$app/game/lac" report 0 $nonce >"$app/native.report"'
+		touch "$app/native.sh.done"
+	SCRIPT
+	through_portal "$app/native.sh"
+	"$build/lac-verify" report --nonce "$nonce" <"$app/native.report" >"$work/verdict" 2>/dev/null
+	verified=$?
+	nsession=$(verdict session)
+	check "a game there that starts itself through its own lac gets a report that verifies" \
+		[ "$verified" -eq 0 -a -n "$nsession" -a "$nsession" != "$fsession" ]
+	kill "$portal" 2>/dev/null
+else
+	echo "skipped - Steam as a Flatpak (bwrap is not installed)"
+fi
+
 # Any local process may register, so lacd bounds how many sessions it keeps.
 crowd=()
 for i in $(seq 40); do
