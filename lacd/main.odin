@@ -14,7 +14,6 @@ import "core:sys/posix"
 import "core:time"
 
 import "../evidence"
-import "../tpm"
 import "crosscheck"
 
 BPF_OBJECT := #load("../build/lac.bpf.o")
@@ -40,7 +39,9 @@ MAX_CLIENTS :: 64
 // What an epoll entry refers to; client slots follow TAG_CLIENT.
 TAG_RING :: 0
 TAG_LISTENER :: 1
-TAG_CLIENT :: 2
+TAG_HASHES :: 2
+TAG_TPM :: 3
+TAG_CLIENT :: 4
 
 Daemon :: struct {
 	started:      time.Tick,
@@ -50,14 +51,20 @@ Daemon :: struct {
 	epoll:        linux.Fd,
 	listener:     linux.Fd,
 	clients:      [MAX_CLIENTS]linux.Fd,
+	// Clients whose request is with a worker; they are not given way.
+	waiting:      [MAX_CLIENTS]bool,
 	next_evicted: int,
 	next_session: u64,
 	// Processes of registered games, by thread-group id.
 	processes:    map[u32]^Process,
 	// Actors already reported.
 	actors:       map[Actor_Id]struct{},
-	digests:      map[File_Version]string,
-	hash_buffer:  []u8,
+	// Digests of files as they were, and what waits for one; see hashing.odin.
+	digests:       map[File_Version]string,
+	hashing:       map[File_Version][dynamic]Digest_Waiter,
+	hashes_queued: int,
+	hash_worker:   Worker(Hash_Job, Hash_Result),
+	hasher:        Hasher,
 	// Kinds of performance event by the number the kernel gave them.
 	pmus:         map[u32]string,
 	// The taint flags and lockdown mode last printed, and when to look again.
@@ -196,12 +203,12 @@ main :: proc() {
 	}
 	watch(&d, linux.Fd(ring_buffer__epoll_fd(d.ring)), TAG_RING)
 	watch(&d, d.listener, TAG_LISTENER)
+	d.hash_worker.run = run_hash_job
+	d.hash_worker.state = &d.hasher
+	worker_start(&d, &d.hash_worker, "lacd-hash", TAG_HASHES)
+	tpm_start(&d)
 
 	d.event_log = read_event_log()
-	// Making the TPM's keys can take seconds on a real TPM, an RSA EK most
-	// of all. Better now, while no game is waiting, than at the first
-	// request for an attestation.
-	tpm.open(&d.tpm.device)
 
 	// The platform record states the taint flags and lockdown mode as they
 	// are now; later changes are printed as kernel_state records.
@@ -244,6 +251,10 @@ main :: proc() {
 				}
 			case TAG_LISTENER:
 				accept_clients(&d)
+			case TAG_HASHES:
+				take_hash_results(&d)
+			case TAG_TPM:
+				take_tpm_replies(&d)
 			case:
 				serve_client(&d, int(tag - TAG_CLIENT))
 			}
@@ -369,10 +380,17 @@ accept_clients :: proc(d: ^Daemon) {
 				break
 			}
 		}
+		for tries := 0; slot < 0 && tries < MAX_CLIENTS; tries += 1 {
+			candidate := d.next_evicted
+			d.next_evicted = (candidate + 1) % MAX_CLIENTS
+			if !d.waiting[candidate] {
+				slot = candidate
+				linux.close(d.clients[slot])
+			}
+		}
 		if slot < 0 {
-			slot = d.next_evicted
-			d.next_evicted = (slot + 1) % MAX_CLIENTS
-			linux.close(d.clients[slot])
+			linux.close(fd)
+			continue
 		}
 
 		d.clients[slot] = fd
@@ -396,21 +414,38 @@ serve_client :: proc(d: ^Daemon, slot: int) {
 		// The slot was handed to a newer connection that has not sent yet.
 		return
 	}
+	reply := ""
 	if errno == .NONE && n > 0 {
-		reply := answer(d, fd, string(request_buf[:n]))
+		reply = answer(d, fd, slot, string(request_buf[:n]))
+		if reply == "" {
+			// A worker answers; until then the connection stays open, and
+			// is not looked at.
+			d.waiting[slot] = true
+			linux.epoll_ctl(d.epoll, .DEL, fd, nil)
+			return
+		}
+	}
+	reply_to_client(d, slot, reply)
+}
+
+// Sends a reply, if there is one, and closes the connection.
+reply_to_client :: proc(d: ^Daemon, slot: int, reply: string) {
+	fd := d.clients[slot]
+	if reply != "" {
 		linux.send(fd, transmute([]u8)reply, {.DONTWAIT, .NOSIGNAL})
 	}
 	linux.close(fd)
 	d.clients[slot] = -1
+	d.waiting[slot] = false
 }
 
 // The longest request: "activate" and a challenge.
 MAX_REQUEST :: 16 + 2 * MAX_CHALLENGE
 
-// The reply to one request. The kernel supplies a pidfd for the process at
-// the other end of `sock`, so the caller is identified without trusting
-// anything it says and without a pid race.
-answer :: proc(d: ^Daemon, sock: linux.Fd, request: string) -> string {
+// The reply to one request, or "" if a worker will give it. The kernel
+// supplies a pidfd for the process at the other end of `sock`, so the caller
+// is identified without trusting anything it says and without a pid race.
+answer :: proc(d: ^Daemon, sock: linux.Fd, slot: int, request: string) -> string {
 	verb, _, arguments := strings.partition(request, " ")
 	if verb != "register" && verb != "report" && verb != "attest" && verb != "eventlog" && verb != "activate" {
 		return "error unknown request"
@@ -437,9 +472,9 @@ answer :: proc(d: ^Daemon, sock: linux.Fd, request: string) -> string {
 	case "eventlog":
 		return event_log_reply(d, arguments)
 	case "activate":
-		return activation_reply(d, arguments)
+		return activation_reply(d, slot, arguments)
 	}
-	return attestation_reply(d, arguments)
+	return attestation_reply(d, slot, arguments)
 }
 
 // Marks the process behind `pidfd` as protected.

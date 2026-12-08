@@ -20,9 +20,13 @@
   marked as part of the session.
 - A process that attaches and exits before lacd has looked at it is reported
   without its program's name and hash. Its parent is still identified.
-- Hashing runs on lacd's only thread. While it hashes a large file, events
-  wait in a 1 MiB buffer; if that fills up, events are dropped, which shows as
-  a gap in `seq`.
+- lacd reads files to hash them one at a time. While it reads a large one,
+  the records naming other files wait, and if 512 files are waiting, the next
+  one is not hashed (`"hash_error":"busy"`). Events and heartbeats do not
+  wait. They can still be dropped when they come faster than lacd prints
+  them for long enough to fill the kernel side's 1 MiB buffer, which shows in
+  `dropped`; the tests start 40,000 processes in about two seconds without a
+  drop.
 - A mapping that is removed again within 50 ms produces an `exec_map` event
   but no `mapping` record.
 - Changing the pages of a file that is already mapped is not detected.
@@ -63,8 +67,6 @@
 - Records about the machine go to every registered game, so a game learns
   which modules and eBPF programs were loaded and which programs touched
   lacd-reported interfaces, though nothing about other games' sessions.
-- Asking the TPM blocks lacd for as long as the TPM takes, which on real
-  hardware can be a noticeable fraction of a second.
 - A performance event opened on a whole CPU instead of on a process observes
   the game too, and is not reported.
 - User-space probes created through tracefs are not reported. Probes attached

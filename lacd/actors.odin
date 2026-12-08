@@ -38,36 +38,40 @@ report_actor :: proc(d: ^Daemon, actor: ^Actor) {
 	}
 	d.actors[id] = {}
 
-	exe, digest, problem := inspect_executable(d, actor.tgid)
+	exe, request := inspect_executable(d, actor.tgid)
 	// The actor may have exited and its id been reused while lacd looked.
-	// Only trust what was read if the process is still the same one.
+	// Only trust what was found if the process is still the same one.
 	_, start_ticks, alive := read_stat(actor.tgid)
 	if !alive || start_ticks != actor.start_ns / NS_PER_CLOCK_TICK {
-		exe, digest, problem = "", "", HASH_GONE
+		drop_request(&request)
+		exe, request = "", {problem = HASH_GONE}
 	}
 
-	b := strings.builder_make(context.temp_allocator)
-	fmt.sbprintf(&b, `{{"type":"actor","tgid":%d,"start_ns":%d,"comm":`, actor.tgid, actor.start_ns)
-	write_json_string(&b, actor.comm[:])
-	fmt.sbprintf(&b, `,"exe_dev":%d,"exe_ino":%d,"exe":`, actor.exe_dev, actor.exe_ino)
-	write_json_string_or_null(&b, exe)
-	strings.write_byte(&b, ',')
-	write_json_digest(&b, digest, problem)
+	// Not tied to the session that was reached into: the same process may
+	// turn to another game next, and is only described once.
+	r := begin_record(0)
+	b := &r.text
+	fmt.sbprintf(b, `{{"type":"actor","tgid":%d,"start_ns":%d,"comm":`, actor.tgid, actor.start_ns)
+	write_json_string(b, actor.comm[:])
+	fmt.sbprintf(b, `,"exe_dev":%d,"exe_ino":%d,"exe":`, actor.exe_dev, actor.exe_ino)
+	write_json_string_or_null(b, exe)
+	strings.write_byte(b, ',')
+	write_digest(d, r, request)
 
 	// The kernel recorded the parent, so the chain can be followed even if
 	// the actor itself is gone.
-	strings.write_string(&b, `,"ancestors":[`)
+	strings.write_string(b, `,"ancestors":[`)
 	pid := actor.ppid
 	for depth := 0; depth < MAX_ANCESTORS && pid > 1; depth += 1 {
 		if depth > 0 {
-			strings.write_byte(&b, ',')
+			strings.write_byte(b, ',')
 		}
-		ancestor_exe, ancestor_digest, ancestor_problem := inspect_executable(d, pid)
-		fmt.sbprintf(&b, `{{"tgid":%d,"exe":`, pid)
-		write_json_string_or_null(&b, ancestor_exe)
-		strings.write_byte(&b, ',')
-		write_json_digest(&b, ancestor_digest, ancestor_problem)
-		strings.write_byte(&b, '}')
+		ancestor_exe, ancestor_request := inspect_executable(d, pid)
+		fmt.sbprintf(b, `{{"tgid":%d,"exe":`, pid)
+		write_json_string_or_null(b, ancestor_exe)
+		strings.write_byte(b, ',')
+		write_digest(d, r, ancestor_request)
+		strings.write_byte(b, '}')
 
 		parent, _, ok := read_stat(pid)
 		if !ok {
@@ -75,22 +79,20 @@ report_actor :: proc(d: ^Daemon, actor: ^Actor) {
 		}
 		pid = parent
 	}
-	strings.write_string(&b, "]}")
-	// Not tied to the session that was reached into: the same process may
-	// turn to another game next, and is only described once.
-	emit(d, 0, strings.to_string(b))
+	strings.write_string(b, "]}")
+	finish_record(d, r)
 }
 
-// The program a process is running and its hash. /proc/<pid>/exe leads to
-// the file itself, even if it has been renamed or deleted since it started.
-inspect_executable :: proc(d: ^Daemon, pid: u32) -> (exe: string, digest: string, problem: string) {
+// The program a process is running, and what it takes to name its hash.
+// /proc/<pid>/exe leads to the file itself, even if it has been renamed or
+// deleted since it started.
+inspect_executable :: proc(d: ^Daemon, pid: u32) -> (exe: string, request: Hash_Request) {
 	link := fmt.ctprintf("/proc/%d/exe", pid)
 	exe = strings.trim_suffix(read_link(link), " (deleted)")
 	if exe == "" {
-		return "", "", HASH_GONE
+		return "", {problem = HASH_GONE}
 	}
-	digest, problem = hash_file(d, link)
-	return
+	return exe, look_at_file(d, link)
 }
 
 // Where a symbolic link points, or "" if it cannot be read. The result lasts

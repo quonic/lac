@@ -183,26 +183,25 @@ report_mapping :: proc(d: ^Daemon, tgid: u32, session: u64, record: ^Vma_Record)
 		path = strings.trim_suffix(path, " (deleted)")
 	}
 
-	digest, problem: string
-	if .Memory in record.flags {
-		problem = HASH_MEMORY_BACKED
-	} else {
-		digest, problem = hash_file(d, link)
+	request := Hash_Request{problem = HASH_MEMORY_BACKED}
+	if .Memory not_in record.flags {
+		request = look_at_file(d, link)
 	}
 
-	b := strings.builder_make(context.temp_allocator)
-	fmt.sbprintf(&b, `{{"type":"mapping","session":%d,"tgid":%d,"path":`, session, tgid)
-	write_json_string_or_null(&b, path)
-	fmt.sbprintf(&b, `,"dev":%d,"ino":%d,"deleted":`, record.dev, record.ino)
-	write_json_bool(&b, .Deleted in record.flags)
-	strings.write_string(&b, `,"memory_backed":`)
-	write_json_bool(&b, .Memory in record.flags)
-	strings.write_string(&b, `,"writable":`)
-	write_json_bool(&b, .Writable in record.flags)
-	strings.write_byte(&b, ',')
-	write_json_digest(&b, digest, problem)
-	strings.write_byte(&b, '}')
-	emit(d, session, strings.to_string(b))
+	r := begin_record(session)
+	b := &r.text
+	fmt.sbprintf(b, `{{"type":"mapping","session":%d,"tgid":%d,"path":`, session, tgid)
+	write_json_string_or_null(b, path)
+	fmt.sbprintf(b, `,"dev":%d,"ino":%d,"deleted":`, record.dev, record.ino)
+	write_json_bool(b, .Deleted in record.flags)
+	strings.write_string(b, `,"memory_backed":`)
+	write_json_bool(b, .Memory in record.flags)
+	strings.write_string(b, `,"writable":`)
+	write_json_bool(b, .Writable in record.flags)
+	strings.write_byte(b, ',')
+	write_digest(d, r, request)
+	strings.write_byte(b, '}')
+	finish_record(d, r)
 }
 
 // Runs one of the kernel side's iterator programs and returns everything it

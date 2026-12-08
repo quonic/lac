@@ -35,19 +35,19 @@ on_module_event :: proc(d: ^Daemon, ev: ^Module_Event) {
 
 	// A module given to the kernel from memory has no file to hash, and lacd
 	// does not read the memory it came from.
-	digest, problem := "", HASH_MEMORY_BACKED
+	request := Hash_Request{problem = HASH_MEMORY_BACKED}
 	if from_file {
-		digest, problem = hash_module_file(d, ev, path)
+		request = look_at_module_file(d, ev, path)
 	}
-	strings.builder_reset(&b)
-	strings.write_string(&b, `{"type":"module","name":`)
-	write_json_string(&b, ev.name[:])
-	strings.write_string(&b, `,"path":`)
-	write_json_string_or_null(&b, path)
-	strings.write_byte(&b, ',')
-	write_json_digest(&b, digest, problem)
-	strings.write_byte(&b, '}')
-	emit(d, 0, strings.to_string(b))
+	r := begin_record(0)
+	strings.write_string(&r.text, `{"type":"module","name":`)
+	write_json_string(&r.text, ev.name[:])
+	strings.write_string(&r.text, `,"path":`)
+	write_json_string_or_null(&r.text, path)
+	strings.write_byte(&r.text, ',')
+	write_digest(d, r, request)
+	strings.write_byte(&r.text, '}')
+	finish_record(d, r)
 
 	report_actor(d, &ev.actor)
 	// Loading a module is the usual way the taint flags change.
@@ -83,13 +83,13 @@ on_module_free_event :: proc(d: ^Daemon, ev: ^Module_Free_Event) {
 // lacd has is a path, which can be made to lead somewhere else afterwards. So
 // the kernel side records which file it was and when it last changed, and
 // only a file that still matches is hashed.
-hash_module_file :: proc(d: ^Daemon, ev: ^Module_Event, path: string) -> (digest: string, problem: string) {
+look_at_module_file :: proc(d: ^Daemon, ev: ^Module_Event, path: string) -> (request: Hash_Request) {
 	if path == "" {
-		return "", HASH_UNREADABLE
+		return {problem = HASH_UNREADABLE}
 	}
 	// The kernel marks the path of a file that no longer has a name.
 	if strings.has_suffix(path, " (deleted)") {
-		return "", HASH_GONE
+		return {problem = HASH_GONE}
 	}
 	identity := File_Identity {
 		ino        = ev.file_ino,
@@ -100,9 +100,9 @@ hash_module_file :: proc(d: ^Daemon, ev: ^Module_Event, path: string) -> (digest
 	// The path is as the loading process saw it, which matters if it runs in
 	// a container. That process has often exited already; then the path is
 	// tried as lacd sees it.
-	digest, problem = hash_file(d, fmt.ctprintf("/proc/%d/root%s", ev.actor.tgid, path), &identity)
-	if digest == "" && problem != HASH_NOT_A_FILE && problem != HASH_TOO_LARGE {
-		digest, problem = hash_file(d, fmt.ctprintf("%s", path), &identity)
+	request = look_at_file(d, fmt.ctprintf("/proc/%d/root%s", ev.actor.tgid, path), &identity)
+	if !request.pending && request.digest == "" && request.problem != HASH_NOT_A_FILE && request.problem != HASH_TOO_LARGE {
+		request = look_at_file(d, fmt.ctprintf("%s", path), &identity)
 	}
 	return
 }

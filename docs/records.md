@@ -52,6 +52,16 @@ An `actor` record follows the first attach-level `access_check` by a process,
 and its first `perf`, `module_load`, `bpf_prog`, `kernel_access` or `connect`
 event.
 
+## Order
+
+Records are printed in the order lacd has them complete, which for most is
+the order things happened in. Reading a file to hash it is left to a thread
+of lacd's own, so that events never wait for it; an `actor`, `mapping` or
+`module` record is printed once the files it names are read, and records of
+later events, a `heartbeat` among them, can come before it. Within one
+process, a `mapping` record still follows the `exec_map` event that led to
+it, and an `actor` record the event that made lacd look at the actor.
+
 An `exec_map` event says that something changed, not what the process now
 holds. A JIT compiler changes its memory thousands of times a second, so
 these are limited to one per process per second, except when a file is
@@ -148,7 +158,9 @@ Nothing below reads the memory of a process.
   anonymous memory) and modules loaded from memory, since reading them would
   be reading memory; anything that is not an ordinary file; files over 4 GiB;
   files that change while they are being read. The record then has
-  `"sha256":null` and a `hash_error` saying which.
+  `"sha256":null` and a `hash_error` saying which. Files are read one at a
+  time; if 512 are already waiting when another is due, that one is not read,
+  and its `hash_error` is `busy`.
 
 An `actor` whose process had already exited has `"exe":null` and
 `"hash_error":"gone"`. The kernel side recorded its parent at the time, so
