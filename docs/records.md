@@ -36,7 +36,7 @@ dropped. Their `kind` is one of:
 | `module_free` | A kernel module was removed | `name`, `actor_*` |
 | `bpf_prog` | An eBPF program was loaded | `prog_type`, `attach_type`, `name`, `actor_*` |
 | `kernel_access` | A process opened a way into kernel or physical memory | `access`, `actor_*` |
-| `connect` | A process from outside a session connected to a unix socket that a process of the session listens on | `session`, `listener_tgid`, `actor_session`, `actor_*` |
+| `connect` | A process from outside a session connected to a unix socket that a process of the session listens on, or sent a datagram to a unix socket that a process of the session made | `session`, `listener_tgid`, `actor_session`, `socket_type`, `actor_*` |
 | `mapped_file_write` | A file that a process of the session mapped executable is being changed | `session`, `change`, `dev`, `ino`, `size`, `actor_session`, `actor_*` |
 
 In an `access_check`, `actor_session` is 0 unless the actor is itself part of
@@ -45,11 +45,19 @@ processes. An `attach` is reported every time. A `read` is what every tool
 that lists processes does to every process, again and again, so it is
 reported once for each pair of processes.
 
-A `connect` is reported once for each connecting process and session. There
-is nothing wrong with a connection as such. It is reported because it is how
-one process gets another to act for it: any program that joins a game's Wine
-session can ask Wine's server to read and write the game's memory, and what
-LAC then sees is the server, which belongs to the game, doing so.
+A `connect` is reported once for each connecting process, session and
+`socket_type` (`stream`, `seqpacket` or `dgram`). There is nothing wrong with
+a connection as such. It is reported because it is how one process gets
+another to act for it: any program that joins a game's Wine session can ask
+Wine's server to read and write the game's memory, and what LAC then sees is
+the server, which belongs to the game, doing so.
+
+A listening socket counts as the session's if the process that made it
+listen is in the session when the connection is made, so also when a game
+started listening before it registered. A datagram socket counts as the
+session's if a process of the session made it; sending to it, or connecting
+a datagram socket to it, is a `connect` with `socket_type` `dgram`, and
+`listener_tgid` is the process that made it.
 
 An `actor` record follows the first attach-level `access_check` by a process,
 and its first `perf`, `module_load`, `bpf_prog`, `kernel_access`, `connect`
@@ -170,7 +178,7 @@ programs as a matter of routine.
 
 Before each heartbeat lacd does something harmless that must reach a hook,
 such as mapping a page nothing can use, and asks the kernel side whether its
-program ran. Five of the twenty-one hooks can be set off this way:
+program ran. Five of the twenty-three hooks can be set off this way:
 `ptrace_access_check`, `mmap_file`, `file_mprotect`, `perf_event_alloc` and
 `bpf_prog_load`. The rest would need a process to be started or a module to
 be loaded, and are only covered by `links_lost`.

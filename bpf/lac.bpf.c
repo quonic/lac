@@ -24,6 +24,7 @@ extern void *bpf_rdonly_cast(const void *obj__ign, __u32 btf_id__k) __ksym;
 
 /* Not in vmlinux.h: these are macros in the kernel headers. */
 #define AF_UNIX    1
+#define SOCK_DGRAM 2
 #define ENOENT     2
 #define EOPNOTSUPP 95
 #define CAP_SYS_MODULE 16
@@ -170,11 +171,31 @@ struct {
 	__type(value, __u64);
 } listening_sockets SEC(".maps");
 
-/* Which process has already been reported for connecting to which session. */
-struct connect_key {
+/*
+ * A unix datagram socket that a process of a session made, and that
+ * process. Datagram sockets do not listen, so they are marked when made.
+ */
+struct datagram_owner {
 	__u64 session;
 	__u32 tgid;
 	__u32 pad;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_SK_STORAGE);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, int);
+	__type(value, struct datagram_owner);
+} datagram_sockets SEC(".maps");
+
+/*
+ * Which process has already been reported for connecting to which session,
+ * by which type of socket.
+ */
+struct connect_key {
+	__u64 session;
+	__u32 tgid;
+	__u32 socket_type;
 };
 
 struct {
@@ -234,6 +255,9 @@ struct {
 } counters SEC(".maps");
 
 static __u64 next_seq;
+
+extern struct task_struct *bpf_task_from_pid(s32 pid) __ksym;
+extern void bpf_task_release(struct task_struct *p) __ksym;
 
 static __always_inline void count(__u32 which)
 {
@@ -834,6 +858,63 @@ int BPF_PROG(lac_socket_listen, struct socket *sock, int backlog, int ret)
 }
 
 /*
+ * Reports the calling process for reaching a socket of `session` from
+ * outside it, once per process, session and type of socket.
+ */
+static __always_inline void connect_event(__u64 session, __u64 actor_session,
+					  __u32 listener_tgid, __u32 socket_type)
+{
+	struct task_struct *task = bpf_get_current_task_btf();
+	struct path_event_space *space;
+	struct lac_connect_event *ev;
+	struct connect_key key = {};
+	__u64 start_ns;
+	__u64 *seen;
+
+	key.session = session;
+	key.tgid = bpf_get_current_pid_tgid() >> 32;
+	key.socket_type = socket_type;
+	start_ns = task->group_leader->start_boottime;
+	seen = bpf_map_lookup_elem(&connect_seen, &key);
+	if (seen && *seen == start_ns)
+		return;
+	bpf_map_update_elem(&connect_seen, &key, &start_ns, BPF_ANY);
+
+	ev = reserve_path_event(LAC_EVENT_CONNECT, sizeof(*ev), &space);
+	if (!ev)
+		return;
+	fill_actor(&ev->actor, (char *)(ev + 1));
+	ev->target_session = session;
+	ev->actor_session = actor_session;
+	ev->listener_tgid = listener_tgid;
+	ev->socket_type = socket_type;
+	submit_path_event(ev, sizeof(*ev), ev->actor.exe_path_len, space);
+}
+
+/*
+ * The session that the process which made a unix socket listen is in now,
+ * for a socket that was not marked when it started listening: its process
+ * joined a session only later, by registering. The kernel keeps that
+ * process's id in the socket. 0 if it is in no session, is lacd, or is gone.
+ */
+static __always_inline __u64 listener_session_now(struct pid *listener)
+{
+	struct task_struct *task;
+	__u64 session = 0;
+
+	if (!listener)
+		return 0;
+	task = bpf_task_from_pid(listener->numbers[0].nr);
+	if (!task)
+		return 0;
+	/* The number may have gone to another process since. */
+	if (task->thread_pid == listener && !is_lacd(task->tgid))
+		session = session_of(task);
+	bpf_task_release(task);
+	return session;
+}
+
+/*
  * A process from outside a session connecting to a socket of that session.
  * Nothing is wrong with that in itself, but it is how a process gets one
  * that is inside to act for it: under Wine, any program that joins a game's
@@ -845,41 +926,71 @@ SEC("lsm/unix_stream_connect")
 int BPF_PROG(lac_unix_stream_connect, struct sock *sock, struct sock *other,
 	     struct sock *newsk, int ret)
 {
-	struct task_struct *task = bpf_get_current_task_btf();
-	struct path_event_space *space;
-	struct lac_connect_event *ev;
-	struct connect_key key = {};
-	struct pid *listener;
+	struct pid *listener = other->sk_peer_pid;
 	__u64 actor_session;
-	__u64 start_ns;
 	__u64 *target;
-	__u64 *seen;
+	__u64 session;
 
 	target = bpf_sk_storage_get(&listening_sockets, other, 0, 0);
-	if (!target)
+	if (target) {
+		session = *target;
+	} else {
+		session = listener_session_now(listener);
+		if (!session)
+			return ret;
+		/* So that the next connect finds it marked. */
+		bpf_sk_storage_get(&listening_sockets, other, &session,
+				   BPF_SK_STORAGE_GET_F_CREATE);
+	}
+	actor_session = session_of(bpf_get_current_task_btf());
+	if (actor_session == session)
 		return ret;
-	actor_session = session_of(task);
-	if (actor_session == *target)
-		return ret;
+	connect_event(session, actor_session,
+		      listener ? listener->numbers[0].nr : 0, other->sk_type);
+	return ret;
+}
 
-	key.session = *target;
-	key.tgid = bpf_get_current_pid_tgid() >> 32;
-	start_ns = task->group_leader->start_boottime;
-	seen = bpf_map_lookup_elem(&connect_seen, &key);
-	if (seen && *seen == start_ns)
-		return ret;
-	bpf_map_update_elem(&connect_seen, &key, &start_ns, BPF_ANY);
+/* A game process making a unix datagram socket, which is marked as its own. */
+SEC("lsm/socket_post_create")
+int BPF_PROG(lac_socket_post_create, struct socket *sock, int family, int type,
+	     int protocol, int kern, int ret)
+{
+	struct datagram_owner owner = {};
+	struct sock *sk = sock->sk;
 
-	ev = reserve_path_event(LAC_EVENT_CONNECT, sizeof(*ev), &space);
-	if (!ev)
+	if (ret || kern || family != AF_UNIX || sock->type != SOCK_DGRAM || !sk)
 		return ret;
-	fill_actor(&ev->actor, (char *)(ev + 1));
-	ev->target_session = key.session;
-	ev->actor_session = actor_session;
-	listener = other->sk_peer_pid;
-	ev->listener_tgid = listener ? listener->numbers[0].nr : 0;
-	ev->pad = 0;
-	submit_path_event(ev, sizeof(*ev), ev->actor.exe_path_len, space);
+	owner.session = session_of(bpf_get_current_task_btf());
+	owner.tgid = bpf_get_current_pid_tgid() >> 32;
+	if (!owner.session || is_lacd(owner.tgid))
+		return ret;
+	bpf_sk_storage_get(&datagram_sockets, sk, &owner,
+			   BPF_SK_STORAGE_GET_F_CREATE);
+	return ret;
+}
+
+/*
+ * A datagram being sent to a unix socket, or a datagram socket being
+ * connected to one: the kernel asks this on connect() and on every send.
+ * A process from outside a session sending to a game's datagram socket is
+ * reported like a connect, once per process and session.
+ */
+SEC("lsm/unix_may_send")
+int BPF_PROG(lac_unix_may_send, struct socket *sock, struct socket *other, int ret)
+{
+	struct datagram_owner *owner;
+	struct sock *sk = other->sk;
+	__u64 actor_session;
+
+	if (!sk)
+		return ret;
+	owner = bpf_sk_storage_get(&datagram_sockets, sk, 0, 0);
+	if (!owner)
+		return ret;
+	actor_session = session_of(bpf_get_current_task_btf());
+	if (actor_session == owner->session)
+		return ret;
+	connect_event(owner->session, actor_session, owner->tgid, SOCK_DGRAM);
 	return ret;
 }
 

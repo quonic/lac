@@ -115,12 +115,26 @@ on_connect_event :: proc(d: ^Daemon, ev: ^Connect_Event, exe: string) {
 	begin_event(&b, &ev.header, "connect")
 	fmt.sbprintf(
 		&b,
-		`"session":%d,"listener_tgid":%d,"actor_session":%d,`,
-		ev.target_session, ev.listener_tgid, ev.actor_session,
+		`"session":%d,"listener_tgid":%d,"actor_session":%d,"socket_type":"%s",`,
+		ev.target_session, ev.listener_tgid, ev.actor_session, socket_type_name(ev.socket_type),
 	)
 	finish_with_actor(d, ev.target_session, &b, &ev.actor)
 
 	report_actor(d, &ev.actor, ev.target_session, exe)
+}
+
+// The SOCK_* numbers of include/linux/net.h, which are the same on every
+// architecture that has unix sockets as lac uses them.
+socket_type_name :: proc(type: u32) -> string {
+	switch type {
+	case 1:
+		return "stream"
+	case 2:
+		return "dgram"
+	case 5:
+		return "seqpacket"
+	}
+	return "other"
 }
 
 // Starts an event record; the fields of its kind follow.

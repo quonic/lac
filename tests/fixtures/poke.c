@@ -35,6 +35,10 @@
  *
  *   poke connect <socket>
  *
+ * The same with two datagrams, to a socket that receives them:
+ *
+ *   poke send <socket>
+ *
  * Changing a file through a writable shared mapping, which needs no
  * system call for the write itself:
  *
@@ -287,6 +291,27 @@ static int do_connect(const char *socket_path)
 	return 0;
 }
 
+static int do_send(const char *socket_path)
+{
+	struct sockaddr_un addr = { .sun_family = AF_UNIX };
+	int i, fd;
+
+	strncpy(addr.sun_path, socket_path, sizeof(addr.sun_path) - 1);
+	fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	if (fd < 0) {
+		perror("poke: socket");
+		return 1;
+	}
+	for (i = 0; i < 2; i++) {
+		if (sendto(fd, "poke", 4, 0, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+			perror("poke: send");
+			return 1;
+		}
+	}
+	close(fd);
+	return 0;
+}
+
 static int do_mapexec(const char *path)
 {
 	struct stat st;
@@ -331,6 +356,8 @@ int main(int argc, char **argv)
 
 	if (argc == 3 && !strcmp(argv[1], "connect"))
 		return do_connect(argv[2]);
+	if (argc == 3 && !strcmp(argv[1], "send"))
+		return do_send(argv[2]);
 	if (argc == 3 && !strcmp(argv[1], "idle"))
 		return do_idle(argv[2]);
 	if (argc == 3 && !strcmp(argv[1], "mapexec"))
@@ -353,6 +380,7 @@ int main(int argc, char **argv)
 				"       poke initmod <module> [<decoy>]\n"
 				"       poke finitmod <module>\n"
 				"       poke connect <socket>\n"
+				"       poke send <socket>\n"
 				"       poke idle <socket>\n"
 				"       poke mapexec <file>\n"
 				"       poke forks <count>\n");

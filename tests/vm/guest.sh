@@ -817,8 +817,8 @@ lac=$build/lac
 session_of() { # session_of <pid>: the session that process registered as
 	sed -n "s/.*\"type\":\"session\",\"session\":\([0-9]*\),\"tgid\":$1,.*/\1/p" "$events" | tail -n 1
 }
-connect_event() { # connect_event <session> <listener pid> <actor's session>
-	echo "\"kind\":\"connect\",\"session\":$1,\"listener_tgid\":$2,\"actor_session\":$3,.*\"actor_comm\":\"poke\"}"
+connect_event() { # connect_event <session> <listener pid> <actor's session> [<socket type>]
+	echo "\"kind\":\"connect\",\"session\":$1,\"listener_tgid\":$2,\"actor_session\":$3,\"socket_type\":\"${4:-stream}\",.*\"actor_comm\":\"poke\"}"
 }
 
 # What a game under Wine looks like from outside: a launcher that turns into
@@ -851,6 +851,44 @@ check "a process connecting again is not reported again" \
 "$lac" run -- "$build/poke" connect "$work/served.sock" || not_ok "fixture: poke connect from a session"
 check "a connection from another session says which" \
 	wait_for "$(connect_event "$lsession" "$server" '[1-9][0-9]*')"
+
+# A game that was listening before it registered, as one that builds in the
+# client library can be.
+"$build/server" "$work/early.sock" "$socket" >"$work/early.out" 2>"$work/early.err" &
+early=$!
+wait_for '^registered' "$work/early.out" || not_ok "fixture: server that registers ($(cat "$work/early.err"))"
+esession=$(sed -n 's/^registered session=//p' "$work/early.out")
+"$build/poke" connect "$work/early.sock" || not_ok "fixture: poke connect to the early server"
+check "a connection to a socket that listened before its game registered is reported" \
+	wait_for "$(connect_event "$esession" "$early" 0)"
+"$lac" run -- "$build/poke" connect "$work/early.sock" || not_ok "fixture: poke connect from a session"
+check "and one to it from another session says which" \
+	wait_for "$(connect_event "$esession" "$early" '[1-9][0-9]*')"
+kill "$early"
+
+# A game's server that takes datagrams.
+"$lac" run -- bash -c '
+	"$1/server" dgram "$2/datagrams.sock" >"$2/datagrams.out" &
+	until grep -q "^listening" "$2/datagrams.out" 2>/dev/null; do sleep 0.05; done
+	"$1/poke" send "$2/datagrams.sock"
+	echo sent >"$2/sent.out"
+	wait' datagrams "$build" "$work" 2>/dev/null &
+dlauncher=$!
+wait_for '^sent' "$work/sent.out" || not_ok "fixture: datagram server under the launcher"
+dserver=$(sed -n 's/^listening pid=//p' "$work/datagrams.out")
+dsession=$(session_of "$dlauncher")
+sleep 0.3
+if seen "\"kind\":\"connect\",\"session\":$dsession,"; then
+	not_ok "datagrams from inside the session are not reported"
+else
+	ok "datagrams from inside the session are not reported"
+fi
+"$build/poke" send "$work/datagrams.sock" || not_ok "fixture: poke send"
+check "a process from outside sending datagrams to a game's socket is reported" \
+	wait_for "$(connect_event "$dsession" "$dserver" 0 dgram)"
+check "a process that sent two is reported once" \
+	[ "$(count "$(connect_event "$dsession" "$dserver" 0 dgram)")" -eq 1 ]
+kill "$dlauncher" "$dserver" 2>/dev/null
 
 LAC_SOCKET=$work/nowhere.sock "$build/lac" run -- sh -c 'exit 7' 2>"$work/unregistered.err"
 check "without lacd the launcher still starts the command" \
