@@ -208,35 +208,39 @@ parse_certificate :: proc(der: []u8) -> (certificate: ^x509.Certificate, ok: boo
 
 // What checking the EK came to.
 Ek_Check :: struct {
-	verified:     bool,
-	problem:      string,
-	template:     string,
+	verified:          bool,
+	problem:           string,
+	template:          string,
 	// "x509:<SHA-256>" of the certificate checked.
-	certificate:  string,
+	certificate:       string,
 	// From the certificate: the TPM's maker, model and firmware version, as
 	// the maker wrote them, and who issued it.
-	manufacturer: string,
-	model:        string,
-	version:      string,
-	issuer:       string,
+	manufacturer:      string,
+	model:             string,
+	version:           string,
+	issuer:            string,
+	// For a chain that verified, how the EK certificate's issuer was found:
+	// "name", or "key_id" where no certificate has the name it gives and a
+	// certificate the TPM holds has its key (see verify_ek_chain).
+	issuer_matched_by: string,
 	// The root the chain ends at, if it verified.
-	root:         string,
+	root:              string,
 	// The date of the bundled authorities (ekroots.as_of), where they were
 	// checked against; set by the caller, which knows.
-	roots_as_of:  string,
+	roots_as_of:       string,
 	// "sha1" if the chain verified only by accepting a signature made with
 	// SHA-1, which is broken for collisions, or a revocation list signed so
 	// was relied on; "" if nothing weak was.
-	weak:         string,
+	weak:              string,
 	// For a chain that verified: "revoked" if a revocation list the receiver
 	// gave withdraws a certificate of it (and then `verified` is false and
 	// `problem` "revoked"), "good" if current lists from every issuer in it
 	// say none is, and "unknown" otherwise. See crl.odin.
-	revocation:   string,
-	not_before:   string,
-	not_after:    string,
+	revocation:        string,
+	not_before:        string,
+	not_after:         string,
 	// The EK's public area, in hex.
-	public:       string,
+	public:            string,
 }
 
 // Checks the EKs a TPM gave: that one of them has a certificate, that it is
@@ -244,11 +248,12 @@ Ek_Check :: struct {
 // further certificates the TPM gave, and `extra` one the receiver fetched
 // itself (nil if none), which is matched to whichever key it is for.
 //
-// A chain is checked as of the EK certificate's own start of validity: an
-// EK certificate is a maker's statement about a key it made, which does not
-// stop being true when an intermediate authority expires, and makers' EK
-// certificates often outlive theirs. Whether a revocation list is current is
-// judged as of `now`, the time of the check if zero.
+// verify_ek_chain says how the chain is checked: the EK certificate as of
+// its own start of validity, each authority above it as of then or `now`,
+// and the EK certificate's own issuer by key identifier among the
+// certificates in `chain` where no certificate has its name. Whether a
+// revocation list is current is judged as of `now` too, which is the time
+// of the check if zero.
 check_ek :: proc(
 	keys: []Ek,
 	chain: [][]u8,
@@ -288,17 +293,18 @@ check_ek :: proc(
 		return
 	}
 
-	given := make([dynamic]^x509.Certificate, context.temp_allocator)
-	append(&given, ..store.intermediates[:])
+	// Kept apart from the bundled ones: only these may be an EK
+	// certificate's issuer by key identifier.
+	held := make([dynamic]^x509.Certificate, context.temp_allocator)
 	for der in chain {
 		if certificate, ok := parse_certificate(der); ok {
-			append(&given, certificate)
+			append(&held, certificate)
 		}
 	}
 
 	first: Ek_Check
 	for candidate, i in candidates {
-		result := check_one(candidate.key, candidate.certificate, store, given[:], now)
+		result := check_one(candidate.key, candidate.certificate, store, held[:], now)
 		if result.verified {
 			return result
 		}
@@ -314,7 +320,7 @@ check_ek :: proc(
 }
 
 @(private = "file")
-check_one :: proc(key: Ek, der: []u8, store: ^Trust_Store, intermediates: []^x509.Certificate, now: time.Time) -> (check: Ek_Check) {
+check_one :: proc(key: Ek, der: []u8, store: ^Trust_Store, held: []^x509.Certificate, now: time.Time) -> (check: Ek_Check) {
 	check.template = key.template
 	check.public = strings.clone(to_hex(key.public))
 	check.certificate = certificate_name(der)
@@ -339,15 +345,17 @@ check_one :: proc(key: Ek, der: []u8, store: ^Trust_Store, intermediates: []^x50
 		return
 	}
 
-	verified, weak, err := verify_certificate_chain(
+	verified, weak, matched_by, err := verify_ek_chain(
 		leaf,
 		store.roots[:],
-		intermediates,
-		leaf.not_before,
+		store.intermediates[:],
+		held,
+		now,
 		context.temp_allocator,
 	)
 	if err == .None {
 		check.verified = true
+		check.issuer_matched_by = matched_by
 		check.root = name_string(verified[len(verified) - 1].raw_subject)
 		check.weak = weak
 		crl_weak: string
@@ -507,6 +515,7 @@ write_ek_check :: proc(b: ^strings.Builder, check: Ek_Check) {
 		{"model", check.model},
 		{"version", check.version},
 		{"issuer", check.issuer},
+		{"issuer_matched_by", check.issuer_matched_by},
 		{"root", check.root},
 		{"roots_as_of", check.roots_as_of},
 		{"weak", check.weak},

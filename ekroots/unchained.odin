@@ -4,11 +4,13 @@ package ekroots
 import "core:bytes"
 import "core:crypto/x509"
 import "core:strings"
+import "core:time"
 
 import "../evidence"
 
 // A bundled intermediate that does not chain to a bundled root, checked as
-// of its own start of validity, as an EK certificate's chain is.
+// an EK certificate's chain is (evidence.verify_ek_chain): it as of its own
+// start of validity, and each issuer above it as of then or now.
 Unchained :: struct {
 	// The SHA-256 of the certificate, in hex, as MANIFEST names it.
 	sha256:  string,
@@ -18,23 +20,28 @@ Unchained :: struct {
 	//   issuer-name-encoded-differently
 	//                          one has, but in other string types, which
 	//                          names are not matched across
-	//   issuer-starts-later    its issuers are valid only from after it
-	//                          starts; an EK certificate issued later than
-	//                          both may still chain
+	//   issuer-not-valid       its issuers are valid neither as of its
+	//                          start nor now
 	//   and otherwise the problem an EK check would give, hyphenated.
 	reason:  string,
 }
 
-// The bundled intermediates in `store` that do not chain, and why.
-unchained :: proc(store: ^evidence.Trust_Store, allocator := context.allocator) -> []Unchained {
+// The bundled intermediates in `store` that do not chain, and why, with
+// `now` the time of the check if zero.
+unchained :: proc(store: ^evidence.Trust_Store, allocator := context.allocator, now := time.Time{}) -> []Unchained {
+	now := now
+	if now == {} {
+		now = time.now()
+	}
 	context.allocator = allocator
 	list := make([dynamic]Unchained)
 	for intermediate in store.intermediates {
-		_, _, err := evidence.verify_certificate_chain(
+		_, _, _, err := evidence.verify_ek_chain(
 			intermediate,
 			store.roots[:],
 			store.intermediates[:],
-			intermediate.not_before,
+			nil,
+			now,
 			context.temp_allocator,
 		)
 		if err == .None {
@@ -42,7 +49,7 @@ unchained :: proc(store: ^evidence.Trust_Store, allocator := context.allocator) 
 		}
 		reason := strings.to_lower(evidence.chain_problem(err))
 		if err == .Unknown_Authority {
-			reason = unknown_authority_reason(store, intermediate)
+			reason = unknown_authority_reason(store, intermediate, now)
 		}
 		append(
 			&list,
@@ -57,7 +64,7 @@ unchained :: proc(store: ^evidence.Trust_Store, allocator := context.allocator) 
 }
 
 @(private = "file")
-unknown_authority_reason :: proc(store: ^evidence.Trust_Store, certificate: ^x509.Certificate) -> string {
+unknown_authority_reason :: proc(store: ^evidence.Trust_Store, certificate: ^x509.Certificate, now: time.Time) -> string {
 	same_bytes, same_name, valid := false, false, false
 	issuer := name(certificate.raw_issuer)
 	for list in ([][dynamic]^x509.Certificate{store.roots, store.intermediates}) {
@@ -67,7 +74,7 @@ unknown_authority_reason :: proc(store: ^evidence.Trust_Store, certificate: ^x50
 			}
 			if bytes.equal(candidate.raw_subject, certificate.raw_issuer) {
 				same_bytes = true
-				valid ||= x509.valid_at(candidate, certificate.not_before)
+				valid ||= x509.valid_at(candidate, certificate.not_before) || x509.valid_at(candidate, now)
 			} else if name(candidate.raw_subject) == issuer {
 				same_name = true
 			}
@@ -75,7 +82,7 @@ unknown_authority_reason :: proc(store: ^evidence.Trust_Store, certificate: ^x50
 	}
 	switch {
 	case same_bytes && !valid:
-		return "issuer starts later"
+		return "issuer not valid"
 	case same_bytes:
 		return "unknown issuer"
 	case same_name:

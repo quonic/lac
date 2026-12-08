@@ -235,3 +235,42 @@ crls_are_read :: proc(t: ^testing.T) {
 	pem_certificate := transmute([]u8)string("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n")
 	testing.expect(t, !trust_store_add_crls(&store, pem_certificate))
 }
+
+// A chain whose first link was found by key identifier (see ek_test.odin) is
+// looked up as it was verified: the firmware authority the TPM holds is
+// among its certificates, and a CRL for the EK certificate is one in the
+// name the EK certificate gives its issuer, signed with that authority's key.
+@(test)
+a_chain_matched_by_key_identifier_is_looked_up_as_verified :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	Case :: struct {
+		crls:       []Pluton_File,
+		verified:   bool,
+		revocation: string,
+	}
+	cases := []Case {
+		{{.Root_Empty, .ICA_Empty, .Device_CA_Empty, .SVN04_Empty}, true, "good"},
+		// The firmware authority the TPM holds, revoked by the device one.
+		{{.Root_Empty, .ICA_Empty, .Device_CA_Revokes_SVN07, .SVN04_Empty}, false, "revoked"},
+		{{.Root_Empty, .ICA_Empty, .Device_CA_Empty, .SVN04_Revokes_EK}, false, "revoked"},
+		// Nothing from the device authority: the firmware one is not covered.
+		{{.Root_Empty, .ICA_Empty, .SVN04_Empty}, true, "unknown"},
+		// A list in the firmware authority's later name does not cover what
+		// was issued in the earlier one.
+		{{.Root_Empty, .ICA_Empty, .Device_CA_Empty, .SVN07_Empty}, true, "unknown"},
+		{{.Root_Empty, .ICA_Empty, .Device_CA_Empty, .SVN04_Empty, .SVN07_Revokes_EK}, true, "good"},
+	}
+	for c in cases {
+		check := check_pluton({.ICA}, {.SVN07, .Device_CA}, c.crls, now = NOW)
+		testing.expectf(t, check.verified == c.verified, "%v: verified %v, %q", c.crls, check.verified, check.problem)
+		testing.expectf(t, check.revocation == c.revocation, "%v: revocation %q", c.crls, check.revocation)
+		testing.expectf(t, check.issuer_matched_by == "key_id", "%v: matched by %q", c.crls, check.issuer_matched_by)
+	}
+
+	// An authority valid when the EK certificate was issued, expired now: the
+	// chain verifies, and is never "good".
+	crls := []Pluton_File{.Root_Empty, .ICA_Empty, .Device_CA_Empty, .SVN04_Empty}
+	check := check_pluton({.ICA_Expired}, {.SVN07, .Device_CA}, crls, now = NOW)
+	testing.expect(t, check.verified)
+	testing.expect_value(t, check.revocation, "unknown")
+}

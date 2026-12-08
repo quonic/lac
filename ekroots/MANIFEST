@@ -391,17 +391,14 @@ c541d7e5b9e3f935621acbd403896225ec641036c9ae3b5f7ac793a606ff9b79 roots STMicro T
 c8f179943356e13d9d84b100201cefabbf408880241e5329e60d950ce1dea623 roots STMicro TrustedTpm.cab:STMicro/RootCA/STSAFE RSA Root CA 02.cer CN=STSAFE RSA Root CA 02,O=STMicroelectronics NV,C=CH
 fd1e7b68accd825636b27b3177c67402d463a7f04c97b6c47ab705fcdc1a04f6 roots STMicro TrustedTpm.cab:STMicro/RootCA/STSAFE ECC Root CA 02.cer CN=STSAFE ECC Root CA 02,O=STMicroelectronics NV,C=CH
 #
-# Intermediates that do not chain to a root here, checked as of their own
-# start of validity as an EK certificate's chain is (ekroots/unchained.odin
-# says what each reason means):
+# Intermediates that do not chain to a root here, checked as an EK
+# certificate's chain is: as of their own start of validity, each issuer as
+# of then or now (ekroots/unchained.odin says what each reason means):
 # unchained <SHA-256 of the certificate> <reason> <subject>
 unchained 4a13dd436b11d705ecfbea7d7027b7a45dee1afcb53a0ed8640e13578c64bc69 issuer-name-encoded-differently CN=STM TPM ECC384 Intermediate CA 01,O=STMicroelectronics NV,C=CH
 unchained 97a13b81a111ad41658664263bc1ca450a9245cb0bfb15717f230eacad02c0bd issuer-name-encoded-differently CN=STM TPM ECC384 Intermediate CA 02,O=STMicroelectronics NV,C=CH
 unchained 695ad0f0236f047c2ccc9abacaf4d07a3e91251912cf4ac65aa49c8fff352bc5 issuer-name-encoded-differently CN=STM TPM ECC Intermediate CA 02,O=STMicroelectronics NV,C=CH
 unchained a4b4895991223ea2b957152e0ff0b126e8ba8ee1a563d93bc600dc86dff41095 issuer-name-encoded-differently CN=STM TPM ECC Intermediate CA 03,O=STMicroelectronics NV,C=CH
-unchained 10ef22859b0a98121129aa0c4647a91fd412a5a79f1c628db3bfea4278d49abf issuer-starts-later CN=IFX TPM EK Intermediate CA 01,OU=AIM,O=Infineon Technologies AG,ST=Saxony,C=DE
-unchained 015bcfc3943540d18691bf95c939b0e560b293a835b1c32ff1dced975376ac42 issuer-starts-later CN=STM TPM ECC Intermediate CA 01,O=STMicroelectronics NV,C=CH
-unchained 6c3ba9f3ce8f095179e42b015fa1e81cf6e260e140fc5ffcb0dd418da5acafd7 issuer-starts-later CN=STM TPM EK Intermediate CA 01,O=STMicroelectronics NV,C=CH
 #
 # Certificates in the collection that are left out: not strict DER, which
 # lac-verify does not read, or not a certificate at all:

@@ -5,6 +5,7 @@ import "core:crypto/x509"
 import "core:slice"
 import "core:strings"
 import "core:testing"
+import "core:time"
 
 // EK certificates a software TPM (swtpm) was given by a throwaway local
 // authority, which is all the root and the issuer are.
@@ -441,4 +442,234 @@ a_chain_x509_checks_is_not_weak :: proc(t: ^testing.T) {
 	check := check_ek(keys, nil, nil, &store, context.temp_allocator)
 	testing.expect(t, check.verified)
 	testing.expect_value(t, check.weak, "")
+}
+
+// A chain shaped like an AMD Pluton TPM's, from testdata/pluton/generate: an
+// EK certificate that names its issuer "SVN04", the firmware authority the
+// TPM holds, named "SVN07" but with the same key, and the device authority
+// above it, both starting after the EK certificate; then an authority and a
+// root. Variants break one rule each.
+@(private)
+Pluton_File :: enum {
+	Root,
+	ICA,
+	ICA_Expired,
+	Device_CA,
+	Device_CA_Expired,
+	Device_CA_Pathlen0,
+	Device_CA_Name_Constraints,
+	SVN07,
+	SVN07_Not_CA,
+	SVN07_Other_Key,
+	SVN07_Renamed_Issuer,
+	SVN04,
+	EK,
+	Root_Empty,
+	ICA_Empty,
+	Device_CA_Empty,
+	Device_CA_Revokes_SVN07,
+	SVN04_Empty,
+	SVN04_Revokes_EK,
+	SVN07_Empty,
+	SVN07_Revokes_EK,
+}
+
+@(private)
+PLUTON := [Pluton_File][]u8 {
+	.Root                      = #load("testdata/pluton/root.der"),
+	.ICA                       = #load("testdata/pluton/ica.der"),
+	.ICA_Expired               = #load("testdata/pluton/ica-expired.der"),
+	.Device_CA                 = #load("testdata/pluton/device-ca.der"),
+	.Device_CA_Expired         = #load("testdata/pluton/device-ca-expired.der"),
+	.Device_CA_Pathlen0        = #load("testdata/pluton/device-ca-pathlen0.der"),
+	.Device_CA_Name_Constraints= #load("testdata/pluton/device-ca-name-constraints.der"),
+	.SVN07                     = #load("testdata/pluton/svn07.der"),
+	.SVN07_Not_CA              = #load("testdata/pluton/svn07-not-ca.der"),
+	.SVN07_Other_Key           = #load("testdata/pluton/svn07-other-key.der"),
+	.SVN07_Renamed_Issuer      = #load("testdata/pluton/svn07-renamed-issuer.der"),
+	.SVN04                     = #load("testdata/pluton/svn04.der"),
+	.EK                        = #load("testdata/pluton/ek.der"),
+	.Root_Empty                = #load("testdata/pluton/root-empty.crl"),
+	.ICA_Empty                 = #load("testdata/pluton/ica-empty.crl"),
+	.Device_CA_Empty           = #load("testdata/pluton/device-ca-empty.crl"),
+	.Device_CA_Revokes_SVN07   = #load("testdata/pluton/device-ca-revokes-svn07.crl"),
+	.SVN04_Empty               = #load("testdata/pluton/svn04-empty.crl"),
+	.SVN04_Revokes_EK          = #load("testdata/pluton/svn04-revokes-ek.crl"),
+	.SVN07_Empty               = #load("testdata/pluton/svn07-empty.crl"),
+	.SVN07_Revokes_EK          = #load("testdata/pluton/svn07-revokes-ek.crl"),
+}
+
+// May 2026: after every authority of the chain has started, and before the
+// expired variants' end.
+@(private)
+PLUTON_NOW :: time.Time{1_780_000_000 * 1e9}
+
+// Checks the Pluton EK certificate with the root and `bundled` in the store,
+// and `held` as the certificates the TPM holds. With `fetched`, the EK
+// certificate is given as one the receiver fetched rather than the TPM's.
+// Certificates in `broken` have their signature changed.
+@(private)
+check_pluton :: proc(
+	bundled: []Pluton_File,
+	held: []Pluton_File,
+	crls: []Pluton_File = nil,
+	fetched := false,
+	now := PLUTON_NOW,
+	broken: bit_set[Pluton_File] = {},
+) -> Ek_Check {
+	file :: proc(f: Pluton_File, broken: bit_set[Pluton_File]) -> []u8 {
+		return tampered(PLUTON[f]) if f in broken else PLUTON[f]
+	}
+	store: Trust_Store
+	trust_store_add(&store, PLUTON[.Root], true)
+	for f in bundled {
+		trust_store_add(&store, file(f, broken), false)
+	}
+	for f in crls {
+		ok := trust_store_add_crls(&store, PLUTON[f])
+		assert(ok)
+	}
+	chain := make([dynamic][]u8, context.temp_allocator)
+	for f in held {
+		append(&chain, file(f, broken))
+	}
+	ek := PLUTON[.EK]
+	keys := []Ek{{template = "L-1", nv_index = 0x01c00002, public = public_for(ek), certificate = nil if fetched else ek}}
+	return check_ek(keys, chain[:], ek if fetched else nil, &store, context.temp_allocator, now)
+}
+
+@(test)
+a_pluton_ek_certificate_chains_by_key_identifier :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	check := check_pluton({.ICA}, {.SVN07, .Device_CA})
+	testing.expect_value(t, check.problem, "")
+	testing.expect(t, check.verified)
+	testing.expect_value(t, check.issuer_matched_by, "key_id")
+	testing.expect_value(t, check.issuer, "O=LAC test,OU=FIRMWARE EKICA TEST0000,CN=LAC test PLUTON Firmware SVN04")
+	testing.expect_value(t, check.root, "O=LAC test,CN=LAC test Pluton root")
+	testing.expect_value(t, check.weak, "")
+	testing.expect_value(t, check.revocation, "unknown")
+
+	b := strings.builder_make(context.temp_allocator)
+	write_ek_check(&b, check)
+	testing.expect(t, strings.contains(strings.to_string(b), `SVN04","issuer_matched_by":"key_id","root":"O=LAC test,CN=LAC test Pluton root",`))
+
+	// In any order, and with the EK certificate fetched rather than held.
+	testing.expect_value(t, check_pluton({.ICA}, {.Device_CA, .SVN07}).issuer_matched_by, "key_id")
+	check = check_pluton({.ICA}, {.SVN07, .Device_CA}, fetched = true)
+	testing.expect(t, check.verified)
+	testing.expect_value(t, check.issuer_matched_by, "key_id")
+
+	// Without the certificates the TPM holds, nothing chains.
+	check = check_pluton({.ICA}, nil)
+	testing.expect_value(t, check.problem, "unknown issuer")
+	testing.expect_value(t, check.issuer_matched_by, "")
+	check = check_pluton({.ICA}, {.SVN07})
+	testing.expect_value(t, check.problem, "unknown issuer")
+}
+
+@(test)
+an_issuer_found_by_name_says_so :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	store := swtpm_store()
+	certificate := SWTPM_EK_RSA
+	keys := []Ek{{template = "L-1", public = public_for(certificate), certificate = certificate}}
+	check := check_ek(keys, nil, nil, &store, context.temp_allocator)
+	testing.expect(t, check.verified)
+	testing.expect_value(t, check.issuer_matched_by, "name")
+	b := strings.builder_make(context.temp_allocator)
+	write_ek_check(&b, check)
+	testing.expect(t, strings.contains(strings.to_string(b), `"issuer":"CN=swtpm-localca","issuer_matched_by":"name","root":`))
+
+	// The firmware authority under the name the EK certificate gives: by
+	// name, though the authority above it starts after the EK certificate.
+	check = check_pluton({.ICA}, {.SVN04, .SVN07, .Device_CA})
+	testing.expect_value(t, check.problem, "")
+	testing.expect_value(t, check.issuer_matched_by, "name")
+
+	// Where a certificate has the name, the key identifier is not tried,
+	// even if that certificate cannot have issued the EK certificate.
+	check = check_pluton({.ICA}, {.SVN04, .SVN07, .Device_CA}, broken = {.SVN04})
+	testing.expect_value(t, check.problem, "unknown issuer")
+	// Nor if it is not valid when it would need to be.
+	check = check_pluton({.ICA, .SVN04}, {.SVN07, .Device_CA}, now = time.Time{1_600_000_000 * 1e9})
+	testing.expect_value(t, check.problem, "unknown issuer")
+}
+
+@(test)
+a_key_identifier_is_matched_only_with_a_key_that_signed :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	// The name and key identifier of the firmware authority, another key.
+	check := check_pluton({.ICA}, {.SVN07_Other_Key, .Device_CA})
+	testing.expect(t, !check.verified)
+	testing.expect_value(t, check.problem, "unknown issuer")
+	// The right key in a certificate that is not an authority's.
+	check = check_pluton({.ICA}, {.SVN07_Not_CA, .Device_CA})
+	testing.expect_value(t, check.problem, "unknown issuer")
+	// The one with the key that signed is found among them.
+	check = check_pluton({.ICA}, {.SVN07_Other_Key, .SVN07, .Device_CA})
+	testing.expect(t, check.verified)
+	testing.expect_value(t, check.issuer_matched_by, "key_id")
+}
+
+@(test)
+only_a_certificate_the_tpm_holds_is_matched_by_key_identifier :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	// The firmware authority among the bundled ones, or added by the
+	// receiver, which go to the same store.
+	check := check_pluton({.ICA, .SVN07}, {.Device_CA})
+	testing.expect(t, !check.verified)
+	testing.expect_value(t, check.problem, "unknown issuer")
+	check = check_pluton({.ICA, .SVN07, .Device_CA}, nil)
+	testing.expect_value(t, check.problem, "unknown issuer")
+	check = check_pluton({.ICA, .SVN07, .Device_CA}, nil, fetched = true)
+	testing.expect_value(t, check.problem, "unknown issuer")
+	// Held by the TPM, the rest of the chain may be bundled.
+	check = check_pluton({.ICA, .Device_CA}, {.SVN07})
+	testing.expect(t, check.verified)
+	testing.expect_value(t, check.issuer_matched_by, "key_id")
+}
+
+@(test)
+above_the_ek_certificate_issuers_are_matched_by_name :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	// The firmware authority names an issuer no certificate has, though the
+	// device authority's key signed it and its key identifier says so.
+	check := check_pluton({.ICA}, {.SVN07_Renamed_Issuer, .Device_CA})
+	testing.expect(t, !check.verified)
+	testing.expect_value(t, check.problem, "unknown issuer")
+
+	// The firmware authority counts for the path length of those above it:
+	// the device authority allows none below it.
+	check = check_pluton({.ICA}, {.SVN07, .Device_CA_Pathlen0})
+	testing.expect(t, !check.verified)
+	testing.expect_value(t, check.problem, "unknown issuer")
+
+	// Name constraints above are not checked against the EK certificate
+	// here, so such a chain is refused, as LAC's own chain walk refuses it.
+	check = check_pluton({.ICA}, {.SVN07, .Device_CA_Name_Constraints})
+	testing.expect_value(t, check.problem, "unknown issuer")
+}
+
+@(test)
+an_authority_must_be_valid_when_the_ek_certificate_was_issued_or_now :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	// Valid from after the EK certificate's start until before now.
+	check := check_pluton({.ICA}, {.SVN07, .Device_CA_Expired})
+	testing.expect(t, !check.verified)
+	testing.expect_value(t, check.problem, "unknown issuer")
+
+	// Valid when the EK certificate was issued, expired now; the others valid
+	// only now.
+	check = check_pluton({.ICA_Expired}, {.SVN07, .Device_CA})
+	testing.expect_value(t, check.problem, "")
+	testing.expect(t, check.verified)
+	testing.expect_value(t, check.issuer_matched_by, "key_id")
+
+	// Before the device authority started, it is valid at neither.
+	check = check_pluton({.ICA}, {.SVN07, .Device_CA}, now = time.Time{1_735_689_600 * 1e9}) // 2025-01-01
+	testing.expect_value(t, check.problem, "unknown issuer")
+	// And the root too must be valid then or now.
+	check = check_pluton({.ICA}, {.SVN07, .Device_CA}, now = time.Time{2_524_608_000 * 1e9}) // 2050-01-01
+	testing.expect_value(t, check.problem, "unknown issuer")
 }

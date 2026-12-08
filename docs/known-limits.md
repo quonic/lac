@@ -97,11 +97,17 @@
   (roots of Infineon, NationZ, Nuvoton, Qualcomm and STMicro) verify too.
   Six of the collection's certificates (STMicro intermediates) are not strict
   DER, and are left out of the roots. Of its 335 intermediate authorities,
-  328 chain to a root LAC knows; `ekroots/MANIFEST` lists the other seven and
-  why. Four name their STMicro root in other string types than the root's
-  own certificate does, and names are matched byte for byte; three start
-  before their issuer does, so an EK certificate below them chains only if it
-  was issued after the issuer's start.
+  331 chain to a root LAC knows; `ekroots/MANIFEST` lists the other four and
+  why: they name their STMicro root in other string types than the root's
+  own certificate does, and names are matched byte for byte.
+- Issuers are found by name, except that an EK certificate whose issuer no
+  certificate is named after may chain through a certificate the TPM holds
+  with its key (`"issuer_matched_by":"key_id"`), as AMD Pluton TPMs need.
+  That is not done above the EK certificate, nor with a built-in or added
+  authority, nor where an authority of the chain has name constraints.
+- An authority of an EK certificate's chain is accepted if it is valid either
+  when the EK certificate was issued or now. One that has expired since makes
+  the revocation status `unknown`, never `good`.
 - The built-in roots are as of the last refresh (`roots_as_of` in the
   verdict), which a monthly job proposes when Microsoft's collection changes
   and which is made before each release; a receiver has it once it builds
