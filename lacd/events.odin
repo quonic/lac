@@ -43,6 +43,10 @@ handle_event :: proc "c" (ctx: rawptr, data: rawptr, size: c.size_t) -> c.int {
 		if size >= size_of(Connect_Event) {
 			on_connect_event(d, (^Connect_Event)(data))
 		}
+	case .Connect_Out:
+		if size >= size_of(Connect_Out_Event) {
+			on_connect_out_event(d, (^Connect_Out_Event)(data))
+		}
 	case .Module_Free:
 		if size >= size_of(Module_Free_Event) {
 			on_module_free_event(d, (^Module_Free_Event)(data))
@@ -99,6 +103,26 @@ on_connect_event :: proc(d: ^Daemon, ev: ^Connect_Event) {
 	finish_with_actor(d, ev.target_session, &b, &ev.actor)
 
 	report_actor(d, &ev.actor)
+}
+
+// A process of a session connected to a socket that a process outside it
+// listens on. The record goes to that session only: which local services a
+// game talks to is its own business. The listener is identified the way an
+// actor is, so a receiver can tell a Wine server, and which one, from a
+// display server or a sound server.
+on_connect_out_event :: proc(d: ^Daemon, ev: ^Connect_Out_Event) {
+	b := strings.builder_make(context.temp_allocator)
+	begin_event(&b, &ev.header, "connect_out")
+	fmt.sbprintf(
+		&b,
+		`"session":%d,"listener_tgid":%d,"listener_session":%d,"socket_type":"%s","listener_start_ns":%d,"listener_comm":`,
+		ev.session, ev.listener.tgid, ev.listener_session, socket_type_name(ev.socket_type), ev.listener.start_ns,
+	)
+	write_json_string(&b, ev.listener.comm[:])
+	strings.write_byte(&b, ',')
+	finish_with_actor(d, ev.session, &b, &ev.actor)
+
+	report_actor(d, &ev.listener)
 }
 
 // The SOCK_* numbers of include/linux/net.h, which are the same on every

@@ -739,6 +739,48 @@ check "a process that sent two is reported once" \
 	[ "$(count "$(connect_event "$dsession" "$dserver" 0 dgram)")" -eq 1 ]
 kill "$dlauncher" "$dserver" 2>/dev/null
 
+# A server outside any session that a game connects to, as a Wine server
+# does that was running before the game started.
+connect_out() { # connect_out <session> <listener pid> <listener's program>
+	echo "\"kind\":\"connect_out\",\"session\":$1,\"listener_tgid\":$2,\"listener_session\":0,\"socket_type\":\"stream\",\"listener_start_ns\":[0-9]*,\"listener_comm\":\"$3\",.*\"actor_comm\":\"poke\"}"
+}
+"$build/server" "$work/outside.sock" >"$work/outside.out" &
+outside=$!
+wait_for '^listening' "$work/outside.out" || not_ok "fixture: server outside any session"
+"$lac" run -- "$build/poke" connect "$work/outside.sock" &
+outward=$!
+wait "$outward" || not_ok "fixture: poke connect from a session to the outside"
+osession=$(session_of "$outward")
+check "a game connecting to a socket that a process outside its session listens on is reported" \
+	wait_for "$(connect_out "$osession" "$outside" server)"
+check "once, though it connected twice" [ "$(count "$(connect_out "$osession" "$outside" server)")" -eq 1 ]
+check "the listening process is named and hashed" \
+	wait_for "\"type\":\"actor\",\"tgid\":$outside,.*\"exe\":\"[^\"]*/server\",\"sha256\":\"$(sha256 "$build/server")\""
+if seen "\"kind\":\"connect_out\",\"session\":$lsession,"; then
+	not_ok "a game connecting to a server inside its session is not reported"
+else
+	ok "a game connecting to a server inside its session is not reported"
+fi
+kill "$outside"
+
+# A Wine server left over from the last launch, which exits by itself
+# shortly, and one that stays.
+cp "$(command -v sleep)" "$work/wineserver"
+"$work/wineserver" 1 &
+leftover=$!
+"$lac" run -- sh -c '[ ! -e "/proc/$1" ] && echo gone >"$2"' waiting "$leftover" "$work/leftover.out" \
+	2>"$work/leftover.err"
+check "lac run waits for a wineserver left over from an earlier launch to exit" \
+	grep -qx gone "$work/leftover.out"
+"$work/wineserver" 30 &
+kept=$!
+started=$(date +%s%N)
+"$lac" run -- true 2>"$work/kept.err"
+waited=$((($(date +%s%N) - started) / 1000000))
+check "but not for long, if one stays ($waited ms)" [ "$waited" -ge 3500 -a "$waited" -lt 10000 ]
+check "and says so" grep -q "is still running; starting all the same" "$work/kept.err"
+kill "$kept"
+
 LAC_SOCKET=$work/nowhere.sock "$build/lac" run -- sh -c 'exit 7' 2>"$work/unregistered.err"
 check "without lacd the launcher still starts the command" \
 	[ $? -eq 7 -a -s "$work/unregistered.err" ]

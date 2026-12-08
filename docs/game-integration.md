@@ -52,6 +52,12 @@ then Wine, Wine's server, and the game, so all of them are in the session.
 - If lacd cannot be reached, `lac run` says so and starts the command all the
   same; the game finds out when it asks for a report. With `--require` it
   exits with status 125 instead.
+- If a Wine server of the same user is running, `lac run` first waits up to
+  four seconds for it to exit, since the game's Wine processes would use it
+  and it is not in the session. Wine keeps its server for three seconds after
+  the last Wine process of a prefix exits, so one left over from the last
+  launch is gone by then. If it stays, `lac run` says so and starts the
+  command; the game's connection to it is reported as `connect_out`.
 - `lac report <after> <nonce>`, `lac attest <nonce>`, `lac eventlog` and
   `lac activate <challenge>` print exactly what `lac_report()`,
   `lac_attest()`, `lac_event_log()` and `lac_activate()` return

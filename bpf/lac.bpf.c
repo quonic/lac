@@ -146,6 +146,20 @@ struct {
 	__type(value, __u64); /* the process's start time */
 } connect_seen SEC(".maps");
 
+/* Which session has already been reported for connecting to which process. */
+struct connect_out_key {
+	__u64 session;
+	__u32 listener_tgid;
+	__u32 pad;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 4096);
+	__type(key, struct connect_out_key);
+	__type(value, __u64); /* the listener's start time */
+} connect_out_seen SEC(".maps");
+
 /* Indexed by enum lac_counter. */
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
@@ -513,61 +527,146 @@ static __always_inline void connect_event(__u64 session, __u64 actor_session,
 }
 
 /*
- * The session that the process which made a unix socket listen is in now,
- * for a socket that was not marked when it started listening: its process
- * joined a session only later, by registering. The kernel keeps that
- * process's id in the socket. 0 if it is in no session, is lacd, or is gone.
+ * The process that made a unix socket listen, which the kernel keeps in the
+ * socket, or NULL if it is gone. It must be released.
  */
-static __always_inline __u64 listener_session_now(struct pid *listener)
+static __always_inline struct task_struct *listener_task(struct pid *listener)
 {
 	struct task_struct *task;
-	__u64 session = 0;
 
 	if (!listener)
-		return 0;
+		return NULL;
 	task = bpf_task_from_pid(listener->numbers[0].nr);
 	if (!task)
-		return 0;
+		return NULL;
 	/* The number may have gone to another process since. */
-	if (task->thread_pid == listener && !is_lacd(task->tgid))
-		session = session_of(task);
-	bpf_task_release(task);
-	return session;
+	if (task->thread_pid != listener) {
+		bpf_task_release(task);
+		return NULL;
+	}
+	return task;
+}
+
+/* Describes a process other than the calling one. */
+static __always_inline void describe_task(struct lac_actor *actor,
+					  struct task_struct *task)
+{
+	struct mm_struct *mm = task->mm;
+	struct file *exe = mm ? mm->exe_file : NULL;
+
+	actor->start_ns = task->group_leader->start_boottime;
+	if (exe) {
+		actor->exe_ino = exe->f_inode->i_ino;
+		actor->exe_dev = exe->f_inode->i_sb->s_dev;
+	}
+	actor->tgid = task->tgid;
+	actor->pid = task->pid;
+	actor->ppid = task->real_parent->tgid;
+	actor->uid = BPF_CORE_READ(task, real_cred, uid.val);
+	bpf_probe_read_kernel_str(actor->comm, sizeof(actor->comm), task->comm);
 }
 
 /*
- * A process from outside a session connecting to a socket of that session.
- * Nothing is wrong with that in itself, but it is how a process gets one
- * that is inside to act for it: under Wine, any program that joins a game's
- * Wine session can ask its server to read and write the game's memory, and
- * the kernel then only sees the server, which belongs to the game, doing it.
- * One event per connecting process and session.
+ * Reports that a process of `session` connected to a socket that a process
+ * outside it listens on, once per session and listening process.
+ */
+static __always_inline void connect_out_event(__u64 session, __u64 listener_session,
+					      __u32 listener_tgid,
+					      struct task_struct *listener,
+					      __u32 socket_type)
+{
+	struct connect_out_key key = {};
+	struct lac_connect_out_event *ev;
+	__u64 start_ns = 0;
+	__u64 *seen;
+
+	key.session = session;
+	key.listener_tgid = listener_tgid;
+	if (listener)
+		start_ns = listener->group_leader->start_boottime;
+	seen = bpf_map_lookup_elem(&connect_out_seen, &key);
+	if (seen && *seen == start_ns)
+		return;
+	bpf_map_update_elem(&connect_out_seen, &key, &start_ns, BPF_ANY);
+
+	ev = reserve_event(LAC_EVENT_CONNECT_OUT, sizeof(*ev));
+	if (!ev)
+		return;
+	fill_actor(&ev->actor);
+	__builtin_memset(&ev->listener, 0, sizeof(ev->listener));
+	ev->listener.tgid = listener_tgid;
+	if (listener)
+		describe_task(&ev->listener, listener);
+	ev->session = session;
+	ev->listener_session = listener_session;
+	ev->socket_type = socket_type;
+	ev->pad = 0;
+	bpf_ringbuf_submit(ev, 0);
+}
+
+/*
+ * A connection between a process of a session and a socket that a process
+ * outside it listens on, in either direction.
+ *
+ * Inward, nothing is wrong with it in itself, but it is how a process gets
+ * one that is inside to act for it: under Wine, any program that joins a
+ * game's Wine session can ask its server to read and write the game's
+ * memory, and the kernel then only sees the server, which belongs to the
+ * game, doing it. One event per connecting process and session.
+ *
+ * Outward, the game asks something outside the session to act for it. If
+ * that is a Wine server that was already running when the game started, it
+ * can do anything to the game on the game's behalf. One event per session
+ * and listening process.
+ *
+ * A listening socket is the session's if it was marked when it started to
+ * listen, or if the process that made it listen is in the session now: it
+ * may have registered only after it started listening.
  */
 SEC("lsm/unix_stream_connect")
 int BPF_PROG(lac_unix_stream_connect, struct sock *sock, struct sock *other,
 	     struct sock *newsk, int ret)
 {
 	struct pid *listener = other->sk_peer_pid;
+	__u32 listener_tgid = listener ? listener->numbers[0].nr : 0;
+	struct task_struct *owner = NULL;
 	__u64 actor_session;
 	__u64 *target;
-	__u64 session;
+	__u64 session = 0;
 
+	actor_session = session_of(bpf_get_current_task_btf());
 	target = bpf_sk_storage_get(&listening_sockets, other, 0, 0);
+	if (target && !actor_session) {
+		connect_event(*target, 0, listener_tgid, other->sk_type);
+		return ret;
+	}
+	if (!target && !actor_session && !listener)
+		return ret;
+
+	owner = listener_task(listener);
+	/* Whatever registers connects to lacd's own socket. */
+	if (owner && is_lacd(owner->tgid)) {
+		bpf_task_release(owner);
+		return ret;
+	}
 	if (target) {
 		session = *target;
-	} else {
-		session = listener_session_now(listener);
-		if (!session)
-			return ret;
+	} else if (owner) {
+		session = session_of(owner);
 		/* So that the next connect finds it marked. */
-		bpf_sk_storage_get(&listening_sockets, other, &session,
-				   BPF_SK_STORAGE_GET_F_CREATE);
+		if (session)
+			bpf_sk_storage_get(&listening_sockets, other, &session,
+					   BPF_SK_STORAGE_GET_F_CREATE);
 	}
-	actor_session = session_of(bpf_get_current_task_btf());
-	if (actor_session == session)
-		return ret;
-	connect_event(session, actor_session,
-		      listener ? listener->numbers[0].nr : 0, other->sk_type);
+	if (session != actor_session) {
+		if (session)
+			connect_event(session, actor_session, listener_tgid, other->sk_type);
+		if (actor_session && listener_tgid)
+			connect_out_event(actor_session, session, listener_tgid, owner,
+					  other->sk_type);
+	}
+	if (owner)
+		bpf_task_release(owner);
 	return ret;
 }
 

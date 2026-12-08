@@ -47,6 +47,7 @@ enum lac_event_kind {
 	LAC_EVENT_PERF = 7,
 	LAC_EVENT_MODULE_FREE = 8,
 	LAC_EVENT_CONNECT = 9,
+	LAC_EVENT_CONNECT_OUT = 11,
 };
 
 /* Starts every record in the ring buffer. */
@@ -233,6 +234,24 @@ struct lac_connect_event {
 	__u32 socket_type;
 };
 
+/*
+ * A process of a session connected to a unix socket that a process outside
+ * the session listens on. Sent once per session and listening process.
+ */
+struct lac_connect_out_event {
+	struct lac_event_header header;
+	/* The process of the session that connected. */
+	struct lac_actor actor;
+	/* The process that started listening on the socket; tgid only if it is gone. */
+	struct lac_actor listener;
+	__u64 session;
+	/* 0 unless the listener is part of another session. */
+	__u64 listener_session;
+	/* SOCK_STREAM or SOCK_SEQPACKET. */
+	__u32 socket_type;
+	__u32 pad;
+};
+
 /* A kernel module was removed, or its loading failed after it was reported. */
 struct lac_module_free_event {
 	struct lac_event_header header;
@@ -306,6 +325,7 @@ _Static_assert(sizeof(struct lac_access_event) == 104, "lac_access_event layout 
 _Static_assert(sizeof(struct lac_map_event) == 48, "lac_map_event layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_process_event) == 48, "lac_process_event layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_connect_event) == 104, "lac_connect_event layout changed; update lacd/kernel.odin");
+_Static_assert(sizeof(struct lac_connect_out_event) == 160, "lac_connect_out_event layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_module_free_event) == 136, "lac_module_free_event layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_task_record) == 24, "lac_task_record layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_prog_record) == 40, "lac_prog_record layout changed; update lacd/kernel.odin");

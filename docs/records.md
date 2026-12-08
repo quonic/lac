@@ -35,6 +35,7 @@ dropped. Their `kind` is one of:
 | `bpf_prog` | An eBPF program was loaded | `prog_type`, `attach_type`, `name`, `actor_*` |
 | `kernel_access` | A process opened a way into kernel or physical memory | `access`, `actor_*` |
 | `connect` | A process from outside a session connected to a unix socket that a process of the session listens on, or sent a datagram to a unix socket that a process of the session made | `session`, `listener_tgid`, `actor_session`, `socket_type`, `actor_*` |
+| `connect_out` | A process of a session connected to a unix socket that a process outside the session listens on | `session`, `listener_tgid`, `listener_session`, `listener_comm`, `socket_type`, `actor_*` |
 
 In an `access_check`, `actor_session` is 0 unless the actor is itself part of
 a registered game; when it equals `session`, the game is touching its own
@@ -56,9 +57,19 @@ session's if a process of the session made it; sending to it, or connecting
 a datagram socket to it, is a `connect` with `socket_type` `dgram`, and
 `listener_tgid` is the process that made it.
 
+A `connect_out` is the other direction: a process of a session connected to
+a socket whose listening process is outside the session, in no session
+(`listener_session` 0) or in another one. It goes to that session only, and
+is sent once per session and listening process; the listener is described in
+an `actor` record, with its program and hash. A Wine server that was already
+running when the game started is not part of the game's session, and can do
+anything to the game on the game's behalf, so this is how it shows up. So do
+the display server, the sound server, D-Bus and the Steam client, which a
+game also talks to.
+
 An `actor` record follows the first attach-level `access_check` by a process,
 and its first `perf`, `module_load`, `bpf_prog`, `kernel_access` or `connect`
-event.
+event. The listening process of a `connect_out` gets one too.
 
 An `exec_map` event says that something changed, not what the process now
 holds. A JIT compiler changes its memory thousands of times a second, so
