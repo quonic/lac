@@ -57,6 +57,8 @@ Daemon :: struct {
 	next_session: u64,
 	// Processes of registered games, by thread-group id.
 	processes:    map[u32]^Process,
+	// Last given out to a Process; see settle_mapping.
+	process_serial: u64,
 	// Actors already reported.
 	actors:       map[Actor_Id]struct{},
 	// Digests of files as they were, and what waits for one; see hashing.odin.
