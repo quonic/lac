@@ -11,6 +11,36 @@ ODIN    ?= odin
 
 BPF_ARCH := $(shell uname -m | sed -e 's/x86_64/x86/' -e 's/aarch64/arm64/')
 
+# Which libbpf lacd is linked with: "bundled", the pinned copy in
+# third_party/libbpf, statically; or "system", the distribution's, as a
+# shared library, with its headers in LIBBPF_INCLUDEDIR and, if the linker
+# does not look there anyway, the library in LIBBPF_LIBDIR.
+LIBBPF ?= bundled
+ifeq ($(LIBBPF),system)
+LIBBPF_INCLUDEDIR ?= $(or $(shell pkg-config --variable=includedir libbpf 2>/dev/null),/usr/include)
+LIBBPF_LIBDIR     ?=
+LIBBPF_DEP        :=
+LACD_FLAGS        := -define:LAC_SYSTEM_LIBBPF=true $(if $(LIBBPF_LIBDIR),-extra-linker-flags:"-L$(LIBBPF_LIBDIR)")
+# libbpf before 1.7 declares bpf_d_path() as taking a path that is not
+# const, while the kernel's file->f_path is: a warning there, not an error.
+BPF_CFLAGS        := -Wno-error=incompatible-pointer-types-discards-qualifiers
+else ifeq ($(LIBBPF),bundled)
+LIBBPF_INCLUDEDIR := $(LIBBPF_OUT)
+LIBBPF_DEP        := $(LIBBPF_A)
+LACD_FLAGS        :=
+BPF_CFLAGS        :=
+else
+$(error LIBBPF must be "bundled" or "system")
+endif
+
+# The kernel's BTF that vmlinux.h is made from. A release tarball carries the
+# header it was made with, in bpf/vmlinux.h, so that what it builds does not
+# depend on the kernel of the machine building it.
+VMLINUX_BTF ?= /sys/kernel/btf/vmlinux
+
+# The version "make dist" names the tarball with.
+VERSION ?= $(shell git describe --tags --always 2>/dev/null || echo 0)
+
 # Where "make install" puts things, below DESTDIR.
 PREFIX     ?= /usr/local
 BINDIR     ?= $(PREFIX)/bin
@@ -28,8 +58,14 @@ ifneq ($(shell command -v $(MINGW_CC) 2>/dev/null),)
 FIXTURES += $(BUILD)/wingame.exe
 endif
 
-.PHONY: all check vm-test vm-test-service vm-test-selinux install uninstall selinux selinux-check clean
-all: $(BUILD)/lacd $(BUILD)/lac $(BUILD)/lac-verify $(BUILD)/lac-hwcheck $(FIXTURES) check
+.PHONY: all build fixtures check vm-test vm-test-service vm-test-selinux install uninstall selinux selinux-check dist clean
+all: build $(BUILD)/lac-hwcheck fixtures check
+
+# What "make install" installs, and nothing else.
+build: $(BUILD)/lacd $(BUILD)/lac $(BUILD)/lac-verify $(BUILD)/liblac_client.a
+
+# The stand-ins the VM tests run.
+fixtures: $(FIXTURES)
 
 # Static libbpf and its headers, from the pinned submodule. Built
 # position-independent because Odin links executables as PIE.
@@ -42,22 +78,24 @@ $(LIBBPF_A): $(wildcard $(LIBBPF_SRC)/*.[ch]) $(LIBBPF_SRC)/Makefile
 $(LIBBPF_SRC)/Makefile:
 	git submodule update --init third_party/libbpf
 
-# Kernel type definitions for the build machine. CO-RE relocations make the
-# compiled object portable to other kernels.
+# Kernel type definitions: the release tarball's, or else those of the kernel
+# the build machine runs. CO-RE relocations make the compiled object portable
+# to other kernels.
 $(BUILD)/vmlinux.h:
 	@mkdir -p $(BUILD)
-	$(BPFTOOL) btf dump file /sys/kernel/btf/vmlinux format c > $@
+	if [ -e bpf/vmlinux.h ]; then cp bpf/vmlinux.h $@; \
+	else $(BPFTOOL) btf dump file $(VMLINUX_BTF) format c > $@; fi
 
 # -fms-extensions: recent kernels embed tagged structs anonymously, and
 # vmlinux.h reproduces that; without the flag those members are dropped.
-$(BUILD)/lac.bpf.o: bpf/lac.bpf.c bpf/lac_event.h $(BUILD)/vmlinux.h $(LIBBPF_A)
+$(BUILD)/lac.bpf.o: bpf/lac.bpf.c bpf/lac_event.h $(BUILD)/vmlinux.h $(LIBBPF_DEP)
 	$(CLANG) -g -O2 -Wall -Werror -target bpf -mcpu=v3 -D__TARGET_ARCH_$(BPF_ARCH) \
-		-fms-extensions -Wno-microsoft-anon-tag \
-		-I$(BUILD) -I$(LIBBPF_OUT) -Ibpf -c $< -o $(BUILD)/lac.bpf.unlinked.o
+		-fms-extensions -Wno-microsoft-anon-tag $(BPF_CFLAGS) \
+		-I$(BUILD) -I$(LIBBPF_INCLUDEDIR) -Ibpf -c $< -o $(BUILD)/lac.bpf.unlinked.o
 	$(BPFTOOL) gen object $@ $(BUILD)/lac.bpf.unlinked.o
 
-$(BUILD)/lacd: $(wildcard lacd/*.odin lacd/crosscheck/*.odin lacd/buildid/*.odin evidence/*.odin tpm/*.odin) $(BUILD)/lac.bpf.o $(LIBBPF_A)
-	$(ODIN) build lacd -out:$@ -o:speed -vet
+$(BUILD)/lacd: $(wildcard lacd/*.odin lacd/crosscheck/*.odin lacd/buildid/*.odin evidence/*.odin tpm/*.odin) $(BUILD)/lac.bpf.o $(LIBBPF_DEP)
+	$(ODIN) build lacd -out:$@ -o:speed -vet $(LACD_FLAGS)
 
 # The client as a program. Without a C library and linked statically, so
 # that it also runs inside a container that has other libraries.
@@ -106,11 +144,23 @@ $(BUILD)/wingame.exe: tests/fixtures/wingame.c
 
 # Fails if the BPF object can read or write user memory.
 check: $(BUILD)/lac.bpf.o
-	tools/check-bpf-no-usermem $<
+	tools/check-bpf-no-usermem $< $(LIBBPF_INCLUDEDIR)/bpf/bpf_helper_defs.h
 	$(ODIN) test lacd/crosscheck -out:$(BUILD)/crosscheck-test -vet
 	$(ODIN) test lacd/buildid -out:$(BUILD)/buildid-test -vet
 	$(ODIN) test evidence -out:$(BUILD)/evidence-test -vet
 	$(ODIN) test ekroots -out:$(BUILD)/ekroots-test -vet
+
+# A source tarball that builds offline: the files git has, and the
+# vmlinux.h made from VMLINUX_BTF. It has no third_party/libbpf, so it builds
+# with LIBBPF=system.
+dist: $(BUILD)/vmlinux.h
+	rm -rf $(BUILD)/dist
+	mkdir -p $(BUILD)/dist
+	git archive --format=tar --prefix=lac-$(VERSION)/ HEAD | tar -x -C $(BUILD)/dist
+	cp $(BUILD)/vmlinux.h $(BUILD)/dist/lac-$(VERSION)/bpf/vmlinux.h
+	tar -C $(BUILD)/dist --sort=name --owner=0 --group=0 --numeric-owner \
+		--mtime=@$$(git log -1 --format=%ct) -czf $(BUILD)/lac-$(VERSION).tar.gz lac-$(VERSION)
+	@echo $(BUILD)/lac-$(VERSION).tar.gz
 
 # Boots a throwaway VM and runs the end-to-end tests inside it as root.
 vm-test: all

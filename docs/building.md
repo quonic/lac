@@ -5,7 +5,9 @@
 - Linux 6.12 or later, built with BTF and with the BPF LSM active (`bpf` in
   `/sys/kernel/security/lsm`).
 - To build: `clang`, `llvm-objdump`, `bpftool`, `odin`, a C compiler, and the
-  development files for libelf, zlib and zstd.
+  development files for libelf, zlib and zstd. The Odin release LAC is built
+  with is `dev-2026-12`; Odin makes no promise that its language or library
+  stay the same from one release to the next, so another may not work.
 - To test: `virtme-ng`, QEMU, and access to `/dev/kvm`. No root on the host.
   With `swtpm` installed the guest gets a software TPM and the attestation
   tests run; without it they are skipped. Those tests also use `openssl` and
@@ -30,6 +32,47 @@ make
 
 `make` also runs the unit tests of `lacd/crosscheck`, `lacd/buildid` and `evidence`, which
 need no VM.
+
+`make` builds everything: what is installed, `lac-hwcheck`, the stand-ins the
+VM tests run, and the unit tests. The parts have targets of their own:
+
+| Target | What it does |
+|---|---|
+| `make build` | What `make install` installs, and nothing else |
+| `make check` | The unit tests, and the check that the eBPF object cannot touch user memory |
+| `make fixtures` | The stand-in games and cheat of the VM tests |
+| `make dist` | A source tarball, `build/lac-<VERSION>.tar.gz` (see below) |
+
+lacd links libbpf statically, from the copy pinned in `third_party/libbpf`
+that `git submodule update --init` fetches. `make LIBBPF=system` links the
+distribution's shared libbpf instead, with its headers from
+`pkg-config --variable=includedir libbpf` (`LIBBPF_INCLUDEDIR` and
+`LIBBPF_LIBDIR` name other places). The tests have run with libbpf 1.7.0
+(the pinned copy) and with Fedora 44's 1.6.3.
+
+`build/vmlinux.h`, the kernel's types that the eBPF programs are compiled
+against, is made from the BTF of the kernel the machine runs
+(`/sys/kernel/btf/vmlinux`, or `VMLINUX_BTF=<file>`), unless there is a
+`bpf/vmlinux.h`. CO-RE makes the object portable to other kernels either way.
+
+### A release tarball
+
+```sh
+make dist VERSION=0.1.0
+```
+
+makes `build/lac-0.1.0.tar.gz`: the files git has at `HEAD`, plus the
+`vmlinux.h` of the machine making it, as `bpf/vmlinux.h`. It holds no
+`third_party/libbpf`, so it builds with `LIBBPF=system`, and it builds
+offline and without looking at the building machine's kernel:
+
+```sh
+tar xf lac-0.1.0.tar.gz && cd lac-0.1.0
+make build check LIBBPF=system
+```
+
+The Fedora package is built that way; see `packaging/rpm/lac.spec` and
+[installing.md](installing.md#from-a-package).
 
 ## Testing in a VM
 

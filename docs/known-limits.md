@@ -26,8 +26,9 @@
   last launch does three seconds after its last client. One that stays is
   reported through the game's `connect_out` to it, and what it does to the
   game as access from outside.
-- There is no distribution package. One would need the Odin compiler to be
-  packaged first.
+- There is a package for Fedora only. It builds in mock, but has not yet
+  been published in COPR or installed from; see
+  [installing.md](installing.md#from-a-package).
 - The program of a process that attaches and exits before lacd has looked
   at it is found by the path the kernel side recorded. If that file was
   deleted or replaced in the meantime, the `actor` record names it but has
