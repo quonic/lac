@@ -252,8 +252,10 @@ LOGS :: [Measurement_Log]Log_State {
 @(private = "file")
 CMDLINE :: "root=/dev/sda1 quiet \"x\"\x01 caf\u00e9"
 
+// `bitmap` is the registers the quote says it covers, as the TPM writes
+// them; by default the first len(quoted_values).
 @(private)
-make_quote :: proc(nonce: string, quoted_values, sent_values: []Digest) -> (q: Quoted) {
+make_quote :: proc(nonce: string, quoted_values, sent_values: []Digest, bitmap: []u8 = nil) -> (q: Quoted) {
 	ak_private: ecdsa.Private_Key
 	assert(ecdsa.private_key_generate(&ak_private, .SECP256R1))
 	ak: [AK_SIZE]u8
@@ -280,9 +282,14 @@ make_quote :: proc(nonce: string, quoted_values, sent_values: []Digest) -> (q: Q
 	put(&quote, 0x2024, 8) // firmware
 	put(&quote, 1, 4) // one selection
 	put(&quote, TPM_ALG_SHA256, 2)
-	put(&quote, 3, 1)
-	mask := u32(1) << uint(len(quoted_values)) - 1
-	append(&quote, u8(mask), u8(mask >> 8), u8(mask >> 16))
+	if bitmap == nil {
+		mask := u32(1) << uint(len(quoted_values)) - 1
+		put(&quote, 3, 1)
+		append(&quote, u8(mask), u8(mask >> 8), u8(mask >> 16))
+	} else {
+		put(&quote, u64(len(bitmap)), 1)
+		append(&quote, ..bitmap)
+	}
 	put(&quote, len(digest), 2)
 	append(&quote, ..digest[:])
 
@@ -326,6 +333,29 @@ an_attestation_verifies :: proc(t: ^testing.T) {
 
 	enrolled := verify_attestation(q.record, {nonce = NONCE, key = q.key, ak = q.ak}, context.temp_allocator)
 	testing.expect(t, enrolled.valid)
+}
+
+// A TPM has registers 0 to 23. A selection may be written in more bytes
+// than that needs, but one that names register 24 or above is refused,
+// though it is signed and its values match.
+@(test)
+a_quote_of_a_register_past_23_is_refused :: proc(t: ^testing.T) {
+	values := some_registers()[:1]
+
+	beyond := make_quote(NONCE, values, values, {0x00, 0x00, 0x00, 0x01})
+	testing.expect_value(
+		t,
+		verify_attestation(beyond.record, {nonce = NONCE, key = beyond.key}, context.temp_allocator).problem,
+		"not a quote of SHA-256 registers",
+	)
+
+	for bitmap in ([][]u8{{0x01, 0x00, 0x00}, {0x01, 0x00, 0x00, 0x00}}) {
+		q := make_quote(NONCE, values, values, bitmap)
+		result := verify_attestation(q.record, {nonce = NONCE, key = q.key}, context.temp_allocator)
+		testing.expect_value(t, result.problem, "")
+		testing.expect(t, result.valid)
+		testing.expect_value(t, result.pcr_mask, 1)
+	}
 }
 
 // Version 4 had the checkpoint and the kernel command line but not the
