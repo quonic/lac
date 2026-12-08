@@ -21,7 +21,7 @@ SELINUXDIR ?= $(PREFIX)/share/selinux/packages
 
 FIXTURES := $(BUILD)/poke $(BUILD)/game $(BUILD)/reporter $(BUILD)/server $(BUILD)/libinject.so
 
-.PHONY: all check vm-test vm-test-service install uninstall selinux selinux-check clean
+.PHONY: all check vm-test vm-test-service vm-test-selinux install uninstall selinux selinux-check clean
 all: $(BUILD)/lacd $(BUILD)/lac $(BUILD)/lac-verify $(BUILD)/lac-hwcheck $(FIXTURES) check
 
 # Static libbpf and its headers, from the pinned submodule. Built
@@ -114,6 +114,14 @@ vm-test-service: all
 	rm -rf $(BUILD)/stage
 	$(MAKE) install PREFIX=/usr DESTDIR=$(BUILD)/stage
 	tools/vmtest service
+
+# lacd as a service with the SELinux module, where SELinux enforces and the
+# files are labeled as on a real installation: a Fedora Cloud image in a
+# throwaway VM. See tools/vmtest-selinux.
+vm-test-selinux: all $(BUILD)/lac.pp
+	rm -rf $(BUILD)/stage-selinux
+	$(MAKE) install PREFIX=/usr DESTDIR=$(BUILD)/stage-selinux
+	tools/vmtest-selinux $(BUILD)/stage-selinux
 
 # The client library for a game's build to link, where its source is not
 # compiled in.

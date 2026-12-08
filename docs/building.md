@@ -13,6 +13,8 @@
   games in containers (`bwrap`), games in the Steam Linux Runtime (Steam's
   "sniper" runtime, installed for the current user), and lacd in its SELinux
   domain (`checkpolicy`, `policycoreutils`, and a machine that uses SELinux).
+  `make vm-test-selinux` needs `genisoimage`, `curl` and `gpgv` as well, and
+  downloads a Fedora Cloud image.
 
 ## Building
 
@@ -59,6 +61,30 @@ everything the unit takes away. This uses a mode that virtme-ng calls
 experimental, and the guest starts this machine's own services as well, since
 its files are this machine's; it has passed here and may not everywhere. Its
 log is `build/vm-test-service.log`.
+
+### SELinux where it enforces
+
+```sh
+make vm-test-selinux
+```
+
+boots a Fedora Cloud image in a throwaway VM, where SELinux enforces and the
+files carry the labels of a real installation, which virtme-ng's guests do
+not have. It installs LAC there with `make install`, loads the SELinux
+module as a package would, and starts lacd from its unit. A game registers
+as root, and as a confined user (`user_t`) and a confined administrator
+(`staff_t`) logged in over ssh; lacd hashes files, reports an access, and the
+TPM vouches for its key. The test fails if SELinux refused lacd anything, or
+refused a game anything of lacd's. It also makes the domain permissive and
+back, as [installing.md](installing.md#selinux) says to.
+
+The image is downloaded the first time, about 600 MB, into `build/fedora`,
+and checked against the release's checksums, which are checked against
+Fedora's signing key in `/etc/pki/rpm-gpg` where there is one. The VM writes
+nothing back to it. It needs `qemu-system-x86_64`, `genisoimage`, `curl` and
+`gpgv`, and `swtpm` for the TPM tests. `LAC_FEDORA=45 make vm-test-selinux`
+boots another release; the default is this machine's, if it runs Fedora, and
+44 otherwise. Its log is `build/vm-test-selinux.log`.
 
 Do not load the BPF programs or run the fixtures on a machine you care about;
 `guest.sh` refuses to run outside the guest for that reason.

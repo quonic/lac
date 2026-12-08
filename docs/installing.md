@@ -180,14 +180,25 @@ uninstall` only removes the file.
 policy into a file, the way `semodule -i` would link it into the system, to
 show that it fits. That loads nothing and needs no privileges.
 
-The domain is permissive: what the module's rules do not allow is logged and
-allowed all the same. The tests run lacd in the domain, with the machine's
-policy and the module loaded in the guest, and lacd did its work without
-needing anything outside the rules; but the guest's files have no labels, so
-the rules about files have never been put to the test, and neither has being
-started by systemd on a machine where SELinux refuses things. Look at
-`ausearch -m avc -c lacd` on a real machine before taking `permissive` out
-of the module.
+The domain enforces: what the module's rules do not allow, lacd is refused.
+`make vm-test-selinux` checks that against Fedora's policy, on a Fedora
+system where SELinux enforces (see [building.md](building.md#selinux-where-it-enforces)).
+On a system whose policy differs and refuses lacd something it needs, the
+domain can be made permissive again, without rebuilding the module:
+
+```sh
+sudo semanage permissive -a lacd_t
+sudo systemctl restart lacd
+```
+
+SELinux then logs what it would have refused, `sudo ausearch -m avc -c lacd`
+shows it, and `sudo semanage permissive -d lacd_t` makes the domain enforce
+again. `semanage` is in the `policycoreutils-python-utils` package.
+
+The module lets every process connect to lacd's socket, as the socket's
+file mode does: games run in whatever domain their user's session has, such
+as `user_t` for a confined user, and SELinux adds no limit of its own on who
+may register.
 
 SELinux is asked before LAC's kernel side is. What SELinux refuses a process,
 LAC never hears of. The same goes for lacd's test of its own hooks, which has
