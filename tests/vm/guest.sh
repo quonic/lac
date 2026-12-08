@@ -266,7 +266,8 @@ else
 	ok "replacing a mapped library by rename is not reported"
 fi
 
-if seen '"kind":"access_check".*"actor_comm":"lacd"'; then
+# Its threads are named lacd-hash and lacd-tpm.
+if seen '"kind":"access_check".*"actor_comm":"lacd'; then
 	not_ok "lacd's own inspection of the game is not reported"
 else
 	ok "lacd's own inspection of the game is not reported"
@@ -630,6 +631,23 @@ if [ -e /dev/tpmrm0 ]; then
 	check "the TPM's key is the same the next time" \
 		attested --nonce "$nonce" --key "$key" --ak "$ak" <"$work/attestation"
 
+	# While lacd's thread for the TPM waits for the TPM, the rest of lacd
+	# answers other requests: a report is sent once that thread is in the
+	# middle of a command, and arrives before the attestation does.
+	tpm_thread=$(grep -lx lacd-tpm /proc/"$lacd"/task/*/comm | cut -d/ -f5)
+	sleep 1.1
+	LAC_SOCKET=$socket "$build/lac" run -- bash -c '
+		"$1" attest "$2" >"$3/slow.attestation" &
+		for _ in $(seq 5000); do
+			grep -q "^[01] " "$4" && break
+		done
+		"$1" report 0 "$5" >"$3/during.report"
+		[ -s "$3/slow.attestation" ] || echo first >"$3/order"
+		wait' during "$build/lac" "$(new_nonce)" "$work" \
+		"/proc/$lacd/task/$tpm_thread/syscall" "$(new_nonce)"
+	check "a report is answered while the TPM is busy with an attestation" \
+		[ -s "$work/during.report" -a -s "$work/slow.attestation" -a -e "$work/order" ]
+
 	# --- The TPM's endorsement key and its maker's certificate for it ---
 	if [ -n "$ek_roots" ]; then
 		check "the EK certificate chains to the TPM maker's root" \
@@ -938,6 +956,42 @@ else
 	fi
 	kill "$recycled"
 fi
+
+# --- Slow work while events keep coming ---
+
+# A game maps a large file, as large as lacd hashes, and then starts
+# processes as fast as it can, each start and end an event. Neither the
+# events nor the heartbeats may wait for the hash.
+truncate -s 4G "$work/large"
+beats_before=$(count '"type":"heartbeat"')
+dropped_before=$(grep '"type":"heartbeat"' "$events" | tail -n 1 | sed 's/.*"dropped":\([0-9]*\).*/\1/')
+"$lac" run -- bash -c '
+	"$1/poke" mapexec "$2/large" >"$2/large.out" &
+	mapper=$!
+	until grep -q "^mapped" "$2/large.out" 2>/dev/null; do sleep 0.01; done
+	# lacd looks at the mappings 50 ms after it hears of them.
+	sleep 0.1
+	burst=()
+	for _ in 1 2 3 4 5 6 7 8; do
+		"$1/poke" forks 5000 &
+		burst+=("$!")
+	done
+	wait "${burst[@]}"
+	kill "$mapper"' burst "$build" "$work"
+beats_after=$(count '"type":"heartbeat"')
+for _ in $(seq 30); do
+	[ "$(count '"type":"heartbeat"')" -gt "$beats_after" ] && break
+	sleep 0.1
+done
+check "a large file mapped executable is hashed" \
+	wait_for "\"type\":\"mapping\",.*\"path\":\"[^\"]*/large\",.*\"sha256\":\"$(sha256 "$work/large")\""
+dropped=$(grep '"type":"heartbeat"' "$events" | tail -n 1 | sed 's/.*"dropped":\([0-9]*\).*/\1/')
+check "no event is dropped while it is hashed (dropped: $dropped_before before, $dropped after)" \
+	[ "$dropped" = "$dropped_before" ]
+gap=$(grep '"type":"heartbeat"' "$events" | tail -n +"$beats_before" | sed 's/.*"uptime_ns":\([0-9]*\).*/\1/' |
+	awk 'NR > 1 && $1 - prev > most { most = $1 - prev } { prev = $1 } END { print int(most / 1000000) }')
+check "heartbeats keep their interval meanwhile (longest gap: $gap ms)" [ "$gap" -lt 1300 ]
+rm -f "$work/large"
 
 # Sequence numbers start at 0 and have no gaps when nothing was dropped.
 total=$(count '"type":"event"')

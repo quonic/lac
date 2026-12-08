@@ -51,7 +51,7 @@ require {
 	class file { entrypoint execute getattr map open read };
 	class lnk_file { getattr read };
 	class perf_event { cpu kernel open read write };
-	class process { getattr rlimitinh siginh noatsecure transition };
+	class process { fork getattr getsched setsched rlimitinh siginh noatsecure transition };
 	class process2 { nnp_transition nosuid_transition };
 	class sock_file { create getattr setattr unlink write };
 	class unix_stream_socket { accept bind create getattr getopt listen read setopt write };
@@ -121,6 +121,10 @@ allow lacd_t security_t:dir search;
 allow lacd_t security_t:file { getattr open read };
 allow lacd_t efivarfs_t:dir { getattr open read search };
 allow lacd_t efivarfs_t:file { getattr open read };
+
+# Its worker threads, which hash files and speak to the TPM. Starting one
+# reads lacd's scheduling policy and gives the thread the same.
+allow lacd_t self:process { fork getsched setsched };
 
 # The TPM, for attestation.
 allow lacd_t tpm_device_t:chr_file { getattr ioctl open read write };

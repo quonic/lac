@@ -47,8 +47,11 @@ MAX_RECORDED_MAPPINGS :: 1024
 
 Process :: struct {
 	session:          u64,
+	// Changes when the process runs another program; see settle_mapping.
+	serial:           u64,
 	// Files already reported as mapped executable in this process, with
-	// the digest reported, owned here.
+	// the digest reported, owned here: "" until the worker has read the
+	// file.
 	files:            map[File_Id]string,
 	// Files to hash again at the next snapshot, as they were changed.
 	recheck:          map[File_Id]struct{},
@@ -82,6 +85,7 @@ track_process :: proc(d: ^Daemon, tgid: u32, session: u64) -> ^Process {
 	}
 	p := new(Process)
 	p.session = session
+	p.serial = next_process_serial(d)
 	d.processes[tgid] = p
 	return p
 }
@@ -98,6 +102,11 @@ forget_process :: proc(d: ^Daemon, tgid: u32) {
 		free(p)
 		delete_key(&d.processes, tgid)
 	}
+}
+
+next_process_serial :: proc(d: ^Daemon) -> u64 {
+	d.process_serial += 1
+	return d.process_serial
 }
 
 schedule_snapshot :: proc(d: ^Daemon, p: ^Process, follow_up: bool) {
@@ -164,6 +173,7 @@ on_process_event :: proc(d: ^Daemon, ev: ^Process_Event) {
 		// for the next snapshot: the new program is mapped before this
 		// event, and the next snapshot lists it.
 		p := track_process(d, ev.tgid, ev.session)
+		p.serial = next_process_serial(d)
 		clear_files(p)
 		clear_seen(p)
 		p.anon = {}
@@ -206,26 +216,22 @@ snapshot :: proc(d: ^Daemon, tgid: u32, p: ^Process) {
 			continue
 		}
 		id := File_Id{record.dev, record.ino}
-		known, reported := p.files[id]
+		reported := id in p.files
 		if reported && id not_in p.recheck {
 			continue
 		}
-		path, digest, problem := inspect_mapping(d, tgid, record)
+		path, request := inspect_mapping(d, tgid, record)
 		if reported {
 			// Hashed again because the file was changed; reported again
-			// only if the hash did change.
-			if digest == known {
-				continue
-			}
-			delete(known)
+			// only if the hash did change. Once for all its mappings.
+			delete_key(&p.recheck, id)
 		} else if path != "" {
 			p.seen[{record.ino, strings.clone(path)}] = {}
 		}
-		p.files[id] = strings.clone(digest)
-		emit_mapping(
-			d, tgid, p.session, path, id,
+		report_mapping(
+			d, tgid, p, path, id,
 			.Deleted in record.flags, .Memory in record.flags, .Writable in record.flags, false,
-			digest, problem,
+			request, reported,
 		)
 	}
 
@@ -239,9 +245,9 @@ snapshot :: proc(d: ^Daemon, tgid: u32, p: ^Process) {
 	}
 }
 
-// The path and hash of a listed mapping. The path lasts until the temporary
-// allocator is next emptied.
-inspect_mapping :: proc(d: ^Daemon, tgid: u32, record: ^Vma_Record) -> (path: string, digest: string, problem: string) {
+// The path of a listed mapping, and what it takes to name its hash. The path
+// lasts until the temporary allocator is next emptied.
+inspect_mapping :: proc(d: ^Daemon, tgid: u32, record: ^Vma_Record) -> (path: string, request: Hash_Request) {
 	// The kernel resolves this link to the mapped file itself, whatever has
 	// happened to its name since, and names it as the process sees it.
 	link := fmt.ctprintf("/proc/%d/map_files/%x-%x", tgid, record.start, record.end)
@@ -250,33 +256,87 @@ inspect_mapping :: proc(d: ^Daemon, tgid: u32, record: ^Vma_Record) -> (path: st
 	if .Deleted in record.flags {
 		path = strings.trim_suffix(path, " (deleted)")
 	}
-	if .Memory in record.flags {
-		problem = HASH_MEMORY_BACKED
-	} else {
-		digest, problem = hash_file(d, link)
+	request = Hash_Request{problem = HASH_MEMORY_BACKED}
+	if .Memory not_in record.flags {
+		request = look_at_file(d, link)
 	}
 	return
 }
 
-emit_mapping :: proc(
-	d: ^Daemon, tgid: u32, session: u64, path: string, id: File_Id,
-	deleted, memory_backed, writable, unmapped: bool, digest, problem: string,
+// Reports with a `mapping` record that process `p` has the file `id`
+// mapped, once the file's digest is known, and remembers that digest as
+// reported. After a change (`recheck`), the record is left out if the digest
+// is the one reported before.
+report_mapping :: proc(
+	d: ^Daemon, tgid: u32, p: ^Process, path: string, id: File_Id,
+	deleted, memory_backed, writable, unmapped: bool, request: Hash_Request, recheck: bool,
 ) {
-	b := strings.builder_make(context.temp_allocator)
-	fmt.sbprintf(&b, `{{"type":"mapping","session":%d,"tgid":%d,"path":`, session, tgid)
-	write_json_string_or_null(&b, path)
-	fmt.sbprintf(&b, `,"dev":%d,"ino":%d,"deleted":`, id.dev, id.ino)
-	write_json_bool(&b, deleted)
-	strings.write_string(&b, `,"memory_backed":`)
-	write_json_bool(&b, memory_backed)
-	strings.write_string(&b, `,"writable":`)
-	write_json_bool(&b, writable)
-	strings.write_string(&b, `,"unmapped":`)
-	write_json_bool(&b, unmapped)
-	strings.write_byte(&b, ',')
-	write_json_digest(&b, digest, problem)
-	strings.write_byte(&b, '}')
-	emit(d, session, strings.to_string(b))
+	note := Mapping_Note {
+		tgid    = tgid,
+		serial  = p.serial,
+		id      = id,
+		recheck = recheck,
+	}
+	if recheck {
+		note.previous = strings.clone(p.files[id])
+	} else if id not_in p.files {
+		// Reported from now on, as far as later snapshots go; the digest
+		// is filled in once it is known.
+		p.files[id] = ""
+	}
+	if !request.pending {
+		print := settle_mapping(d, &note, request.digest)
+		delete(note.previous)
+		if !print {
+			return
+		}
+	}
+
+	r := begin_record(p.session)
+	if request.pending {
+		r.mapping = note
+	}
+	b := &r.text
+	fmt.sbprintf(b, `{{"type":"mapping","session":%d,"tgid":%d,"path":`, p.session, tgid)
+	write_json_string_or_null(b, path)
+	fmt.sbprintf(b, `,"dev":%d,"ino":%d,"deleted":`, id.dev, id.ino)
+	write_json_bool(b, deleted)
+	strings.write_string(b, `,"memory_backed":`)
+	write_json_bool(b, memory_backed)
+	strings.write_string(b, `,"writable":`)
+	write_json_bool(b, writable)
+	strings.write_string(b, `,"unmapped":`)
+	write_json_bool(b, unmapped)
+	strings.write_byte(b, ',')
+	write_digest(d, r, request)
+	strings.write_byte(b, '}')
+	finish_record(d, r)
+}
+
+// What a `mapping` record waiting for its digest is about.
+Mapping_Note :: struct {
+	tgid:     u32,
+	serial:   u64,
+	id:       File_Id,
+	recheck:  bool,
+	// After a change, the digest reported before, owned here.
+	previous: string,
+}
+
+// Whether a `mapping` record whose file turned out to have `digest` is
+// printed. If it is, the digest is remembered as the one reported, unless
+// the process has exited or run another program since lacd looked.
+settle_mapping :: proc(d: ^Daemon, note: ^Mapping_Note, digest: string) -> bool {
+	if note.recheck && digest == note.previous {
+		return false
+	}
+	if p, ok := d.processes[note.tgid]; ok && p.serial == note.serial {
+		if reported, has := &p.files[note.id]; has {
+			delete(reported^)
+			reported^ = strings.clone(digest)
+		}
+	}
+	return true
 }
 
 record_mapped_file :: proc(p: ^Process, ev: ^Map_Event, path: string) {
@@ -322,17 +382,14 @@ report_unlisted :: proc(d: ^Daemon, tgid: u32, p: ^Process) {
 		if id in p.files || seen in p.seen {
 			continue
 		}
-		digest, problem: string
-		if memory {
-			problem = HASH_MEMORY_BACKED
-		} else {
-			digest, problem = hash_recorded_file(d, tgid, r.path, &r.file)
+		request := Hash_Request{problem = HASH_MEMORY_BACKED}
+		if !memory {
+			request = look_at_recorded_file(d, tgid, r.path, &r.file)
 		}
-		p.files[id] = strings.clone(digest)
-		emit_mapping(
-			d, tgid, p.session, path, id,
+		report_mapping(
+			d, tgid, p, path, id,
 			deleted, memory, .Writable in r.flags, true,
-			digest, problem,
+			request, false,
 		)
 	}
 }

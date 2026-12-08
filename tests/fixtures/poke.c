@@ -43,6 +43,12 @@
  * It can also stand in for a process trying to keep games from registering:
  *
  *   poke idle <socket>   hold 200 connections to lacd open without sending
+ *
+ * And for keeping lacd busy, from inside a session:
+ *
+ *   poke mapexec <file>  map <file> executable, say "mapped", and wait
+ *   poke forks <count>   start <count> processes that exit at once, one at a
+ *                        time, as fast as it can
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -61,6 +67,7 @@
 #include <sys/types.h>
 #include <sys/uio.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static unsigned long first_mapping(pid_t pid)
@@ -280,6 +287,43 @@ static int do_connect(const char *socket_path)
 	return 0;
 }
 
+static int do_mapexec(const char *path)
+{
+	struct stat st;
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+
+	if (fd < 0 || fstat(fd, &st) < 0) {
+		perror(path);
+		return 1;
+	}
+	if (mmap(NULL, st.st_size, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0) == MAP_FAILED) {
+		perror("mmap");
+		return 1;
+	}
+	printf("mapped\n");
+	fflush(stdout);
+	pause();
+	return 0;
+}
+
+static int do_forks(int count)
+{
+	pid_t child;
+	int i;
+
+	for (i = 0; i < count; i++) {
+		child = fork();
+		if (child < 0) {
+			perror("fork");
+			return 1;
+		}
+		if (child == 0)
+			_exit(0);
+		waitpid(child, NULL, 0);
+	}
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	int linger, status;
@@ -289,6 +333,10 @@ int main(int argc, char **argv)
 		return do_connect(argv[2]);
 	if (argc == 3 && !strcmp(argv[1], "idle"))
 		return do_idle(argv[2]);
+	if (argc == 3 && !strcmp(argv[1], "mapexec"))
+		return do_mapexec(argv[2]);
+	if (argc == 3 && !strcmp(argv[1], "forks"))
+		return do_forks(atoi(argv[2]));
 	if (argc == 3 && !strcmp(argv[1], "mapwrite"))
 		return do_mapwrite(argv[2]);
 	if (argc == 3 && !strcmp(argv[1], "uprobe"))
@@ -305,7 +353,9 @@ int main(int argc, char **argv)
 				"       poke initmod <module> [<decoy>]\n"
 				"       poke finitmod <module>\n"
 				"       poke connect <socket>\n"
-				"       poke idle <socket>\n");
+				"       poke idle <socket>\n"
+				"       poke mapexec <file>\n"
+				"       poke forks <count>\n");
 		return 2;
 	}
 	if (!strcmp(argv[1], "vmread")) {

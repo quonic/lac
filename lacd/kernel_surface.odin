@@ -36,19 +36,19 @@ on_module_event :: proc(d: ^Daemon, ev: ^Module_Event, exe: string) {
 
 	// A module given to the kernel from memory has no file to hash, and lacd
 	// does not read the memory it came from.
-	digest, problem := "", HASH_MEMORY_BACKED
+	request := Hash_Request{problem = HASH_MEMORY_BACKED}
 	if from_file {
-		digest, problem = hash_module_file(d, ev, path)
+		request = look_at_module_file(d, ev, path)
 	}
-	strings.builder_reset(&b)
-	strings.write_string(&b, `{"type":"module","name":`)
-	write_json_string(&b, ev.name[:])
-	strings.write_string(&b, `,"path":`)
-	write_json_string_or_null(&b, path)
-	strings.write_byte(&b, ',')
-	write_json_digest(&b, digest, problem)
-	strings.write_byte(&b, '}')
-	emit(d, 0, strings.to_string(b))
+	r := begin_record(0)
+	strings.write_string(&r.text, `{"type":"module","name":`)
+	write_json_string(&r.text, ev.name[:])
+	strings.write_string(&r.text, `,"path":`)
+	write_json_string_or_null(&r.text, path)
+	strings.write_byte(&r.text, ',')
+	write_digest(d, r, request)
+	strings.write_byte(&r.text, '}')
+	finish_record(d, r)
 
 	report_actor(d, &ev.actor, exe)
 	// Loading a module is the usual way the taint flags change.
@@ -84,10 +84,10 @@ on_module_free_event :: proc(d: ^Daemon, ev: ^Module_Free_Event) {
 // lacd has is a path, which can be made to lead somewhere else afterwards. So
 // the kernel side records which file it was and when it last changed, and
 // only a file that still matches is hashed.
-hash_module_file :: proc(d: ^Daemon, ev: ^Module_Event, path: string) -> (digest: string, problem: string) {
+look_at_module_file :: proc(d: ^Daemon, ev: ^Module_Event, path: string) -> (request: Hash_Request) {
 	// d_path can make paths longer than PATH_MAX, which do not fit.
 	if ev.path_len == -i32(linux.Errno.ENAMETOOLONG) {
-		return "", HASH_PATH_TOO_LONG
+		return {problem = HASH_PATH_TOO_LONG}
 	}
 	identity := File_Identity {
 		ino        = ev.file_ino,
@@ -96,7 +96,7 @@ hash_module_file :: proc(d: ^Daemon, ev: ^Module_Event, path: string) -> (digest
 		ctime_nsec = ev.file_ctime_nsec,
 	}
 	// The loading process has often exited already.
-	return hash_recorded_file(d, ev.actor.tgid, path, &identity)
+	return look_at_recorded_file(d, ev.actor.tgid, path, &identity)
 }
 
 on_bpf_prog_event :: proc(d: ^Daemon, ev: ^Bpf_Prog_Event, exe: string) {

@@ -69,6 +69,16 @@ record if the hash changed. Replacing the file, by writing a new one and
 renaming it over the old, changes nothing that is mapped and is not
 reported.
 
+## Order
+
+Records are printed in the order lacd has them complete, which for most is
+the order things happened in. Reading a file to hash it is left to a thread
+of lacd's own, so that events never wait for it; an `actor`, `mapping` or
+`module` record is printed once the files it names are read, and records of
+later events, a `heartbeat` among them, can come before it. Within one
+process, a `mapping` record still follows the `exec_map` event that led to
+it, and an `actor` record the event that made lacd look at the actor.
+
 An `exec_map` event says that something changed, not what the process now
 holds. A JIT compiler changes its memory thousands of times a second, so
 these are limited to one per process per second, except when a file is
@@ -177,7 +187,9 @@ Nothing below reads the memory of a process.
   be reading memory; anything that is not an ordinary file; files over 4 GiB;
   files that change while they are being read; module files whose path is
   longer than 4095 bytes (`path-too-long`). The record then has
-  `"sha256":null` and a `hash_error` saying which.
+  `"sha256":null` and a `hash_error` saying which. Files are read one at a
+  time; if 512 are already waiting when another is due, that one is not read,
+  and its `hash_error` is `busy`.
 
 The kernel side records the program of an `actor` too: its path, as the
 actor saw it, and which file it was. If the process has exited, or runs
