@@ -143,7 +143,7 @@ lac-verify attest … [--ek-roots <directory>] [--ek-roots-add <directory>] [--e
 
 ```json
 "ek":{"verified":true,"template":"L-1","certificate":"x509:9f2c…","manufacturer":"id:49465800","model":"…","version":"…",
-      "issuer":"CN=Infineon OPTIGA(TM) RSA Manufacturing CA …","root":"CN=Infineon OPTIGA(TM) RSA Root CA,…","roots_as_of":"2026-11-17",
+      "issuer":"CN=Infineon OPTIGA(TM) RSA Manufacturing CA …","issuer_matched_by":"name","root":"CN=Infineon OPTIGA(TM) RSA Root CA,…","roots_as_of":"2026-11-17",
       "revocation":"good","not_before":"…","not_after":"…","public":"0001000b…"}
 ```
 
@@ -155,6 +155,7 @@ lac-verify attest … [--ek-roots <directory>] [--ek-roots-add <directory>] [--e
 | `certificate` | `x509:` and the SHA-256 of the certificate |
 | `manufacturer`, `model`, `version` | What the certificate says the TPM is, as the TCG's attributes write it |
 | `issuer`, `root` | The authority that issued the certificate, and the root it chains to |
+| `issuer_matched_by` | Where the chain verified, how the certificate's issuer was found: `name`, or `key_id` for a certificate the TPM holds (see below) |
 | `roots_as_of` | The date of the collection the built-in roots come from; absent with `--ek-roots` |
 | `weak` | `sha1` if the chain verified only by accepting a signature made with SHA-1, or a revocation list signed with SHA-1 was relied on; absent otherwise |
 | `revocation` | Where the chain verified: `revoked`, `good` or `unknown`; see below |
@@ -162,11 +163,38 @@ lac-verify attest … [--ek-roots <directory>] [--ek-roots-add <directory>] [--e
 | `public` | The EK's public area, as the TPM gives it |
 
 What could be read is said even when the check fails, so that `issuer` names
-an authority missing from the roots. The chain is checked as of the
-certificate's `not_before`: EK certificates outlive the authorities that
-issued them, and a TPM is not less genuine when they expire. A failed check
-leaves the attestation valid; whether to accept a TPM without a verified EK
-is for the receiver to decide.
+an authority missing from the roots. A failed check leaves the attestation
+valid; whether to accept a TPM without a verified EK is for the receiver to
+decide.
+
+The chain is made of the built-in authorities (and those of `--ek-roots-add`
+or `--ek-roots`) and the certificates of its chain the TPM holds, which lacd
+reads along with the EK certificates. Its dates are checked like this:
+
+- The EK certificate is checked as of its own `not_before`. It is a maker's
+  statement about a key it made, which does not stop being true when an
+  authority above it expires.
+- Each authority above it, the root too, must be valid either as of the EK
+  certificate's `not_before` or now; each is judged by itself, so a chain
+  can have both kinds. EK certificates outlive the authorities that issued
+  them, and a TPM is not less genuine when they expire; and an authority a
+  TPM holds may have been certified again after the TPM was made, so that
+  it starts after the EK certificate.
+
+Everything else about the chain is checked as RFC 5280 has it: each
+signature, that each issuer is an authority allowed to sign certificates,
+path lengths, and critical extensions. Each certificate's issuer is found by
+name, with one exception. Where no certificate at all has the name the EK
+certificate gives as its issuer, a certificate the TPM holds (never a
+built-in or added one) is taken as its issuer if its subject key identifier
+is the EK certificate's authority key identifier and its key verifies the EK
+certificate's signature. The chain above it is found by name, as always,
+and must have no name constraints. The verdict then says
+`"issuer_matched_by":"key_id"`, where it otherwise says `"name"`. This is
+for AMD Pluton TPMs: their firmware authority was certified again under a
+new name ("PLUTON Firmware SVN07" for "SVN04", say) with the same key, and
+the TPM holds the new certificate, while its EK certificates still give the
+old name.
 
 Some makers' older authorities sign with SHA-1, and some sign on the P-521
 curve; core:crypto/x509 checks neither, so for those chains lac-verify walks
@@ -195,7 +223,9 @@ the chain but the root:
 
 A CRL counts only if its signature checks with the key of the certificate's
 issuer, whose certificate, if it says what its key may be used for, allows
-signing CRLs, and if it names that issuer as the certificate does. A CRL with
+signing CRLs, and if it names that issuer as the certificate does. For an
+issuer found by key identifier, that is the name the EK certificate gives,
+not the one in the certificate the TPM holds. A CRL with
 a critical extension lac-verify does not know is not used: that rules out
 delta CRLs, indirect CRLs and CRLs that cover only part of what an
 authority issued. If such a CRL is signed by the issuer and lists the

@@ -6,7 +6,9 @@ package evidence
 // the P-521 curve, which it has no code for. x509.verify_chain takes no hook
 // for a signature it cannot check, so for those chains LAC walks the chain
 // itself, by the same rules, checking those signatures with RSA's SHA-1
-// support and with p521.odin.
+// support and with p521.odin. verify_ek_chain adds what an EK certificate's
+// chain needs on top: its own rule for dates, and the one link that may be
+// found by key identifier.
 
 import "core:bytes"
 import "core:crypto/hash"
@@ -247,4 +249,185 @@ has_name_constraints :: proc(path: []^x509.Certificate) -> bool {
 		}
 	}
 	return false
+}
+
+// Checks the chain of an EK certificate, `leaf`, to one of `roots` through
+// `intermediates` (the bundled authorities and any the receiver added) and
+// `held` (the certificates the TPM holds besides its EK certificates). On
+// success the chain is leaf first and ends at the root, `weak` is as
+// verify_certificate_chain says, and `matched_by` says how the EK
+// certificate's own issuer was found: "name" or "key_id".
+//
+// Dates: the EK certificate is checked as of its own start of validity,
+// since it is a maker's statement about a key it made, which does not stop
+// being true when an authority above it expires. Each certificate above it,
+// the root too, must be valid either then or `now`: makers' authorities
+// expire before the EK certificates they issued, and the ones a TPM holds
+// may have been certified again after it was made, so as to start later.
+// That is decided here for each certificate by itself, before a path is
+// built; the path is then built and checked as of the EK certificate's
+// start, with each certificate that passed given to it as a copy valid at
+// that time, so that everything else about it is checked as before.
+//
+// Issuer: every link is found by name, as RFC 5280 has it, except where no
+// certificate at all has the name the EK certificate gives as its issuer.
+// Then, for that one link, a certificate the TPM holds can take its place if
+// its subject key identifier is the EK certificate's authority key
+// identifier and its key verifies the EK certificate's signature: a TPM
+// whose firmware authority was certified again under a new name, with the
+// same key, holds the new certificate, while its EK certificates still give
+// the old name (AMD Pluton's do). That certificate must be an authority
+// allowed to issue it, and the chain above it is found by name.
+verify_ek_chain :: proc(
+	leaf: ^x509.Certificate,
+	roots, intermediates, held: []^x509.Certificate,
+	now: time.Time,
+	allocator := context.allocator,
+) -> (
+	chain: []^x509.Certificate,
+	weak: string,
+	matched_by: string,
+	err: x509.Error,
+) {
+	at := leaf.not_before
+	dated: Dated
+	dated_roots := in_date(&dated, roots, at, now, allocator)
+	dated_intermediates := in_date(&dated, intermediates, at, now, allocator)
+	dated_held := in_date(&dated, held, at, now, allocator)
+	pool := make([dynamic]^x509.Certificate, 0, len(dated_intermediates) + len(dated_held), allocator)
+	append(&pool, ..dated_intermediates)
+	append(&pool, ..dated_held)
+
+	named := false
+	for list in ([][]^x509.Certificate{roots, intermediates, held}) {
+		for certificate in list {
+			named ||= bytes.equal(certificate.raw_subject, leaf.raw_issuer)
+		}
+	}
+	if named {
+		matched_by = "name"
+		chain, weak, err = verify_certificate_chain(leaf, dated_roots, pool[:], at, allocator)
+	} else {
+		matched_by = "key_id"
+		chain, weak, err = verify_by_key_id(leaf, dated_roots, pool[:], dated_held, at, allocator)
+	}
+	if err != .None {
+		return nil, "", "", err
+	}
+	// The originals, with their own dates, for what is made of the chain
+	// afterwards (whether a CRL can vouch for each, say).
+	for &certificate in chain[1:] {
+		for c, i in dated.copies {
+			if c == certificate {
+				certificate = dated.originals[i]
+				break
+			}
+		}
+	}
+	return
+}
+
+@(private = "file")
+Dated :: struct {
+	originals, copies: [dynamic]^x509.Certificate,
+}
+
+// The certificates of `list` valid at `at` or at `now`, each as a copy whose
+// validity is `at` alone.
+@(private = "file")
+in_date :: proc(dated: ^Dated, list: []^x509.Certificate, at, now: time.Time, allocator := context.allocator) -> []^x509.Certificate {
+	kept := make([dynamic]^x509.Certificate, 0, len(list), allocator)
+	for certificate in list {
+		if !x509.valid_at(certificate, at) && !x509.valid_at(certificate, now) {
+			continue
+		}
+		c := new_clone(certificate^, allocator)
+		c.not_before = at
+		c.not_after = at
+		append(&dated.originals, certificate)
+		append(&dated.copies, c)
+		append(&kept, c)
+	}
+	return kept[:]
+}
+
+// The link from `leaf` to one of `held` by key identifier, then the rest of
+// the chain from there by name. The rest is built with that certificate in
+// the leaf's place, so what it cannot see is checked here: that the
+// certificate may issue others, and the path lengths of those above it, for
+// which it counts. A path in which any certificate has name constraints is
+// refused, as walk_chain refuses it: their check would leave out the leaf.
+@(private = "file")
+verify_by_key_id :: proc(
+	leaf: ^x509.Certificate,
+	roots, intermediates, held: []^x509.Certificate,
+	at: time.Time,
+	allocator := context.allocator,
+) -> (
+	chain: []^x509.Certificate,
+	weak: string,
+	err: x509.Error,
+) {
+	if leaf.unhandled_critical {
+		return nil, "", .Unhandled_Critical_Extension
+	}
+	if !x509.valid_at(leaf, at) {
+		return nil, "", .Expired
+	}
+	saw_unsupported := false
+	// Without SHA-1 first, as verify_certificate_chain prefers.
+	for allow_sha1 in ([]bool{false, true}) {
+		for issuer in held {
+			if len(leaf.authority_key_id) == 0 ||
+			   !bytes.equal(issuer.subject_key_id, leaf.authority_key_id) ||
+			   !issuer_usable(issuer, at, 0) {
+				continue
+			}
+			#partial switch check_signature(leaf, issuer, allow_sha1) {
+			case .None:
+			case .Unsupported_Algorithm:
+				saw_unsupported = true
+				continue
+			case:
+				continue
+			}
+			rest, rest_weak, rest_err := verify_certificate_chain(issuer, roots, intermediates, at, allocator)
+			if rest_err == .Unsupported_Algorithm {
+				saw_unsupported = true
+			}
+			if rest_err != .None {
+				continue
+			}
+			full := make([]^x509.Certificate, len(rest) + 1, allocator)
+			full[0] = leaf
+			copy(full[1:], rest)
+			if !path_lengths_kept(full) || has_name_constraints(full) {
+				continue
+			}
+			weak = rest_weak
+			if leaf.signature_algorithm == .RSA_SHA1 {
+				weak = "sha1"
+			}
+			return full, weak, .None
+		}
+	}
+	return nil, "", .Unsupported_Algorithm if saw_unsupported else .Unknown_Authority
+}
+
+// Whether each authority between the leaf and the root of `chain` has no
+// more authorities below it than its path length allows, counting as
+// RFC 5280 (6.1.4 (l)) does.
+@(private = "file")
+path_lengths_kept :: proc(chain: []^x509.Certificate) -> bool {
+	below := 0
+	for i in 1 ..< len(chain) - 1 {
+		c := chain[i]
+		if c.max_path_len >= 0 && below > c.max_path_len {
+			return false
+		}
+		if !bytes.equal(c.raw_subject, c.raw_issuer) {
+			below += 1
+		}
+	}
+	return true
 }

@@ -65,8 +65,9 @@ most_bundled_intermediates_chain_to_a_bundled_root :: proc(t: ^testing.T) {
 	log.infof("%d of %d bundled intermediates chain to a bundled root", chained, len(store.intermediates))
 	// 328 of 335 when this was written: 260 that core:crypto/x509 checks
 	// alone, 34 through a certificate signed with SHA-1 and 34 through a
-	// P-521 key.
-	testing.expect(t, chained >= 328)
+	// P-521 key. 331 since an issuer valid now is accepted as well as one
+	// valid at the intermediate's start.
+	testing.expect(t, chained >= 331)
 
 	computed := make([dynamic]string)
 	for u in found {

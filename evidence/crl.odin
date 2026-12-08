@@ -271,7 +271,8 @@ trust_store_add_crls :: proc(store: ^Trust_Store, data: []u8) -> bool {
 	return len(parts) > 0 && total == len(data)
 }
 
-// What the CRLs say about a chain, leaf first and ending at its root: one of
+// What the CRLs say about a chain, leaf first and ending at its root, as
+// verify_ek_chain gave it (each certificate with its own dates): one of
 // "revoked" if one of them lists a certificate of the chain other than the
 // root, "good" if for every such certificate a CRL from its issuer is current
 // at `now` and does not list it, and "unknown" otherwise. `weak` is "sha1"
@@ -297,7 +298,9 @@ revocation_status :: proc(chain: []^x509.Certificate, crls: []Crl, now: time.Tim
 		good := false
 		contested := false
 		for &crl in crls {
-			if !bytes.equal(crl.raw_issuer, issuer.raw_subject) {
+			// The certificate's own word for its issuer, which is the issuer's
+			// name except where check_ek found the issuer by key identifier.
+			if !bytes.equal(crl.raw_issuer, certificate.raw_issuer) {
 				continue
 			}
 			if issuer.has_key_usage && .CRL_Sign not_in issuer.key_usage {
