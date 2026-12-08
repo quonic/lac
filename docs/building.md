@@ -44,6 +44,8 @@ or `fail`; the full log is kept in `build/vm-test.log`.
 
 In these tests lacd runs with the capabilities its systemd unit leaves it,
 which the script reads from the unit.
+The guest's kernel is booted with `ima_policy=tcb`, so that IMA measures
+files and its log can be tested.
 
 ```sh
 make vm-test-service

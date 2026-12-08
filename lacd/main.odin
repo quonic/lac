@@ -97,6 +97,7 @@ Daemon :: struct {
 main :: proc() {
 	socket_path := DEFAULT_SOCKET
 	heartbeat_seconds: i64 = DEFAULT_HEARTBEAT_SECONDS
+	serve_ima := false
 
 	args := os.args[1:]
 	for i := 0; i < len(args); i += 1 {
@@ -110,6 +111,10 @@ main :: proc() {
 				usage()
 			}
 			socket_path = args[i]
+		case "--ima-log":
+			// The machine's owner allows games to have IMA's log; see
+			// eventlog.odin.
+			serve_ima = true
 		case "--heartbeat":
 			i += 1
 			if i >= len(args) {
@@ -197,7 +202,7 @@ main :: proc() {
 	watch(&d, linux.Fd(ring_buffer__epoll_fd(d.ring)), TAG_RING)
 	watch(&d, d.listener, TAG_LISTENER)
 
-	d.event_log = read_event_log()
+	d.event_log = read_event_log(serve_ima)
 	// Making the TPM's keys can take seconds on a real TPM, an RSA EK most
 	// of all. Better now, while no game is waiting, than at the first
 	// request for an attestation.
@@ -483,7 +488,7 @@ peer_option :: proc(sock: linux.Fd, option: int, value: ^$T) -> linux.Errno {
 }
 
 usage :: proc() -> ! {
-	fmt.eprintln("usage: lacd [--socket <path>] [--heartbeat <seconds>]")
+	fmt.eprintln("usage: lacd [--socket <path>] [--heartbeat <seconds>] [--ima-log]")
 	fmt.eprintln("       lacd --platform")
 	os.exit(2)
 }

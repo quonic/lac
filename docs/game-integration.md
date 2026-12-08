@@ -54,9 +54,10 @@ then Wine, Wine's server, and the game, so all of them are in the session.
   exits with status 125 instead.
 - `lac report <after> <nonce>`, `lac attest <nonce>`, `lac eventlog` and
   `lac activate <challenge>` print exactly what `lac_report()`,
-  `lac_attest()`, `lac_event_log()` and `lac_activate()` return
-  (`lac eventlog` every piece, one per line), for a process of the
-  session to run and pass on. Wine starts Linux programs as well as Windows
+  `lac_attest()`, `lac_event_log_of()` and `lac_activate()` return
+  (`lac eventlog` every piece of every event log lacd hands out, one per
+  line, or of one with `lac eventlog firmware|systemd|ima`), for a process
+  of the session to run and pass on. Wine starts Linux programs as well as Windows
   ones, so a game under Wine can run `lac` itself.
 - `lac` is one file with no libraries to find, so that it runs inside a
   container, where the libraries are other ones. The Steam Linux Runtime
@@ -79,7 +80,8 @@ game to pass on unchanged. The receiver supplies the nonce or challenge.
 | `lac_report(NULL, after, nonce, reply, size)` | The records about this session and the machine, signed by lacd | [Reports](verifying.md#reports) |
 | `lac_attest(NULL, nonce, reply, size)` | The TPM vouching for lacd's signing key | [Attestation](verifying.md#attestation) |
 | `lac_activate(NULL, challenge, reply, size)` | Proof the signing TPM is the one its maker certified | [Activation](verifying.md#activation) |
-| `lac_event_log(NULL, offset, reply, size)` | A piece of the TPM event log, to learn what the machine booted | [The event log](verifying.md#the-event-log) |
+| `lac_event_log(NULL, offset, reply, size)` | A piece of the firmware's TPM event log, to learn what the machine booted | [The event log](verifying.md#the-event-log) |
+| `lac_event_log_of(NULL, log, offset, reply, size)` | The same for `log`: `"firmware"`, or `"systemd"` or `"ima"`, the logs of what was measured after boot | [The event log](verifying.md#the-event-log) |
 
 Only reports are needed; the rest are for a receiver that wants to know the
 machine's TPM and boot.
@@ -95,7 +97,7 @@ and so is the reply:
 | `register` | `ok <session id>` |
 | `report <after> <nonce>` | The records, statement and signature, one per line |
 | `attest <nonce>` | An attestation record on one line |
-| `eventlog <offset>` | A piece of the TPM event log on one line |
+| `eventlog [<log>] <offset>` | A piece of an event log on one line: `firmware` (if not named), `systemd` or `ima` |
 | `activate <challenge>` | The TPM's answer to the challenge, on one line |
 
 Any of them can be answered with `error <reason>` instead. A nonce is 1 to 64

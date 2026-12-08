@@ -39,10 +39,12 @@ attestation_reply :: proc(d: ^Daemon, nonce: string) -> string {
 	if !ok {
 		return "error tpm failed"
 	}
+	// After the quote, so that what is read holds all it covers.
+	logs := update_event_logs(&d.event_log)
 	b := strings.builder_make(context.temp_allocator)
 	evidence.write_attestation(
 		&b, nonce, d.reports.public_key[:], t.ak[:], quote, signature[:], values,
-		t.endorsement.keys[:], t.endorsement.chain[:], d.event_log.cmdline,
+		t.endorsement.keys[:], t.endorsement.chain[:], d.event_log.cmdline, logs,
 	)
 	return strings.to_string(b)
 }

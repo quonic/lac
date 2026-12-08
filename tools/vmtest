@@ -103,13 +103,16 @@ if [ "$mode" = service ]; then
 	# it to go by. The boot goes to the usual target whatever this machine
 	# has planned for its own next boot.
 	run+=(--systemd --disable-microvm --memory 2G --append enforcing=0
-		--append systemd.unit=multi-user.target)
+		--append systemd.unit=multi-user.target --append ima_policy=tcb)
 	script="tests/vm/service.sh build"
 elif [ -z "$mode" ]; then
 	# An Intel IOMMU, which needs the q35 machine type and, in distribution
 	# kernels, the kernel to be told to use it; and a PCI device no driver
 	# takes, which the tests switch to passthrough.
 	run+=(--disable-microvm --append intel_iommu=on)
+	# IMA measures what root runs and reads into register 10, for lacd to
+	# hand out its log.
+	run+=(--append ima_policy=tcb)
 	qemu_opts+=("-machine q35 -device intel-iommu,intremap=off -device edu")
 	# The runtime is put together in the guest's memory for each use.
 	steam=${LAC_STEAM_RUNTIME-$HOME/.local/share/Steam/steamapps/common/SteamLinuxRuntime_sniper}

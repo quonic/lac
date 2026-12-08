@@ -125,8 +125,9 @@ the receiver's job, as is deciding which states it accepts. lac-verify checks
 the signatures and that everything matches; it does not judge.
 
 The attestation also carries the kernel command line as the machine says
-it is (`/proc/cmdline`), which nothing vouches for; see
-[the event log](#the-event-log) for where it is used.
+it is (`/proc/cmdline`), which nothing vouches for, and how large each event
+log was when the quote was made; see [the event log](#the-event-log) for
+where they are used.
 
 lacd asks the TPM at most once a second.
 
@@ -226,18 +227,30 @@ the TPM refused it: it was made for another TPM or another key.
 ## The event log
 
 The register values say what the machine booted only to someone who knows
-what values to expect. The TPM event log says how they came about: each
-thing the firmware and the boot loader measured, with its digest, in order.
-A game fetches it from lacd in pieces and passes them on:
+what values to expect. The event logs say how they came about: each thing
+measured, with its digest, in order. There are up to three:
+
+| Log | What is in it | Registers |
+|---|---|---|
+| `firmware` | What the firmware, the boot loader and the kernel's stub measured before the kernel took over (`/sys/kernel/security/tpm0/binary_bios_measurements`) | 0 to 9, and 11 to 14 on machines that boot a unified kernel image |
+| `systemd` | What systemd measured after that: boot phases, the machine ID, file systems, volume keys (`/run/log/systemd/tpm2-measure.log`) | 11, 15 |
+| `ima` | The files the kernel's IMA measured, where it has a policy that measures any (`/sys/kernel/security/ima/binary_runtime_measurements`) | 10 |
+
+lacd hands out IMA's log only if the machine's owner allowed it
+([installing.md](installing.md#handing-out-imas-log)), since it names every
+file measured, for every user. A game fetches each log from lacd in pieces
+and passes them on:
 
 ```c
-long n = lac_event_log(NULL, offset, reply, sizeof(reply));
+long n = lac_event_log_of(NULL, "systemd", offset, reply, sizeof(reply));
 ```
 
 `offset` is 0 at first; each reply carries a piece of the log and says where
 it starts and how long the whole log is, and the next call starts where the
-piece ends. `lac eventlog` prints every piece. The receiver hands all of them
-to lac-verify together with the attestation:
+piece ends. `lac_event_log()` is the same for the firmware's log, and
+`-ENOENT` means the machine has no such log, `-EACCES` that it is withheld.
+`lac eventlog` prints every piece of every log lacd hands out. The receiver
+hands all of them, in one file, to lac-verify together with the attestation:
 
 ```sh
 lac-verify attest --nonce <nonce> --key <key> [--ak <tpm key>] --event-log <pieces> < attestation
@@ -251,15 +264,31 @@ lac-verify attest --nonce <nonce> --key <key> [--ak <tpm key>] --event-log <piec
  "kernel_cmdline":"BOOT_IMAGE=(hd0,gpt2)/vmlinuz-… root=… ro",
  "kernel_cmdlines":[{"register":8,"source":"grub","text":"BOOT_IMAGE=(hd0,gpt2)/vmlinuz-… root=… ro"},
                     {"register":9,"source":"linux","text":"BOOT_IMAGE=(hd0,gpt2)/vmlinuz-… root=… ro"}],
- "shim_variables":{"MokList":"…","MokListX":"…"}}}
+ "shim_variables":{"MokList":"…","MokListX":"…"},
+ "systemd":{"records":6,"used":6,"measurements":[{"register":11,"type":"phase","text":"enter-initrd"},…,
+            {"register":15,"type":"machine-id","text":"machine-id:…"},…]},
+ "ima":{"problem":"withheld"}}}
 ```
 
-The log is not signed. lac-verify extends each register with the log's
-digests in turn; a register whose result is the quoted value is in
-`replayed`, and every digest the log has for it is one that was measured. A
-register that comes out differently is in `unexplained`, and nothing is read
-from it. A register the log does not touch and that still has its starting
-value is in neither.
+The logs are not signed. lac-verify extends each register with the
+firmware's digests in turn, then with systemd's records for it, then with
+IMA's; a register whose result is the quoted value is in `replayed`, and
+every digest that went into it is one that was measured. A register that
+comes out differently is in `unexplained`, and nothing is read from it. A
+register no log touches and that still has its starting value is in
+neither.
+
+systemd's and IMA's logs grow while the machine runs. lacd reads them on
+right after each quote, and the attestation says how large each was then
+(`"logs":{"firmware":{"size":…},"systemd":{"size":…},"ima":{"problem":"withheld"}}`).
+lac-verify uses each up to that size, which holds everything the quote
+covers: systemd logs a measurement under a lock it holds while it extends
+the register, and IMA lists a file before it extends. It can hold a little
+more, measured between the quote and the reading, so a register counts as
+replayed at the first record after which it comes out as quoted, and the
+records after that are left out. lacd only ever adds to what it read of
+them, so pieces fetched after a later attestation still serve an earlier
+one.
 
 From registers that replayed, lac-verify reads:
 
@@ -272,6 +301,14 @@ From registers that replayed, lac-verify reads:
 | `kernel_cmdlines` | registers 8, 9, 11, 12 | Each kernel command line measured, in the order it was, with its register and who measured it; see below |
 | `kernel_cmdline` | | The last of them, which is the one the kernel was given; `null` if there is none |
 | `shim_variables` | register 14 | The digests of the variables shim measures there, by name |
+| `systemd` | registers 11, 15 | From systemd's log: how many records it has (`records`) and how many the quote covers (`used`), and of those, the ones whose digest is of their text: boot phases, `machine-id:<id>`, `file-system:<…>`, each with its register and `type`. A volume key's record is measured with the key and not listed. `null` if no log was given |
+| `ima` | register 10 | From IMA's log: how many entries it has, how many the quote covers and how many of those are violations (a file IMA could not measure as it should, such as one open for writing), and each other one's `template`, file `digest` and `path`. `null` if no log was given |
+
+`systemd` and `ima` are `{"problem":"…"}` instead where the log cannot be
+used: `withheld`, `none` (the machine has none), `too large` (systemd's is
+handed out up to 1 MiB, IMA's up to 16 MiB), `not given` (the attestation
+says lacd had it, but no pieces of it came), `shorter than when quoted`, or
+why its pieces could not be put together or read.
 
 `authorities` is what answers whether the kernel was signed by a key the
 owner enrolled: a Microsoft key in `db` says little when a `MokList` key is

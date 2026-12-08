@@ -121,10 +121,32 @@ check_tpm :: proc() {
 	if !check(quoted, "the TPM quotes its registers") {
 		return
 	}
+	// The logs of what was measured after boot, read after the quote as
+	// lacd reads them.
+	systemd_log = tpm.make_growing_log(tpm.SYSTEMD_LOG_PATH, evidence.MAX_LOG_SIZE[.Systemd], lock = true)
+	ima_log = tpm.make_growing_log(tpm.IMA_LOG_PATH, evidence.MAX_LOG_SIZE[.Ima])
+	tpm.update_growing_log(&systemd_log)
+	tpm.update_growing_log(&ima_log)
+	firmware_log = tpm.read_event_log()
+	sizes := [evidence.Measurement_Log]int {
+		.Firmware = len(firmware_log),
+		.Systemd  = len(systemd_log.data),
+		.Ima      = len(ima_log.data),
+	}
+	logs: [evidence.Measurement_Log]evidence.Log_State
+	for size, which in sizes {
+		logs[which] = {size = size} if size > 0 else {problem = "none"}
+	}
+	if systemd_log.too_large {
+		logs[.Systemd] = {problem = "too large"}
+	}
+	if ima_log.too_large {
+		logs[.Ima] = {problem = "too large"}
+	}
 	b := strings.builder_make()
 	evidence.write_attestation(
 		&b, nonce, key[:], t.ak[:], quote, signature[:], values,
-		t.endorsement.keys[:], t.endorsement.chain[:], tpm.read_kernel_cmdline(),
+		t.endorsement.keys[:], t.endorsement.chain[:], tpm.read_kernel_cmdline(), logs,
 	)
 	attestation := strings.to_string(b)
 	saved["attestation.json"] = attestation
@@ -270,31 +292,58 @@ check_against_kernel :: proc(result: evidence.Attestation) {
 	check(differ == 0, "the quoted registers are the ones the kernel shows")
 }
 
+// The event logs, as read right after the quote.
+firmware_log: []u8
+systemd_log, ima_log: tpm.Growing_Log
+
 check_event_log :: proc(result: evidence.Attestation) {
-	log := tpm.read_event_log()
+	log := firmware_log
 	if !check(log != nil, "the TPM event log can be read (" + tpm.EVENT_LOG_PATH + ")") {
 		return
 	}
 	note("event log: %d bytes", len(log))
+	note("systemd's log: %d bytes (%s)", len(systemd_log.data), tpm.SYSTEMD_LOG_PATH)
+	note("IMA's log: %d bytes (%s)", len(ima_log.data), tpm.IMA_LOG_PATH)
 
-	// As lacd sends it and lac-verify puts it back together.
-	digest: evidence.Digest
-	hash.hash_bytes_to_buffer(.SHA256, log, digest[:])
+	// As lacd sends them and lac-verify puts them back together.
 	b := strings.builder_make()
-	for offset := 0; offset < len(log); offset += evidence.EVENT_LOG_PIECE {
-		evidence.write_event_log_piece(&b, log, digest, offset)
+	all := [evidence.Measurement_Log][]u8 {
+		.Firmware = log,
+		.Systemd  = systemd_log.data[:],
+		.Ima      = ima_log.data[:],
+	}
+	for data, which in all {
+		digest: evidence.Digest
+		hash.hash_bytes_to_buffer(.SHA256, data, digest[:])
+		for offset := 0; offset < len(data); offset += evidence.EVENT_LOG_PIECE {
+			evidence.write_event_log_piece(&b, which, data, digest, offset)
+		}
 	}
 	pieces := strings.to_string(b)
 	saved["eventlog.jsonl"] = pieces
-	assembled, problem := evidence.assemble_event_log(pieces)
-	check(problem == "" && slice.equal(assembled, log), "the event log survives being sent in pieces")
+	assembled, problems, problem := evidence.assemble_event_logs(pieces)
+	same := problem == ""
+	for which in evidence.Measurement_Log {
+		same &&= problems[which] == "" && slice.equal(assembled[which], all[which])
+	}
+	check(same, "the event logs survive being sent in pieces")
 
 	events, parse_problem := evidence.parse_event_log(log)
 	if !check(parse_problem == "", "the event log can be read as a TCG crypto-agile log") {
 		note("problem: %s", parse_problem)
 		return
 	}
-	boot := evidence.read_boot(log, result.pcr_mask, result.pcr_values, cmdline = result.cmdline)
+	runtime_log :: proc(data: []u8) -> Maybe(evidence.Runtime_Log) {
+		return evidence.Runtime_Log{data = data} if len(data) > 0 else nil
+	}
+	boot := evidence.read_boot(
+		log,
+		result.pcr_mask,
+		result.pcr_values,
+		cmdline = result.cmdline,
+		systemd = runtime_log(systemd_log.data[:]),
+		ima = runtime_log(ima_log.data[:]),
+	)
 	check(boot.problem == "", "the event log can be replayed")
 	check(boot.unexplained & 0xff == 0, "the firmware's registers (0 to 7) replay to the quoted values")
 	check(boot.mismatched == 0, "every event read from the log agrees with its digest")
@@ -325,6 +374,18 @@ check_event_log :: proc(result: evidence.Attestation) {
 	}
 	if _, known := boot.kernel_cmdline.?; !known {
 		note("kernel command line: none that the log shows (the kernel's: %s)", result.cmdline)
+	}
+	if systemd, given := boot.systemd.?; given {
+		note("systemd's log: %d records, %d covered by the quote, problem: %q", systemd.records, systemd.used, systemd.problem)
+		for measurement in systemd.measurements {
+			note("systemd measured, register %d, %s: %s", measurement.register, measurement.type, measurement.text)
+		}
+	}
+	if ima, given := boot.ima.?; given {
+		note(
+			"IMA's log: %d entries, %d covered by the quote, %d violations, problem: %q",
+			ima.entries, ima.used, ima.violations, ima.problem,
+		)
 	}
 
 	// Which kinds of event there are, for working out what else is worth
@@ -374,6 +435,7 @@ save :: proc(directory: string) {
 		}
 	}
 	fmt.eprintfln("lac-hwcheck: saved %d files in %s.", len(names), directory)
-	fmt.eprintln("lac-hwcheck: they identify this machine (its TPM's key, its firmware and what it booted);")
+	fmt.eprintln("lac-hwcheck: they identify this machine (its TPM's key, its firmware and what it booted,")
+	fmt.eprintln("lac-hwcheck: and where IMA measures files, which files were used);")
 	fmt.eprintln("lac-hwcheck: share them only with people you would tell that to.")
 }

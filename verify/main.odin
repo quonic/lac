@@ -23,9 +23,10 @@ package main
 // 3. The report is still valid, and its key and chain are still the ones to
 // pass next time.
 //
-// --event-log names a file holding the pieces of the TPM event log that
-// "lac eventlog" or lac_event_log() gave. A valid attestation's verdict then
-// also says, as "boot", which registers the log replays to and what it says
+// --event-log names a file holding the pieces of the event logs that "lac
+// eventlog" or lac_event_log() gave: the firmware's, and systemd's and
+// IMA's where lacd serves them. A valid attestation's verdict then also
+// says, as "boot", which registers the logs replay to and what they say
 // about the boot; see evidence/eventlog.odin. A log that does not replay, or
 // cannot be read, leaves the attestation valid and says so there.
 //
@@ -197,22 +198,51 @@ print_report :: proc(report: evidence.Report, unmet: Maybe(evidence.Requirements
 	return true
 }
 
-// What the event log in the file at `path` says, replayed against the
-// registers `result` quoted.
+// What the event logs in the file at `path` say, replayed against the
+// registers `result` quoted. The firmware's log must be there; systemd's and
+// IMA's are used as far as the attestation says they were when it was made.
 read_boot :: proc(path: string, result: evidence.Attestation) -> evidence.Boot {
 	text, err := os.read_entire_file(path, context.allocator)
 	if err != nil {
 		fmt.eprintfln("lac-verify: cannot read %s", path)
 		os.exit(2)
 	}
-	if len(text) > 3 * evidence.MAX_EVENT_LOG {
+	// In hex, with the rest of each piece.
+	most := 0
+	for size in evidence.MAX_LOG_SIZE {
+		most += 3 * size
+	}
+	if len(text) > most {
 		return {problem = "too large"}
 	}
-	log, problem := evidence.assemble_event_log(string(text))
+	logs, problems, problem := evidence.assemble_event_logs(string(text))
+	if problem == "" && logs[.Firmware] == nil {
+		problem = problems[.Firmware] if problems[.Firmware] != "" else "pieces missing or out of order"
+	}
 	if problem != "" {
 		return {problem = problem}
 	}
-	return evidence.read_boot(log, result.pcr_mask, result.pcr_values, cmdline = result.cmdline)
+	runtime_log :: proc(log: []u8, problem: string, state: evidence.Log_State) -> evidence.Runtime_Log {
+		switch {
+		case state.problem != "":
+			return {problem = state.problem}
+		case problem != "":
+			return {problem = problem}
+		case log == nil:
+			return {problem = "not given"}
+		case len(log) < state.size:
+			return {problem = "shorter than when quoted"}
+		}
+		return {data = log[:state.size]}
+	}
+	return evidence.read_boot(
+		logs[.Firmware],
+		result.pcr_mask,
+		result.pcr_values,
+		cmdline = result.cmdline,
+		systemd = runtime_log(logs[.Systemd], problems[.Systemd], result.logs[.Systemd]),
+		ima = runtime_log(logs[.Ima], problems[.Ima], result.logs[.Ima]),
+	)
 }
 
 // A certificate from a file, DER or PEM.

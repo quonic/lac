@@ -81,15 +81,22 @@
   the IOMMU; neither shows here.
 - Only the first `MokListRT` variable is read; shim splits very long lists
   across several.
-- The event log is the firmware's. What systemd measures after boot, into
-  registers 11 to 15 on machines that use it, is not in it, so those
-  registers show as `unexplained`; so does register 10 where the kernel
-  measures files.
+- Registers 10, 11 and 15 replay only with IMA's and systemd's logs. IMA's
+  is handed out only where the machine's owner allows it, and up to 16 MiB;
+  otherwise register 10 is `unexplained` wherever IMA measures anything (it
+  always measures `boot_aggregate`). IMA's log in the oldest template,
+  `ima`, is not read. What else measures into registers 12 to 14 after
+  boot, and systemd's NV-index registers, is not covered. systemd's log has
+  been checked against systemd 259's `systemd-pcrextend` in the VM tests,
+  not against a machine that booted a unified kernel image.
+- lacd reads what systemd and IMA added to their logs at every attestation,
+  and IMA's whole log when it starts, on its only thread; a large IMA log
+  adds to the time it is busy.
 - A kernel command line that a boot stage measures only as a digest (a
   unified kernel image's built-in one, and the one Linux's EFI stub
   measures) is reported only if it matches `/proc/cmdline`, which it does
   not where the kernel adds to it itself. A unified kernel image's is read
-  from register 11, which replays only if nothing measures into it after
-  boot. The forms these are measured in were taken from systemd's and
-  Linux's sources and test logs built to match, not from real machines'
-  logs.
+  from register 11, which replays only with systemd's log where systemd
+  measures into it after boot. The forms these are measured in were taken
+  from systemd's and Linux's sources and test logs built to match, not from
+  real machines' logs.

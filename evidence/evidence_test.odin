@@ -240,6 +240,13 @@ put :: proc(b: ^[dynamic]u8, value: u64, size: uint) {
 	}
 }
 
+@(private = "file")
+LOGS :: [Measurement_Log]Log_State {
+	.Firmware = {size = 1234},
+	.Systemd  = {size = 56},
+	.Ima      = {problem = "withheld"},
+}
+
 // Any bytes, which the record carries unchanged.
 @(private = "file")
 CMDLINE :: "root=/dev/sda1 quiet \"x\"\x01 caf\u00e9"
@@ -282,7 +289,7 @@ make_quote :: proc(nonce: string, quoted_values, sent_values: []Digest) -> (q: Q
 	assert(ecdsa.sign_raw(&ak_private, .SHA256, quote[:], signature[:]))
 
 	b := strings.builder_make(context.temp_allocator)
-	write_attestation(&b, nonce, key[:], ak[:], quote[:], signature[:], sent_values, nil, nil, transmute([]u8)string(CMDLINE))
+	write_attestation(&b, nonce, key[:], ak[:], quote[:], signature[:], sent_values, nil, nil, transmute([]u8)string(CMDLINE), LOGS)
 	q.record = strings.to_string(b)
 	q.key = strings.clone(to_hex(key[:]), context.temp_allocator)
 	q.ak = strings.clone(to_hex(ak[:]), context.temp_allocator)
@@ -311,6 +318,7 @@ an_attestation_verifies :: proc(t: ^testing.T) {
 	testing.expect_value(t, result.reset_count, 7)
 	testing.expect_value(t, len(result.pcrs), 3)
 	testing.expect_value(t, result.cmdline, CMDLINE)
+	testing.expect_value(t, result.logs, LOGS)
 
 	enrolled := verify_attestation(q.record, {nonce = NONCE, key = q.key, ak = q.ak}, context.temp_allocator)
 	testing.expect(t, enrolled.valid)

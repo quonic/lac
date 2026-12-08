@@ -88,7 +88,7 @@ capabilities=$(sed -n 's/^CapabilityBoundingSet=//p' "$(dirname "$0")/../../pack
 [ -n "$capabilities" ] || not_ok "test setup: the service unit names no capabilities"
 as_service=(setpriv --bounding-set "-all,$capabilities")
 
-"${as_service[@]}" "$build/lacd" --socket "$socket" --heartbeat 1 >"$events" 2>"$work/lacd.err" &
+"${as_service[@]}" "$build/lacd" --socket "$socket" --heartbeat 1 --ima-log >"$events" 2>"$work/lacd.err" &
 lacd=$!
 check "lacd loads and attaches" wait_for '"type":"ready"'
 check "lacd says whether it could list the eBPF programs loaded before it" \
@@ -504,7 +504,8 @@ if [ -e /dev/tpmrm0 ]; then
 		openssl dgst -sha256 -verify "$work/ak.der" -keyform DER \
 		-signature "$work/signature.der" "$work/quote" >/dev/null
 	same=1
-	for register in 0 7 10 23; do
+	# Not register 10, which IMA extends whenever it measures a file.
+	for register in 0 7 23; do
 		kernel=$(tr 'A-F' 'a-f' </sys/class/tpm/tpm0/pcr-sha256/$register)
 		grep -q "\"$register\":\"$kernel\"" "$work/verdict" || same=0
 	done
@@ -628,6 +629,90 @@ if [ -e /dev/tpmrm0 ]; then
 		check "a changed event log is noticed, and the attestation stays valid" \
 			eval 'attested --nonce "$nonce" --key "$key" --event-log "$work/eventlog.changed" <"$work/attestation" &&
 				grep -q "\"boot\":{\"problem\":\"does not match its digest\"}" "$work/verdict"'
+		check "an attestation says how large each event log was" \
+			grep -q '"logs":{"firmware":{"size":[0-9]*},"systemd":{"[a-z]*":[^}]*},"ima":{' "$work/attestation"
+
+		# The logs of what was measured after boot: IMA's, which the guest's
+		# kernel fills with ima_policy=tcb, and systemd's, which
+		# systemd-pcrextend writes as it extends registers 11 and 15.
+		has_ima=
+		[ -e /sys/kernel/security/ima/binary_runtime_measurements ] && has_ima=1
+		pcrextend=/usr/lib/systemd/systemd-pcrextend
+		[ -x "$pcrextend" ] || pcrextend=
+		# It measures only where the boot was measured from a unified kernel
+		# image, unless told otherwise.
+		export SYSTEMD_FORCE_MEASURE=1
+		attest_again() { # attest_again <nonce> <file>, waiting out lacd's limit
+			for _ in 1 2 3 4; do
+				ask attest "$1" "$2" && return
+				sleep 0.5
+			done
+			return 1
+		}
+		replayed() { grep -q "\"replayed\":\[\([0-9]*,\)*$1[],]" "$work/verdict"; }
+		if [ -n "$has_ima" ]; then
+			check "and that lacd hands out IMA's log, as told to" \
+				grep -q '"ima":{"size":[0-9]*}' "$work/attestation"
+			attested --nonce "$nonce" --key "$key" --event-log "$work/eventlog" <"$work/attestation"
+			check "register 10 replays from IMA's log" replayed 10
+		else
+			echo "skipped - IMA's log (the guest's kernel has no IMA)"
+		fi
+		if [ -n "$pcrextend" ]; then
+			"$pcrextend" --tpm2-device=/dev/tpmrm0 enter-initrd &&
+				"$pcrextend" --tpm2-device=/dev/tpmrm0 --machine-id
+			check "systemd-pcrextend extends registers 11 and 15, and logs it" \
+				[ -s /run/log/systemd/tpm2-measure.log ]
+		else
+			echo "skipped - systemd's log (systemd-pcrextend is not installed)"
+		fi
+		# A quote; then a file and a phase measured after it, and lacd
+		# reading the logs on at the next quote, before the game fetches
+		# them.
+		later_nonce=$(new_nonce)
+		attest_again "$later_nonce" "$work/attestation.later" || not_ok "fixture: attest again ($asked)"
+		cp /usr/bin/true "$work/measured-later"
+		"$work/measured-later"
+		[ -n "$pcrextend" ] && "$pcrextend" --tpm2-device=/dev/tpmrm0 ready
+		attest_again "$(new_nonce)" "$work/attestation.last" || not_ok "fixture: attest once more ($asked)"
+		LAC_SOCKET=$socket "$build/lac" run -- "$build/lac" eventlog >"$work/eventlog.later" 2>/dev/null
+		attested --nonce "$later_nonce" --key "$key" --event-log "$work/eventlog.later" <"$work/attestation.later"
+		if [ -n "$has_ima" ]; then
+			check "register 10 still replays when files were measured between the quote and the fetch" replayed 10
+			check "the files the quote covers are listed" grep -q '"path":"boot_aggregate"' "$work/verdict"
+			check "and those measured after it are not" eval '! grep -q measured-later "$work/verdict"'
+			size_then=$(sed -n 's/.*"ima":{"size":\([0-9]*\)}.*/\1/p' "$work/attestation.later")
+			size_now=$(grep '"log":"ima"' "$work/eventlog.later" | tail -n 1 | sed -n 's/.*"size":\([0-9]*\).*/\1/p')
+			check "though lacd had read on by then ($size_then, then $size_now bytes)" \
+				[ "${size_now:-0}" -gt "${size_then:-0}" ]
+		fi
+		if [ -n "$pcrextend" ]; then
+			check "registers 11 and 15 replay from systemd's log" eval 'replayed 11 && replayed 15'
+			check "and what systemd measured is read from it" \
+				eval 'grep -q "{\"register\":11,\"type\":\"phase\",\"text\":\"enter-initrd\"}" "$work/verdict" &&
+					grep -q "{\"register\":15,\"type\":\"machine-id\",\"text\":\"machine-id:" "$work/verdict"'
+			check "except a phase reached after the quote" eval '! grep -q "\"text\":\"ready\"" "$work/verdict"'
+		fi
+
+		if [ -n "$has_ima" ]; then
+			# A lacd whose owner did not allow IMA's log to be handed out.
+			"${as_service[@]}" "$build/lacd" --socket "$work/third.sock" >"$work/third.out" 2>&1 &
+			third=$!
+			wait_for '"type":"ready"' "$work/third.out"
+			third_key=$(sed -n 's/.*"type":"key","alg":"ed25519","key":"\([0-9a-f]*\)".*/\1/p' "$work/third.out")
+			third_nonce=$(new_nonce)
+			LAC_SOCKET=$work/third.sock "$build/lac" run -- sh -c \
+				'"$1" attest "$2" >"$3"; "$1" eventlog ima >/dev/null 2>"$4"; "$1" eventlog >"$5" 2>/dev/null' \
+				sh "$build/lac" "$third_nonce" "$work/third.attestation" "$work/third.ima.err" "$work/third.eventlog"
+			check "without --ima-log, lacd withholds IMA's log" grep -q "withheld" "$work/third.ima.err"
+			check "and the attestation says so" grep -q '"ima":{"problem":"withheld"}' "$work/third.attestation"
+			check "and register 10 is then unexplained" \
+				eval 'attested --nonce "$third_nonce" --key "$third_key" --event-log "$work/third.eventlog" \
+					<"$work/third.attestation" && grep -q "\"ima\":{\"problem\":\"withheld\"}" "$work/verdict" &&
+					! replayed 10'
+			kill "$third"
+			wait "$third" 2>/dev/null
+		fi
 	else
 		echo "skipped - the TPM event log (the guest's firmware wrote none)"
 	fi
@@ -901,9 +986,13 @@ else
 	mkdir -p /run/lac
 	chcon system_u:object_r:lacd_var_run_t:s0 /run/lac
 
+	# systemd's log, if the tests above made one, labelled as it would be.
+	systemd_log=/run/log/systemd/tpm2-measure.log
+	[ -e "$systemd_log" ] && chcon system_u:object_r:syslogd_var_run_t:s0 "$systemd_log"
+
 	confined=$work/confined.jsonl
 	"${as_service[@]}" runcon system_u:system_r:lacd_t:s0 \
-		"$build/lacd" --heartbeat 1 >"$confined" 2>"$work/confined.err" &
+		"$build/lacd" --heartbeat 1 --ima-log >"$confined" 2>"$work/confined.err" &
 	lacd=$!
 	check "lacd starts in its domain" wait_for '"type":"ready"' "$confined"
 	check "and is in it" \
@@ -939,6 +1028,12 @@ else
 				<"$work/confined.attestation" >"$work/verdict"
 			check "in its domain: lacd reads the TPM event log ($(cat "$work/confined.eventlog.err"))" \
 				grep -q '"replayed":\[0,' "$work/verdict"
+			if [ -e /sys/kernel/security/ima/binary_runtime_measurements ]; then
+				check "in its domain: lacd reads IMA's log" grep -q '"ima":{"entries":' "$work/verdict"
+			fi
+			if [ -e "$systemd_log" ]; then
+				check "in its domain: lacd reads systemd's log" grep -q '"systemd":{"records":' "$work/verdict"
+			fi
 		fi
 	fi
 	check "in its domain: lacd's test of its own hooks passes" \
