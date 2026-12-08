@@ -58,17 +58,38 @@ struct lac_event_header {
 	__u32 pad;
 };
 
-/* The process that did what an event reports. */
+/*
+ * One state of one file, as the kernel side saw it. lacd hashes a file it
+ * finds later only if it still matches, so a file that was replaced or
+ * rewritten since is never taken for the one the kernel used.
+ */
+struct lac_file_id {
+	__u64 ino;
+	__u64 size;
+	/* When the file last changed. */
+	__s64 ctime_sec;
+	__u32 ctime_nsec;
+	__u32 dev;
+};
+
+/*
+ * The process that did what an event reports.
+ *
+ * An event with an actor is followed by the path of the actor's program, as
+ * the actor saw it: exe_path_len bytes, including the NUL, starting right
+ * after the event's struct. The event is only as long as the path needs.
+ */
 struct lac_actor {
 	/* With tgid, identifies the process even after its id is reused. */
 	__u64 start_ns;
-	/* Its executable, in case it exits before lacd can look. */
-	__u64 exe_ino;
-	__u32 exe_dev;
+	/* Its program, in case it exits before lacd can look. */
+	struct lac_file_id exe;
 	__u32 tgid;
 	__u32 pid;
 	__u32 ppid;
 	__u32 uid;
+	/* Length of the path after the event, or a negative errno. */
+	__s32 exe_path_len;
 	__u32 pad;
 	char comm[LAC_COMM_LEN];
 };
@@ -131,10 +152,7 @@ struct lac_module_event {
 	__u64 taints;
 	__u64 file_ino;
 	__u64 file_size;
-	/*
-	 * When the file last changed, as the kernel read it. Both 0 on kernels
-	 * that keep the time in a different field.
-	 */
+	/* When the file last changed, as the kernel read it. */
 	__s64 file_ctime_sec;
 	__u32 flags;
 	/* Length of path including its NUL, or a negative errno. */
@@ -292,16 +310,17 @@ struct lac_vma_record {
 
 _Static_assert(sizeof(struct lac_task) == 24, "lac_task layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_event_header) == 24, "lac_event_header layout changed; update lacd/kernel.odin");
-_Static_assert(sizeof(struct lac_actor) == 56, "lac_actor layout changed; update lacd/kernel.odin");
-_Static_assert(sizeof(struct lac_module_event) == 440, "lac_module_event layout changed; update lacd/kernel.odin");
-_Static_assert(sizeof(struct lac_bpf_prog_event) == 104, "lac_bpf_prog_event layout changed; update lacd/kernel.odin");
-_Static_assert(sizeof(struct lac_kernel_access_event) == 88, "lac_kernel_access_event layout changed; update lacd/kernel.odin");
-_Static_assert(sizeof(struct lac_perf_event) == 120, "lac_perf_event layout changed; update lacd/kernel.odin");
-_Static_assert(sizeof(struct lac_access_event) == 104, "lac_access_event layout changed; update lacd/kernel.odin");
+_Static_assert(sizeof(struct lac_file_id) == 32, "lac_file_id layout changed; update lacd/kernel.odin");
+_Static_assert(sizeof(struct lac_actor) == 80, "lac_actor layout changed; update lacd/kernel.odin");
+_Static_assert(sizeof(struct lac_module_event) == 464, "lac_module_event layout changed; update lacd/kernel.odin");
+_Static_assert(sizeof(struct lac_bpf_prog_event) == 128, "lac_bpf_prog_event layout changed; update lacd/kernel.odin");
+_Static_assert(sizeof(struct lac_kernel_access_event) == 112, "lac_kernel_access_event layout changed; update lacd/kernel.odin");
+_Static_assert(sizeof(struct lac_perf_event) == 144, "lac_perf_event layout changed; update lacd/kernel.odin");
+_Static_assert(sizeof(struct lac_access_event) == 128, "lac_access_event layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_map_event) == 48, "lac_map_event layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_process_event) == 48, "lac_process_event layout changed; update lacd/kernel.odin");
-_Static_assert(sizeof(struct lac_connect_event) == 104, "lac_connect_event layout changed; update lacd/kernel.odin");
-_Static_assert(sizeof(struct lac_module_free_event) == 136, "lac_module_free_event layout changed; update lacd/kernel.odin");
+_Static_assert(sizeof(struct lac_connect_event) == 128, "lac_connect_event layout changed; update lacd/kernel.odin");
+_Static_assert(sizeof(struct lac_module_free_event) == 160, "lac_module_free_event layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_task_record) == 24, "lac_task_record layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_prog_record) == 40, "lac_prog_record layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_vma_record) == 32, "lac_vma_record layout changed; update lacd/kernel.odin");

@@ -182,8 +182,20 @@ kill -STOP "$lacd"
 vanished=$!
 wait "$vanished"
 kill -CONT "$lacd"
-check "an actor that already exited is still reported, with its parent" \
-	wait_for "\"type\":\"actor\",\"tgid\":$vanished,.*\"exe\":null,\"sha256\":null,\"hash_error\":\"gone\",\"ancestors\":\[{\"tgid\":$$,\"exe\":\"[^\"]*/bash\""
+check "an actor that already exited is still reported, with its program and parent" \
+	wait_for "\"type\":\"actor\",\"tgid\":$vanished,.*\"exe\":\"[^\"]*/poke\",\"sha256\":\"$(sha256 "$build/poke")\",\"ancestors\":\[{\"tgid\":$$,\"exe\":\"[^\"]*/bash\""
+
+# One whose program is replaced by another file before lacd looks.
+cp "$build/poke" "$work/replaced"
+kill -STOP "$lacd"
+"$work/replaced" vmread "$pid" &
+replaced=$!
+wait "$replaced"
+cp "$build/game" "$work/replacement"
+mv "$work/replacement" "$work/replaced"
+kill -CONT "$lacd"
+check "an actor whose program was replaced afterwards is not hashed" \
+	wait_for "\"type\":\"actor\",\"tgid\":$replaced,.*\"exe\":\"$work/replaced\",\"sha256\":null,\"hash_error\":\"changed\","
 
 # --- Executable memory in the game ---
 
@@ -304,6 +316,18 @@ if [ -n "$tainted" ] && [ $((tainted & unsigned_taint)) -ne 0 ]; then
 else
 	not_ok "a change in the kernel's taint flags is reported (tainted=${tainted:-none})"
 fi
+rmmod dummy
+
+# One rewritten in place, keeping its inode and size.
+cp "$work/dummy.ko" "$work/rewritten.ko"
+kill -STOP "$lacd"
+insmod "$work/rewritten.ko" || not_ok "fixture: insmod rewritten.ko"
+# Later than the copy by more than the kernel's clock tick for file times.
+sleep 0.1
+printf 'X' | dd of="$work/rewritten.ko" bs=1 seek=64 conv=notrunc status=none
+kill -CONT "$lacd"
+check "a module file rewritten in place after loading is not hashed" \
+	wait_for "$(module dummy "\"$work/rewritten.ko\"" '"sha256":null,"hash_error":"changed"')"
 rmmod dummy
 
 # From memory, after offering the kernel a file that is not the module.

@@ -23,7 +23,8 @@ handle_event :: proc "c" (ctx: rawptr, data: rawptr, size: c.size_t) -> c.int {
 	switch header.kind {
 	case .Access:
 		if size >= size_of(Access_Event) {
-			on_access_event(d, (^Access_Event)(data))
+			ev := (^Access_Event)(data)
+			on_access_event(d, ev, event_path(data, size, size_of(ev^), ev.actor.exe_path_len))
 		}
 	case .Exec_Map:
 		if size >= size_of(Map_Event) {
@@ -37,11 +38,13 @@ handle_event :: proc "c" (ctx: rawptr, data: rawptr, size: c.size_t) -> c.int {
 		}
 	case .Module:
 		if size >= size_of(Module_Event) {
-			on_module_event(d, (^Module_Event)(data))
+			ev := (^Module_Event)(data)
+			on_module_event(d, ev, event_path(data, size, size_of(ev^), ev.actor.exe_path_len))
 		}
 	case .Connect:
 		if size >= size_of(Connect_Event) {
-			on_connect_event(d, (^Connect_Event)(data))
+			ev := (^Connect_Event)(data)
+			on_connect_event(d, ev, event_path(data, size, size_of(ev^), ev.actor.exe_path_len))
 		}
 	case .Module_Free:
 		if size >= size_of(Module_Free_Event) {
@@ -49,15 +52,18 @@ handle_event :: proc "c" (ctx: rawptr, data: rawptr, size: c.size_t) -> c.int {
 		}
 	case .Bpf_Prog:
 		if size >= size_of(Bpf_Prog_Event) {
-			on_bpf_prog_event(d, (^Bpf_Prog_Event)(data))
+			ev := (^Bpf_Prog_Event)(data)
+			on_bpf_prog_event(d, ev, event_path(data, size, size_of(ev^), ev.actor.exe_path_len))
 		}
 	case .Kernel_Access:
 		if size >= size_of(Kernel_Access_Event) {
-			on_kernel_access_event(d, (^Kernel_Access_Event)(data))
+			ev := (^Kernel_Access_Event)(data)
+			on_kernel_access_event(d, ev, event_path(data, size, size_of(ev^), ev.actor.exe_path_len))
 		}
 	case .Perf:
 		if size >= size_of(Perf_Event) {
-			on_perf_event(d, (^Perf_Event)(data))
+			ev := (^Perf_Event)(data)
+			on_perf_event(d, ev, event_path(data, size, size_of(ev^), ev.actor.exe_path_len))
 		}
 	case:
 		// Still printed, so that the sequence stays complete.
@@ -70,7 +76,17 @@ handle_event :: proc "c" (ctx: rawptr, data: rawptr, size: c.size_t) -> c.int {
 	return 0
 }
 
-on_access_event :: proc(d: ^Daemon, ev: ^Access_Event) {
+// The path that follows an event's struct of `fixed` bytes, `len` bytes long
+// including its NUL; "" if there is none. It lasts as long as the event.
+event_path :: proc(data: rawptr, size: c.size_t, fixed: int, len: i32) -> string {
+	if len <= 1 || int(size) - fixed < int(len) {
+		return ""
+	}
+	bytes := ([^]u8)(data)[fixed:][:len - 1]
+	return string(bytes)
+}
+
+on_access_event :: proc(d: ^Daemon, ev: ^Access_Event, exe: string) {
 	attach := ev.mode & PTRACE_MODE_ATTACH != 0
 
 	b := strings.builder_make(context.temp_allocator)
@@ -84,11 +100,11 @@ on_access_event :: proc(d: ^Daemon, ev: ^Access_Event) {
 	finish_with_actor(d, ev.target_session, &b, &ev.actor)
 
 	if attach {
-		report_actor(d, &ev.actor)
+		report_actor(d, &ev.actor, exe)
 	}
 }
 
-on_connect_event :: proc(d: ^Daemon, ev: ^Connect_Event) {
+on_connect_event :: proc(d: ^Daemon, ev: ^Connect_Event, exe: string) {
 	b := strings.builder_make(context.temp_allocator)
 	begin_event(&b, &ev.header, "connect")
 	fmt.sbprintf(
@@ -98,7 +114,7 @@ on_connect_event :: proc(d: ^Daemon, ev: ^Connect_Event) {
 	)
 	finish_with_actor(d, ev.target_session, &b, &ev.actor)
 
-	report_actor(d, &ev.actor)
+	report_actor(d, &ev.actor, exe)
 }
 
 // Starts an event record; the fields of its kind follow.
