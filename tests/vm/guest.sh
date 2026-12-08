@@ -252,8 +252,17 @@ module_load() { # module_load <name> <taints> <from file> <path, quoted, or null
 module() { # module <name> <path, quoted, or null> <rest of the record>
 	echo "\"type\":\"module\",\"name\":\"$1\",\"path\":$2,$3"
 }
-xz -dc "$modules/dummy.ko.xz" >"$work/dummy.ko"
-xz -dc "$modules/nlmon.ko.xz" >"$work/nlmon.ko"
+# Distributions compress modules with xz or zstd.
+module_file() { ls "$modules/$1.ko"* | head -n 1; }
+decompress() {
+	case $1 in
+	*.xz) xz -dc "$1" ;;
+	*.zst) zstd -dcq "$1" ;;
+	*) cat "$1" ;;
+	esac
+}
+decompress "$(module_file dummy)" >"$work/dummy.ko"
+decompress "$(module_file nlmon)" >"$work/nlmon.ko"
 # Without the marker at its very end, the kernel does not take a module as
 # signed.
 head -c -28 "$work/dummy.ko" >"$work/unsigned.ko"
@@ -268,11 +277,12 @@ rmmod dummy
 check "a module being removed is reported" \
 	wait_for '"kind":"module_free","name":"dummy",.*"actor_comm":"rmmod"}'
 
-insmod "$modules/ifb.ko.xz" || not_ok "fixture: insmod ifb.ko.xz"
+ifb=$(module_file ifb)
+insmod "$ifb" || not_ok "fixture: insmod $ifb"
 check "a compressed module is reported with the file as it is on disk" \
-	wait_for "$(module_load ifb 0 true "\"$modules/ifb.ko.xz\"" insmod)"
+	wait_for "$(module_load ifb 0 true "\"$ifb\"" insmod)"
 check "a compressed module's file is hashed" \
-	wait_for "$(module ifb "\"$modules/ifb.ko.xz\"" "\"sha256\":\"$(sha256 "$modules/ifb.ko.xz")\"")"
+	wait_for "$(module ifb "\"$ifb\"" "\"sha256\":\"$(sha256 "$ifb")\"")"
 rmmod ifb
 
 # An unsigned module, whose file changes before lacd gets to look at it.

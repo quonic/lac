@@ -37,7 +37,9 @@ Output is one `ok` / `not ok` line per test, ending in `LAC_VM_RESULT=pass`
 or `fail`; the full log is kept in `build/vm-test.log`.
 
 - `LAC_KERNEL=v6.12 make vm-test` boots another kernel (a version to download,
-  or a path to a kernel image).
+  or a path to a kernel image). Versions are downloaded from Ubuntu's
+  mainline builds, and unpacked with `dpkg`, or with `ar` and `tar` where
+  there is no `dpkg`.
 - `LAC_VM_TIMEOUT=600 make vm-test` changes the time limit in seconds.
 - `LAC_STEAM_RUNTIME=<directory> make vm-test` names the Steam Linux Runtime
   to test in; empty for none.
