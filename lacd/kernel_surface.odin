@@ -10,6 +10,7 @@ import "core:fmt"
 import "core:os"
 import "core:strconv"
 import "core:strings"
+import "core:sys/linux"
 
 // How often lacd looks whether the kernel's taint flags or lockdown mode
 // changed.
@@ -17,7 +18,7 @@ KERNEL_STATE_INTERVAL :: 2000 * MILLISECOND
 
 MAX_TRACKED_MODULES :: 4096
 
-on_module_event :: proc(d: ^Daemon, ev: ^Module_Event) {
+on_module_event :: proc(d: ^Daemon, ev: ^Module_Event, exe: string) {
 	from_file := .From_File in ev.flags
 	path := ""
 	if from_file && ev.path_len > 1 && int(ev.path_len) <= len(ev.path) {
@@ -35,34 +36,39 @@ on_module_event :: proc(d: ^Daemon, ev: ^Module_Event) {
 
 	// A module given to the kernel from memory has no file to hash, and lacd
 	// does not read the memory it came from.
-	digest, problem := "", HASH_MEMORY_BACKED
+	request := Hash_Request{problem = HASH_MEMORY_BACKED}
 	if from_file {
-		digest, problem = hash_module_file(d, ev, path)
+		request = look_at_module_file(d, ev, path)
 	}
-	strings.builder_reset(&b)
-	strings.write_string(&b, `{"type":"module","name":`)
-	write_json_string(&b, ev.name[:])
-	strings.write_string(&b, `,"path":`)
-	write_json_string_or_null(&b, path)
-	strings.write_byte(&b, ',')
-	write_json_digest(&b, digest, problem)
-	strings.write_byte(&b, '}')
-	emit(d, 0, strings.to_string(b))
+	r := begin_record(0)
+	strings.write_string(&r.text, `{"type":"module","name":`)
+	write_json_string(&r.text, ev.name[:])
+	strings.write_string(&r.text, `,"path":`)
+	write_json_string_or_null(&r.text, path)
+	strings.write_byte(&r.text, ',')
+	write_digest(d, r, request)
+	strings.write_byte(&r.text, '}')
+	finish_record(d, r)
 
-	report_actor(d, &ev.actor)
+	report_actor(d, &ev.actor, 0, exe)
 	// Loading a module is the usual way the taint flags change.
 	check_kernel_state(d)
 
-	// Remembered until it is removed, to compare with the kernel's lists.
-	if name := string(cstring(raw_data(ev.name[:]))); name not_in d.loaded_modules {
-		if len(d.loaded_modules) >= MAX_TRACKED_MODULES {
-			for old in d.loaded_modules {
-				delete(old)
-			}
-			clear(&d.loaded_modules)
-		}
-		d.loaded_modules[strings.clone(name)] = {}
+	remember_loaded_module(d, string(cstring(raw_data(ev.name[:]))))
+}
+
+// Remembered until it is removed, to compare with the kernel's lists.
+remember_loaded_module :: proc(d: ^Daemon, name: string) {
+	if name in d.loaded_modules {
+		return
 	}
+	if len(d.loaded_modules) >= MAX_TRACKED_MODULES {
+		for old in d.loaded_modules {
+			delete(old)
+		}
+		clear(&d.loaded_modules)
+	}
+	d.loaded_modules[strings.clone(name)] = {}
 }
 
 on_module_free_event :: proc(d: ^Daemon, ev: ^Module_Free_Event) {
@@ -83,13 +89,10 @@ on_module_free_event :: proc(d: ^Daemon, ev: ^Module_Free_Event) {
 // lacd has is a path, which can be made to lead somewhere else afterwards. So
 // the kernel side records which file it was and when it last changed, and
 // only a file that still matches is hashed.
-hash_module_file :: proc(d: ^Daemon, ev: ^Module_Event, path: string) -> (digest: string, problem: string) {
-	if path == "" {
-		return "", HASH_UNREADABLE
-	}
-	// The kernel marks the path of a file that no longer has a name.
-	if strings.has_suffix(path, " (deleted)") {
-		return "", HASH_GONE
+look_at_module_file :: proc(d: ^Daemon, ev: ^Module_Event, path: string) -> (request: Hash_Request) {
+	// d_path can make paths longer than PATH_MAX, which do not fit.
+	if ev.path_len == -i32(linux.Errno.ENAMETOOLONG) {
+		return {problem = HASH_PATH_TOO_LONG}
 	}
 	identity := File_Identity {
 		ino        = ev.file_ino,
@@ -97,17 +100,11 @@ hash_module_file :: proc(d: ^Daemon, ev: ^Module_Event, path: string) -> (digest
 		ctime_sec  = ev.file_ctime_sec,
 		ctime_nsec = ev.file_ctime_nsec,
 	}
-	// The path is as the loading process saw it, which matters if it runs in
-	// a container. That process has often exited already; then the path is
-	// tried as lacd sees it.
-	digest, problem = hash_file(d, fmt.ctprintf("/proc/%d/root%s", ev.actor.tgid, path), &identity)
-	if digest == "" && problem != HASH_NOT_A_FILE && problem != HASH_TOO_LARGE {
-		digest, problem = hash_file(d, fmt.ctprintf("%s", path), &identity)
-	}
-	return
+	// The loading process has often exited already.
+	return look_at_recorded_file(d, ev.actor.tgid, path, &identity)
 }
 
-on_bpf_prog_event :: proc(d: ^Daemon, ev: ^Bpf_Prog_Event) {
+on_bpf_prog_event :: proc(d: ^Daemon, ev: ^Bpf_Prog_Event, exe: string) {
 	b := strings.builder_make(context.temp_allocator)
 	begin_event(&b, &ev.header, "bpf_prog")
 	fmt.sbprintf(
@@ -119,7 +116,7 @@ on_bpf_prog_event :: proc(d: ^Daemon, ev: ^Bpf_Prog_Event) {
 	strings.write_byte(&b, ',')
 	finish_with_actor(d, 0, &b, &ev.actor)
 
-	report_actor(d, &ev.actor)
+	report_actor(d, &ev.actor, 0, exe)
 }
 
 // enum bpf_prog_type in include/uapi/linux/bpf.h; the numbers never change.
@@ -135,7 +132,7 @@ bpf_prog_type_name :: proc(type: u32) -> string {
 	return names[type] if int(type) < len(names) else "other"
 }
 
-on_kernel_access_event :: proc(d: ^Daemon, ev: ^Kernel_Access_Event) {
+on_kernel_access_event :: proc(d: ^Daemon, ev: ^Kernel_Access_Event, exe: string) {
 	access := "other"
 	switch ev.access {
 	case .Dev_Mem:
@@ -173,10 +170,10 @@ on_kernel_access_event :: proc(d: ^Daemon, ev: ^Kernel_Access_Event) {
 	fmt.sbprintf(&b, `"access":"%s",`, access)
 	finish_with_actor(d, 0, &b, &ev.actor)
 
-	report_actor(d, &ev.actor)
+	report_actor(d, &ev.actor, 0, exe)
 }
 
-on_perf_event :: proc(d: ^Daemon, ev: ^Perf_Event) {
+on_perf_event :: proc(d: ^Daemon, ev: ^Perf_Event, exe: string) {
 	pmu := pmu_name(d, ev.type)
 
 	b := strings.builder_make(context.temp_allocator)
@@ -188,7 +185,7 @@ on_perf_event :: proc(d: ^Daemon, ev: ^Perf_Event) {
 	)
 	finish_with_actor(d, ev.target_session, &b, &ev.actor)
 
-	report_actor(d, &ev.actor)
+	report_actor(d, &ev.actor, ev.target_session, exe)
 }
 
 PMU_DIRECTORY :: "/sys/bus/event_source/devices"
