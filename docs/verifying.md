@@ -12,7 +12,9 @@ not judge. What counts as cheating is the receiver's decision.
 
 lacd keeps a log for each session: the records about that session, and the
 records about the machine, including those from before the game registered.
-Records about other games are not in it. The game fetches the log in pieces
+Records about other games are not in it, nor the `actor` records of the
+processes that reached into them; [Who receives
+what](records.md#who-receives-what) lists which records go where. The game fetches the log in pieces
 and passes each piece on:
 
 ```c

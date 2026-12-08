@@ -60,7 +60,7 @@ a_proc_entry_the_kernel_does_not_list_is_found :: proc(t: ^testing.T) {
 agreeing_module_lists_have_no_findings :: proc(t: ^testing.T) {
 	names := []string{"dummy", "ifb"}
 
-	found := module_mismatches(names, names, []string{"ifb"}, context.temp_allocator)
+	found := module_mismatches(names, names, names, []string{"ifb"}, context.temp_allocator)
 	testing.expect_value(t, len(found), 0)
 }
 
@@ -68,14 +68,59 @@ agreeing_module_lists_have_no_findings :: proc(t: ^testing.T) {
 module_lists_that_disagree_are_found :: proc(t: ^testing.T) {
 	proc_modules := []string{"dummy", "only_in_proc"}
 	sysfs := []string{"dummy", "only_in_sysfs"}
+	kernel := []string{"dummy", "only_in_proc", "only_in_sysfs"}
 	loaded := []string{"dummy", "only_in_sysfs", "seen_loading"}
 
-	found := module_mismatches(proc_modules, sysfs, loaded, context.temp_allocator)
-	testing.expect_value(t, len(found), 3)
-	if len(found) == 3 {
-		testing.expect_value(t, found[0], Module_Mismatch{"only_in_sysfs", .Not_In_Proc_Modules})
-		testing.expect_value(t, found[1], Module_Mismatch{"only_in_proc", .Not_In_Sysfs})
-		testing.expect_value(t, found[2], Module_Mismatch{"seen_loading", .Loaded_But_Unlisted})
+	found := module_mismatches(proc_modules, sysfs, kernel, loaded, context.temp_allocator)
+	want := []Module_Mismatch {
+		{"only_in_proc", .Not_In_Sysfs},
+		{"only_in_sysfs", .Not_In_Proc_Modules},
+		{"seen_loading", .Loaded_But_Unlisted},
+	}
+	testing.expect_value(t, len(found), len(want))
+	for mismatch, i in want {
+		if i < len(found) {
+			testing.expect_value(t, found[i], mismatch)
+		}
+	}
+}
+
+@(test)
+a_module_the_kernel_lists_but_proc_and_sysfs_do_not_is_found :: proc(t: ^testing.T) {
+	// Taken off both readable lists, as a module hiding itself in only
+	// those places would be. It is in the kernel's list, and the kernel side
+	// saw it or found it at startup.
+	readable := []string{"dummy"}
+	kernel := []string{"dummy", "hidden"}
+
+	found := module_mismatches(readable, readable, kernel, []string{"hidden"}, context.temp_allocator)
+	testing.expect_value(t, len(found), 2)
+	if len(found) == 2 {
+		testing.expect_value(t, found[0], Module_Mismatch{"hidden", .Not_In_Proc_Modules})
+		testing.expect_value(t, found[1], Module_Mismatch{"hidden", .Not_In_Sysfs})
+	}
+}
+
+@(test)
+a_module_the_kernel_does_not_list_is_found :: proc(t: ^testing.T) {
+	readable := []string{"dummy", "listed_only_here"}
+	kernel := []string{"dummy"}
+
+	found := module_mismatches(readable, readable, kernel, nil, context.temp_allocator)
+	testing.expect_value(t, len(found), 1)
+	if len(found) == 1 {
+		testing.expect_value(t, found[0], Module_Mismatch{"listed_only_here", .Not_In_Kernel_List})
+	}
+}
+
+@(test)
+a_module_found_at_startup_that_no_list_has_is_found :: proc(t: ^testing.T) {
+	names := []string{"dummy"}
+
+	found := module_mismatches(names, names, names, []string{"dummy", "gone_quietly"}, context.temp_allocator)
+	testing.expect_value(t, len(found), 1)
+	if len(found) == 1 {
+		testing.expect_value(t, found[0], Module_Mismatch{"gone_quietly", .Loaded_But_Unlisted})
 	}
 }
 
@@ -123,7 +168,7 @@ reported_at :: proc(interval, hidden_at: i64) -> i64 {
 			heartbeat_due = now + interval
 		}
 		sysfs := []string{"dummy"} if now < hidden_at else []string{}
-		found := module_mismatches([]string{"dummy"}, sysfs, nil, context.temp_allocator)
+		found := module_mismatches([]string{"dummy"}, sysfs, []string{"dummy"}, nil, context.temp_allocator)
 		if len(persisting(previous, found, context.temp_allocator)) > 0 {
 			return now
 		}

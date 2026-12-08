@@ -6,7 +6,7 @@ package main
 COMM_LEN :: 16
 MODULE_NAME_LEN :: 56
 PROG_NAME_LEN :: 16
-PATH_LEN :: 256
+PATH_LEN :: 4096 // PATH_MAX
 
 Config :: struct {
 	lacd_tgid:   u32,
@@ -30,6 +30,7 @@ Event_Kind :: enum u32 {
 	Perf          = 7,
 	Module_Free   = 8,
 	Connect       = 9,
+	Mapped_File_Write = 10,
 }
 
 Event_Header :: struct {
@@ -39,16 +40,27 @@ Event_Header :: struct {
 	_:          u32,
 }
 
+// struct lac_file_id: one state of one file, as the kernel side saw it.
+File_Identity :: struct {
+	ino:        u64,
+	size:       u64,
+	ctime_sec:  i64,
+	ctime_nsec: u32,
+	dev:        u32,
+}
+
+// The path of the actor's program follows the event's struct, exe_path_len
+// bytes long including its NUL (see event_path).
 Actor :: struct {
-	start_ns: u64,
-	exe_ino:  u64,
-	exe_dev:  u32,
-	tgid:     u32,
-	pid:      u32,
-	ppid:     u32,
-	uid:      u32,
-	_:        u32,
-	comm:     [COMM_LEN]u8,
+	start_ns:     u64,
+	exe:          File_Identity,
+	tgid:         u32,
+	pid:          u32,
+	ppid:         u32,
+	uid:          u32,
+	exe_path_len: i32,
+	_:            u32,
+	comm:         [COMM_LEN]u8,
 }
 
 Access_Event :: struct {
@@ -64,9 +76,12 @@ Map_Flag :: enum u32 {
 	Anonymous,
 	Writable,
 	Mprotect,
+	Deleted,
+	Memory,
 }
 Map_Flags :: bit_set[Map_Flag;u32]
 
+// For a file, its path follows, path_len bytes long including its NUL.
 Map_Event :: struct {
 	using header: Event_Header,
 	session:      u64,
@@ -74,6 +89,9 @@ Map_Event :: struct {
 	pid:          u32,
 	flags:        Map_Flags,
 	suppressed:   u32,
+	file:         File_Identity,
+	path_len:     i32,
+	_:            u32,
 }
 
 Process_Change :: enum u32 {
@@ -170,6 +188,26 @@ Module_Free_Event :: struct {
 	name:         [MODULE_NAME_LEN]u8,
 }
 
+FILE_SESSIONS :: 8
+
+File_Change :: enum u32 {
+	Open                  = 1,
+	Write                 = 2,
+	Truncate              = 3,
+	Shared_Mapping        = 4,
+	Shared_Mapping_Before = 5,
+}
+
+Mapped_File_Write_Event :: struct {
+	using header:  Event_Header,
+	file:          File_Identity,
+	sessions:      [FILE_SESSIONS]u64,
+	overflow:      u32,
+	change:        File_Change,
+	actor_session: u64,
+	actor:         Actor,
+}
+
 // Indexes into the `counters` map.
 Counter :: enum u32 {
 	Dropped             = 0,
@@ -216,19 +254,28 @@ Vma_Record :: struct {
 
 #assert(size_of(Task_Record) == 24)
 #assert(size_of(Event_Header) == 24)
-#assert(size_of(Actor) == 56)
-#assert(size_of(Access_Event) == 104)
-#assert(size_of(Map_Event) == 48)
+#assert(size_of(File_Identity) == 32)
+#assert(size_of(Actor) == 80)
+#assert(size_of(Access_Event) == 128)
+#assert(size_of(Map_Event) == 88)
 #assert(size_of(Process_Event) == 48)
-#assert(size_of(Module_Event) == 440)
-#assert(size_of(Bpf_Prog_Event) == 104)
-#assert(size_of(Kernel_Access_Event) == 88)
-#assert(size_of(Perf_Event) == 120)
-#assert(size_of(Connect_Event) == 104)
-#assert(size_of(Module_Free_Event) == 136)
+#assert(size_of(Module_Event) == 4304)
+#assert(size_of(Bpf_Prog_Event) == 128)
+#assert(size_of(Kernel_Access_Event) == 112)
+#assert(size_of(Perf_Event) == 144)
+#assert(size_of(Connect_Event) == 128)
+#assert(size_of(Module_Free_Event) == 160)
+#assert(size_of(Mapped_File_Write_Event) == 216)
 #assert(size_of(Listed_Task) == 24)
 #assert(size_of(Listed_Prog) == 40)
 #assert(size_of(Vma_Record) == 32)
+
+// struct lac_module_record: one module, from the lac_dump_modules iterator.
+Listed_Module :: struct {
+	name: [MODULE_NAME_LEN]u8,
+}
+
+#assert(size_of(Listed_Module) == 56)
 
 // lacd is itself the first session, so that what is done to it is reported
 // like what is done to a game. Games are numbered from 2.

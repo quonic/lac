@@ -9,11 +9,13 @@ service. A game's [reports](verifying.md#reports) carry the same records.
 | `key` | At startup | `key`: the key this run of lacd signs reports with |
 | `existing_bpf_prog` | At startup, once for each eBPF program already loaded | `id`, `prog_type`, `name`, `uid`, `loaded_boot_ns` |
 | `existing_bpf_progs` | At startup, after those | `listed`, `count` |
+| `existing_module` | At startup, once for each module already loaded | `name`, `taint`, `build_id`, `path`, `sha256`, `build_id_matches`; see [modules loaded before lacd](#modules-loaded-before-lacd) |
+| `existing_modules` | At startup, after those | `listed`, `count` |
 | `ready` | Hooks attached and socket open | `programs`, `socket` |
 | `session` | lacd started, or a game registered | `session`, `tgid`, `uid`, `role` (`lacd` or `game`) |
 | `event` | The kernel side saw something | `seq`, `kind`, and the fields of that kind |
 | `actor` | A process first did something from the list below | `exe`, `sha256`, `ancestors` |
-| `mapping` | A file is newly mapped as executable in a game process | `path`, `sha256`, `deleted`, `memory_backed` |
+| `mapping` | A file is newly mapped as executable in a game process | `path`, `sha256`, `deleted`, `memory_backed`, `unmapped` |
 | `anon_exec` | A game process's executable memory without a file changed | `regions`, `bytes`, `writable_regions` |
 | `module` | After a `module_load` event | `name`, `path`, `sha256` |
 | `kernel_state` | The taint flags, the lockdown mode or the IOMMU groups changed | `tainted`, `lockdown`, `iommu` |
@@ -35,6 +37,7 @@ dropped. Their `kind` is one of:
 | `bpf_prog` | An eBPF program was loaded | `prog_type`, `attach_type`, `name`, `actor_*` |
 | `kernel_access` | A process opened a way into kernel or physical memory | `access`, `actor_*` |
 | `connect` | A process from outside a session connected to a unix socket that a process of the session listens on | `session`, `listener_tgid`, `actor_session`, `actor_*` |
+| `mapped_file_write` | A file that a process of the session mapped executable is being changed | `session`, `change`, `dev`, `ino`, `size`, `actor_session`, `actor_*` |
 
 In an `access_check`, `actor_session` is 0 unless the actor is itself part of
 a registered game; when it equals `session`, the game is touching its own
@@ -49,8 +52,58 @@ session can ask Wine's server to read and write the game's memory, and what
 LAC then sees is the server, which belongs to the game, doing so.
 
 An `actor` record follows the first attach-level `access_check` by a process,
-and its first `perf`, `module_load`, `bpf_prog`, `kernel_access` or `connect`
-event.
+and its first `perf`, `module_load`, `bpf_prog`, `kernel_access`, `connect`
+or `mapped_file_write` event.
+
+A file mapping shares the file's pages, so a write to a library that a game
+has mapped changes the code the game runs. A `mapped_file_write` says so,
+and goes only to the sessions that mapped the file. `change` is `open`
+(opened for writing), `write` (`write`, `pwrite`, `io_uring`, `splice`,
+`copy_file_range` or `fallocate`), `truncate`, `shared_mapping` (mapped
+writable and shared, after which writes need no system call), or
+`shared_mapping_before` (such a mapping already existed when the session
+mapped the file; the actor is then the session's own process). `dev`, `ino`
+and `size` are the file's before the change. Each process is reported once
+per file and kind of change, and again a second after its last report if it
+goes on. About 50 ms after each one, lacd hashes the file again in every
+process of those sessions that has it mapped, and prints a new `mapping`
+record if the hash changed. Replacing the file, by writing a new one and
+renaming it over the old, changes nothing that is mapped and is not
+reported.
+
+## Who receives what
+
+Every record is in the journal. A game's report holds the records about its
+own session and the records about the machine:
+
+| Records | Go to |
+|---|---|
+| `platform`, `key`, `existing_bpf_prog(s)`, `existing_module(s)`, `ready`, `kernel_state`, `heartbeat`, `mismatch` | Every game |
+| `module_load`, `module_free`, `bpf_prog`, `kernel_access` events, and `module` | Every game |
+| A `perf` event for a probe placed anywhere | Every game |
+| `access_check`, `connect`, `perf` on a process, `exec_map`, `process`, `mapping`, `anon_exec` | The session they are about |
+| `mapped_file_write` | Each session that mapped the file, in a record of its own |
+| `session` | That session, except lacd's, which goes to every game |
+| What is done to lacd itself | Every game |
+
+An `actor` record goes where the event it follows goes. A process that
+reaches into one game, or writes to a file it mapped, is described to that
+game, and a process that loads a module or an eBPF program is described to
+every game. If the same process does both, each receiver gets its own
+`actor` record for it. A game is never told which processes reached into
+another game.
+
+The same rules apply to every game; there is no setting for them.
+
+## Order
+
+Records are printed in the order lacd has them complete, which for most is
+the order things happened in. Reading a file to hash it is left to a thread
+of lacd's own, so that events never wait for it; an `actor`, `mapping` or
+`module` record is printed once the files it names are read, and records of
+later events, a `heartbeat` among them, can come before it. Within one
+process, a `mapping` record still follows the `exec_map` event that led to
+it, and an `actor` record the event that made lacd look at the actor.
 
 An `exec_map` event says that something changed, not what the process now
 holds. A JIT compiler changes its memory thousands of times a second, so
@@ -59,6 +112,17 @@ mapped; `suppressed` counts the ones left out. After each one, lacd asks the
 kernel for the process's executable mappings and prints `mapping` and
 `anon_exec` records for what is new, and it looks once more after the limit
 has run out.
+
+An `exec_map` for a file also tells lacd which file it was and its path, as
+the process saw it. A file that is no longer mapped when lacd looks, about
+50 ms later, or whose process has exited by then, still gets a `mapping`
+record, with `"unmapped":true`; `deleted`, `memory_backed` and `writable`
+are then as they were when it was mapped. Its hash is of the file at that
+path, and only if it is still the file that was mapped, as for module files;
+otherwise `hash_error` is `gone` or `changed`. After an `mprotect` the event
+has no path, and such a record has `"path":null` and
+`"hash_error":"unreadable"`. Mappings that lacd found in the kernel's list
+have `"unmapped":false`.
 
 ## Events about the kernel
 
@@ -90,7 +154,7 @@ programs as a matter of routine.
 
 ```json
 {"type":"heartbeat","count":6,"uptime_ns":5072843346,"last_seq":42,"dropped":0,
- "hooks_checked":5,"hooks_silent":[],"links_checked":15,"links_lost":[],
+ "hooks_checked":5,"hooks_silent":[],"links_checked":21,"links_lost":[],
  "processes_checked":true,"modules_checked":true,"mismatches":0}
 ```
 
@@ -106,7 +170,7 @@ programs as a matter of routine.
 
 Before each heartbeat lacd does something harmless that must reach a hook,
 such as mapping a page nothing can use, and asks the kernel side whether its
-program ran. Five of the fifteen hooks can be set off this way:
+program ran. Five of the twenty-one hooks can be set off this way:
 `ptrace_access_check`, `mmap_file`, `file_mprotect`, `perf_event_alloc` and
 `bpf_prog_load`. The rest would need a process to be started or a module to
 be loaded, and are only covered by `links_lost`.
@@ -121,9 +185,16 @@ the kernel side sees:
 |---|---|---|
 | `process` | `not_in_proc` | The kernel side lists a process that `/proc` does not; `reachable` says whether `/proc/<tgid>` can still be opened by number |
 | `process` | `not_in_kernel_list` | `/proc` lists a process that the kernel side does not |
-| `module` | `not_in_proc_modules` | A module under `/sys/module` has no line in `/proc/modules` |
-| `module` | `not_in_sysfs` | The other way round |
-| `module` | `loaded_but_unlisted` | LAC saw the module loaded and never removed, and neither lists it |
+| `module` | `not_in_proc_modules` | Another list has a module that `/proc/modules` has no line for |
+| `module` | `not_in_sysfs` | Another list has a module that has no entry under `/sys/module` |
+| `module` | `not_in_kernel_list` | Another list has a module that the kernel's symbol table does not name |
+| `module` | `loaded_but_unlisted` | LAC saw the module loaded and never removed, or found it loaded at startup, and no list has it |
+
+The kernel side lists the modules that the kernel's symbol table names,
+which every module is in. That table is read from the same list of modules
+as `/proc/modules`, by other code: a line taken out of `/proc/modules` alone
+shows, a module taken off the kernel's list does not, unless LAC knows it was
+loaded.
 
 lacd compares the lists before each heartbeat. They cannot be read at one
 instant, and a process or module that starts or ends meanwhile is in one
@@ -153,12 +224,46 @@ Nothing below reads the memory of a process.
 - **Not hashed:** files that only ever existed in memory (`memfd`, shared
   anonymous memory) and modules loaded from memory, since reading them would
   be reading memory; anything that is not an ordinary file; files over 4 GiB;
-  files that change while they are being read. The record then has
-  `"sha256":null` and a `hash_error` saying which.
+  files that change while they are being read; module files whose path is
+  longer than 4095 bytes (`path-too-long`). The record then has
+  `"sha256":null` and a `hash_error` saying which. Files are read one at a
+  time; if 512 are already waiting when another is due, that one is not read,
+  and its `hash_error` is `busy`.
 
-An `actor` whose process had already exited has `"exe":null` and
-`"hash_error":"gone"`. The kernel side recorded its parent at the time, so
-`ancestors` is still filled in.
+The kernel side records the program of an `actor` too: its path, as the
+actor saw it, and which file it was. If the process has exited, or runs
+another program, by the time lacd looks, lacd hashes the file at that path
+only if it is still the same one, unchanged, as for module files; `exe` is
+then that path, and the record has `"hash_error":"gone"` or `"changed"` if
+the file was deleted or replaced. The kernel side recorded the actor's parent
+as well, so `ancestors` is still filled in.
+
+## Modules loaded before lacd
+
+lacd starts before `systemd-modules-load` and udev load modules (see
+[installing.md](installing.md#when-it-starts)), and sees those being loaded.
+What was loaded before that, by the initramfs, it lists at startup:
+
+```json
+{"type":"existing_module","name":"vxcan","taint":"","build_id":"f4bb98dbfaccf376d396eccf04a7e0fd1f9861b9",
+ "path":"/lib/modules/6.12.0/kernel/drivers/net/can/vxcan.ko.xz","sha256":"…","build_id_matches":true}
+```
+
+| Field | Meaning |
+|---|---|
+| `taint` | The kernel's letters for the module's taint flags, as in `tainted_modules`; empty for none |
+| `build_id` | The build ID the kernel has for the module, from `/sys/module/<name>/notes`; `null` if it shows none |
+| `path` | The file `modules.dep` names for the module under `/lib/modules/<release>`, which is the file `modprobe` loads; `null` with `"hash_error":"no file"` if it names none |
+| `sha256` | That file's hash, as it is on disk |
+| `build_id_matches` | Whether the build ID in that file, compressed or not, is `build_id`; `null` if either could not be had |
+
+The file on disk now is not proof of what was loaded. A matching build ID
+says that the module was loaded from that file or from one built the same;
+`false` says it was not loaded from this file. Every module in
+`/proc/modules`, under `/sys/module` or in the kernel's symbol table is
+listed, and joins the modules the lists are
+[compared with](#mismatches). The records are printed once their files are
+read, after `ready`; `existing_modules` comes after the last of them.
 
 ## The platform record
 
