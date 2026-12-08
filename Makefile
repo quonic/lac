@@ -21,6 +21,13 @@ SELINUXDIR ?= $(PREFIX)/share/selinux/packages
 
 FIXTURES := $(BUILD)/poke $(BUILD)/game $(BUILD)/reporter $(BUILD)/server $(BUILD)/libinject.so
 
+# The Windows program the tests run under Wine, built only where a MinGW
+# cross compiler is installed.
+MINGW_CC ?= x86_64-w64-mingw32-gcc
+ifneq ($(shell command -v $(MINGW_CC) 2>/dev/null),)
+FIXTURES += $(BUILD)/wingame.exe
+endif
+
 .PHONY: all check vm-test vm-test-service install uninstall selinux selinux-check clean
 all: $(BUILD)/lacd $(BUILD)/lac $(BUILD)/lac-verify $(BUILD)/lac-hwcheck $(FIXTURES) check
 
@@ -89,6 +96,13 @@ $(BUILD)/server: tests/fixtures/server.c
 $(BUILD)/libinject.so: tests/fixtures/inject.c
 	@mkdir -p $(BUILD)
 	$(CC) -O2 -Wall -Werror -shared -fPIC -o $@ $<
+
+# Its sections start at whole pages of the file, as in Wine's own DLLs, so
+# that Wine maps it from the file; at the 512 bytes linkers use by default,
+# Wine copies it into memory instead and it has no file to be hashed by.
+$(BUILD)/wingame.exe: tests/fixtures/wingame.c
+	@mkdir -p $(BUILD)
+	$(MINGW_CC) -O2 -Wall -Werror -static -Wl,--file-alignment,4096 -o $@ $<
 
 # Fails if the BPF object can read or write user memory.
 check: $(BUILD)/lac.bpf.o

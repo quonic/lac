@@ -5,3 +5,5 @@ hwcheck-results/
 /ek.der
 /ek.pub
 /ek.ctx
+# What a run of docs/real-game.md collects; it identifies the machine.
+proton-results/
