@@ -49,7 +49,7 @@ $(BUILD)/lac.bpf.o: bpf/lac.bpf.c bpf/lac_event.h $(BUILD)/vmlinux.h $(LIBBPF_A)
 		-I$(BUILD) -I$(LIBBPF_OUT) -Ibpf -c $< -o $(BUILD)/lac.bpf.unlinked.o
 	$(BPFTOOL) gen object $@ $(BUILD)/lac.bpf.unlinked.o
 
-$(BUILD)/lacd: $(wildcard lacd/*.odin lacd/crosscheck/*.odin evidence/*.odin tpm/*.odin) $(BUILD)/lac.bpf.o $(LIBBPF_A)
+$(BUILD)/lacd: $(wildcard lacd/*.odin lacd/crosscheck/*.odin lacd/buildid/*.odin evidence/*.odin tpm/*.odin) $(BUILD)/lac.bpf.o $(LIBBPF_A)
 	$(ODIN) build lacd -out:$@ -o:speed -vet
 
 # The client as a program. Without a C library and linked statically, so
@@ -82,9 +82,9 @@ $(BUILD)/reporter: tests/fixtures/reporter.c client/lac_client.c client/lac_clie
 	@mkdir -p $(BUILD)
 	$(CC) -O2 -Wall -Werror -Iclient -o $@ tests/fixtures/reporter.c client/lac_client.c
 
-$(BUILD)/server: tests/fixtures/server.c
+$(BUILD)/server: tests/fixtures/server.c client/lac_client.c client/lac_client.h
 	@mkdir -p $(BUILD)
-	$(CC) -O2 -Wall -Werror -o $@ $<
+	$(CC) -O2 -Wall -Werror -Iclient -o $@ tests/fixtures/server.c client/lac_client.c
 
 $(BUILD)/libinject.so: tests/fixtures/inject.c
 	@mkdir -p $(BUILD)
@@ -94,6 +94,7 @@ $(BUILD)/libinject.so: tests/fixtures/inject.c
 check: $(BUILD)/lac.bpf.o
 	tools/check-bpf-no-usermem $<
 	$(ODIN) test lacd/crosscheck -out:$(BUILD)/crosscheck-test -vet
+	$(ODIN) test lacd/buildid -out:$(BUILD)/buildid-test -vet
 	$(ODIN) test evidence -out:$(BUILD)/evidence-test -vet
 	$(ODIN) test ekroots -out:$(BUILD)/ekroots-test -vet
 

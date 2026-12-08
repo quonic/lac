@@ -23,6 +23,7 @@ TPM_CC_QUOTE :: 0x0158
 TPM_CC_PCR_READ :: 0x017e
 TPM_RH_OWNER :: 0x40000001
 TPM_RH_ENDORSEMENT :: 0x4000000b
+TPM_RH_NULL :: 0x40000007
 TPM_RS_PW :: 0x40000009
 TPM_ALG_NULL :: 0x0010
 TPM_ALG_ECDSA :: 0x0018
@@ -35,10 +36,15 @@ COORDINATE_SIZE :: 32
 Tpm :: struct {
 	fd:           linux.Fd,
 	open:         bool,
-	// The signing key, loaded for as long as the device stays open.
+	// The signing key, loaded for as long as the device stays open, and
+	// the hierarchy it was made under.
 	key_handle:   u32,
 	ak:           [evidence.AK_SIZE]u8,
+	ak_hierarchy: u32,
 	endorsement:  Endorsement,
+	// The endorsement hierarchy's password, where the machine's owner set
+	// one and gave it; empty otherwise. Never to be printed.
+	endorsement_auth: []u8,
 }
 
 Command :: [dynamic]u8
@@ -57,14 +63,27 @@ begin_command :: proc(tag: u16, code: u32) -> Command {
 	return c
 }
 
-// An authorisation by empty password, which is what the hierarchies and the
-// key made below ask for.
-put_empty_password :: proc(c: ^Command) {
-	put(c, 9, 4) // size of what follows
+// An authorisation by password.
+put_password :: proc(c: ^Command, password: []u8) {
+	put(c, u64(9 + len(password)), 4) // size of what follows
 	put(c, TPM_RS_PW, 4)
 	put(c, 0, 2) // no nonce
 	put(c, 0, 1) // no session attributes
-	put(c, 0, 2) // an empty password
+	put(c, u64(len(password)), 2)
+	append(c, ..password)
+}
+
+// An authorisation by empty password, which is what the hierarchies ask for
+// unless the machine's owner set a password, and what the keys made below
+// ask for.
+put_empty_password :: proc(c: ^Command) {
+	put_password(c, nil)
+}
+
+// The password for `hierarchy`: the endorsement hierarchy's as given, and
+// none for the others.
+hierarchy_password :: proc(t: ^Tpm, hierarchy: u32) -> []u8 {
+	return t.endorsement_auth if hierarchy == TPM_RH_ENDORSEMENT else nil
 }
 
 put_pcr_selection :: proc(c: ^Command, mask: u32) {
@@ -75,10 +94,22 @@ put_pcr_selection :: proc(c: ^Command, mask: u32) {
 }
 
 // For reading a response; once something does not fit, `ok` stays false and
-// everything read is empty.
+// everything read is empty. `code` is the TPM's response code when it
+// refused the command.
 Response :: struct {
 	data: []u8,
 	ok:   bool,
+	code: u32,
+}
+
+// Whether the TPM refused a command because an authorisation was wrong:
+// TPM_RC_AUTH_FAIL or TPM_RC_BAD_AUTH, in the format that also says which
+// handle or session it was about.
+auth_refused :: proc(code: u32) -> bool {
+	RC_FMT1 :: 0x080
+	RC_AUTH_FAIL :: 0x00e
+	RC_BAD_AUTH :: 0x022
+	return code & RC_FMT1 != 0 && (code & 0x3f == RC_AUTH_FAIL || code & 0x3f == RC_BAD_AUTH)
 }
 
 take :: proc(r: ^Response, n: int) -> []u8 {
@@ -117,23 +148,24 @@ transact :: proc(t: ^Tpm, command: ^Command) -> Response {
 	if errno != .NONE || n < TPM_HEADER_SIZE {
 		return {}
 	}
-	header := Response{buffer[:TPM_HEADER_SIZE], true}
+	header := Response{data = buffer[:TPM_HEADER_SIZE], ok = true}
 	take(&header, 2)
 	stated := int(take_number(&header, 4))
 	code := take_number(&header, 4)
 	if stated != n || code != 0 {
-		return {}
+		return {code = u32(code)}
 	}
-	return {buffer[TPM_HEADER_SIZE:n], true}
+	return {data = buffer[TPM_HEADER_SIZE:n], ok = true}
 }
 
 // Has the TPM derive a signing key under `hierarchy`. The key comes from a
 // secret that stays in the TPM and from the description given here, so the
-// same TPM arrives at the same key every time and nothing needs storing.
+// same TPM arrives at the same key every time and nothing needs storing;
+// under the null hierarchy, until the TPM is next reset.
 create_key :: proc(t: ^Tpm, hierarchy: u32) -> bool {
 	c := begin_command(TPM_ST_SESSIONS, TPM_CC_CREATE_PRIMARY)
 	put(&c, u64(hierarchy), 4)
-	put_empty_password(&c)
+	put_password(&c, hierarchy_password(t, hierarchy))
 
 	put(&c, 4, 2) // the secret part: an empty password and no data
 	put(&c, 0, 2)
@@ -161,6 +193,7 @@ create_key :: proc(t: ^Tpm, hierarchy: u32) -> bool {
 		return false
 	}
 	t.key_handle = handle
+	t.ak_hierarchy = hierarchy
 	t.ak = {}
 	t.ak[0] = 0x04
 	copy(t.ak[1 + COORDINATE_SIZE - len(x):], x)
@@ -179,8 +212,10 @@ open :: proc(t: ^Tpm) -> bool {
 	t.fd = fd
 	t.open = true
 	// The endorsement hierarchy is the one meant for identifying the
-	// machine; where its owner has locked it, the general one will do.
-	if !create_key(t, TPM_RH_ENDORSEMENT) && !create_key(t, TPM_RH_OWNER) {
+	// machine; where its owner has locked it, the general one will do, and
+	// where that is locked too, the null hierarchy, which no password can
+	// lock but which has a new secret after every reset of the TPM.
+	if !create_key(t, TPM_RH_ENDORSEMENT) && !create_key(t, TPM_RH_OWNER) && !create_key(t, TPM_RH_NULL) {
 		close(t)
 		return false
 	}

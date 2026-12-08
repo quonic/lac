@@ -1,0 +1,139 @@
+#!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# Makes the test chains in this directory with a throwaway local authority:
+# EK certificates below authorities that sign with SHA-1 or on the P-521
+# curve, as some TPM makers' older ones do, variants of them that break one
+# of the rules a chain must keep, and P-521 signatures to check the curve's
+# arithmetic with. Nothing here comes from a real TPM. The keys are thrown
+# away; running this again makes different certificates, which the tests
+# do not mind.
+#
+# Needs openssl 3.4 or later and od. Writes DER certificates (.der) and
+# p521-signatures, one "<hash> <message> <signature>" line each, in hex.
+set -euo pipefail
+cd "$(dirname "$0")"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+# Not the system's openssl configuration, which may refuse to make SHA-1
+# signatures (Fedora's crypto policies do, unless told otherwise as here).
+cat >"$work/openssl.cnf" <<'CONF'
+openssl_conf = openssl_init
+[openssl_init]
+alg_section = evp_properties
+[evp_properties]
+rh-allow-sha1-signatures = yes
+CONF
+export OPENSSL_CONF=$work/openssl.cnf
+
+FROM=20200101000000Z
+UNTIL=20491231235959Z
+EK_FROM=20250101000000Z
+
+cat >"$work/ext" <<'CONF'
+[root]
+basicConstraints = critical, CA:TRUE
+keyUsage = critical, keyCertSign, cRLSign
+subjectKeyIdentifier = hash
+[ca]
+basicConstraints = critical, CA:TRUE
+keyUsage = critical, keyCertSign, cRLSign
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid
+[ca_pathlen0]
+basicConstraints = critical, CA:TRUE, pathlen:0
+keyUsage = critical, keyCertSign, cRLSign
+[not_ca]
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, keyCertSign
+[no_keycertsign]
+basicConstraints = critical, CA:TRUE
+keyUsage = critical, digitalSignature
+[critical_unknown]
+basicConstraints = critical, CA:TRUE
+keyUsage = critical, keyCertSign
+1.3.6.1.4.1.55555.1 = critical, ASN1:NULL
+[name_constraints]
+basicConstraints = critical, CA:TRUE
+keyUsage = critical, keyCertSign
+nameConstraints = critical, permitted;DNS:example.com
+[ek]
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, keyEncipherment
+CONF
+
+key() { # key <name> <rsa|p384|p521>
+	case $2 in
+	rsa) openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$work/$1.key" 2>/dev/null ;;
+	p384) openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -out "$work/$1.key" ;;
+	p521) openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-521 -out "$work/$1.key" ;;
+	esac
+}
+
+root() { # root <name> <digest>
+	openssl req -new -x509 -key "$work/$1.key" -subj "/CN=LAC test $1" -"$2" \
+		-not_before $FROM -not_after $UNTIL -set_serial 1 \
+		-config "$work/ext" -extensions root -outform DER -out "$1.der"
+	cp "$1.der" "$work/$1.der"
+}
+
+# issue <name> <key> <issuer> <digest> <extensions> <serial> [<from> <until>]
+issue() {
+	openssl req -new -key "$work/$2.key" -subj "/CN=LAC test $1" -out "$work/$1.csr"
+	openssl x509 -req -in "$work/$1.csr" -CA "$work/$3.der" -CAkey "$work/$3.key" -"$4" \
+		-not_before "${7:-$FROM}" -not_after "${8:-$UNTIL}" -set_serial "$6" \
+		-extfile "$work/ext" -extensions "$5" -outform DER -out "$1.der" 2>/dev/null
+	cp "$1.der" "$work/$1.der"
+	cp "$work/$2.key" "$work/$1.key"
+}
+
+key rsa-root rsa
+key rsa-ca rsa
+key p521-root p521
+key p384-ca p384
+key ek rsa
+
+root rsa-root sha256
+root p521-root sha512
+
+# Authorities that sign with SHA-1, or on P-521, and EK certificates below them.
+issue sha1-ca rsa-ca rsa-root sha1 ca 2
+issue ek-below-sha1-ca ek sha1-ca sha256 ek 3 $EK_FROM
+issue ek-signed-sha1 ek rsa-root sha1 ek 4 $EK_FROM
+issue p521-ca p384-ca p521-root sha512 ca 5
+issue ek-below-p521-ca ek p521-ca sha384 ek 6 $EK_FROM
+issue ek-signed-p521 ek p521-root sha512 ek 7 $EK_FROM
+
+# Authorities that break a rule, each signed with SHA-1 so that only LAC's
+# own chain walk can get past them, and an EK certificate below each.
+issue sha1-not-ca rsa-ca rsa-root sha1 not_ca 10
+issue ek-below-not-ca ek sha1-not-ca sha256 ek 11 $EK_FROM
+issue sha1-no-keycertsign rsa-ca rsa-root sha1 no_keycertsign 12
+issue ek-below-no-keycertsign ek sha1-no-keycertsign sha256 ek 13 $EK_FROM
+issue sha1-critical rsa-ca rsa-root sha1 critical_unknown 14
+issue ek-below-critical ek sha1-critical sha256 ek 15 $EK_FROM
+issue sha1-name-constraints rsa-ca rsa-root sha1 name_constraints 16
+issue ek-below-name-constraints ek sha1-name-constraints sha256 ek 17 $EK_FROM
+# Expired before the EK certificate was issued.
+issue sha1-expired rsa-ca rsa-root sha1 ca 18 $FROM 20241231235959Z
+issue ek-below-expired ek sha1-expired sha256 ek 19 $EK_FROM
+# A path length of 0, with another authority below it.
+key rsa-ca2 rsa
+issue sha1-pathlen0 rsa-ca rsa-root sha1 ca_pathlen0 20
+issue sha1-below-pathlen0 rsa-ca2 sha1-pathlen0 sha1 ca 21
+issue ek-below-pathlen0 ek sha1-below-pathlen0 sha256 ek 22 $EK_FROM
+
+hexdump() {
+	od -An -v -tx1 "$1" | tr -d ' \n'
+}
+
+# P-521 signatures: a few messages under each hash, by p521-root's key.
+openssl pkey -in "$work/p521-root.key" -pubout -out "$work/p521.pub"
+: >p521-signatures
+for digest in $(printf "sha512 %.0s" {1..16}) sha384 sha384 sha256 sha256; do
+	head -c $((RANDOM % 200)) /dev/urandom >"$work/message"
+	openssl dgst -"$digest" -sign "$work/p521-root.key" -out "$work/signature" "$work/message"
+	openssl dgst -"$digest" -verify "$work/p521.pub" -signature "$work/signature" "$work/message" >/dev/null
+	printf '%s %s %s\n' "$digest" "$(hexdump "$work/message")" "$(hexdump "$work/signature")" >>p521-signatures
+done

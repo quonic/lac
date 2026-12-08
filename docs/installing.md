@@ -29,6 +29,21 @@ sudo systemctl daemon-reload
 not stop a running lacd, and it leaves the directories, which other software
 uses too.
 
+## When it starts
+
+The service is part of early boot (`sysinit.target`). It starts once the
+real root filesystem is there, before `systemd-modules-load` loads the
+modules listed in `/etc/modules-load.d/` and before udev loads the drivers
+for the hardware it finds, so those are reported as `module_load` events.
+Modules the initramfs loaded are earlier still; lacd lists them when it
+starts, as [`existing_module` records](records.md#modules-loaded-before-lacd).
+It reports itself ready before it has read their files, so it does not hold
+up the boot for that.
+
+lacd has to be on a filesystem the initramfs mounts, the root or `/usr`,
+which `/usr/local` normally is part of. `enable` has it start at the next
+boot; `enable --now` also starts it at once.
+
 ## What the service may do
 
 The unit starts lacd as root with five capabilities and nothing else of
@@ -51,18 +66,96 @@ journalctl -u lacd -o cat
 
 What those records mean is in [records.md](records.md).
 
+## A TPM whose endorsement hierarchy has a password
+
+The TPM makes its endorsement keys (EKs), which show that it is a real TPM,
+under its endorsement hierarchy, and a low-range EK (`L-1`, `L-2`) answers an
+[activation](verifying.md#activation) only for someone who knows that
+hierarchy's password. It is empty unless the machine's owner set one (with
+`tpm2_changeauth -c e`, or a tool that took ownership of the TPM). If they
+did, lacd makes no EK except one kept in the TPM at the TCG's handles
+(`0x81010001`, `0x81010002`), which tpm2-tools and Windows often leave
+there, and answers `activate` with `error endorsement auth required`.
+
+The owner can give lacd the password as a systemd credential. The file holds
+the password as `tpm2_changeauth` was given it; a newline at the end is not
+part of it.
+
+```sh
+sudo install -d -m 0700 /etc/lac
+sudo sh -c 'umask 077; cat >/etc/lac/endorsement-auth'   # type it, then Ctrl-D
+sudo systemctl edit lacd
+```
+
+and in the editor, under `[Service]`:
+
+```ini
+LoadCredential=endorsement-auth:/etc/lac/endorsement-auth
+```
+
+Or encrypted, so that the file is of no use away from this machine:
+
+```sh
+sudo systemd-creds encrypt --name=endorsement-auth /etc/lac/endorsement-auth /etc/lac/endorsement-auth.cred
+sudo rm /etc/lac/endorsement-auth
+```
+
+with `LoadCredentialEncrypted=endorsement-auth:/etc/lac/endorsement-auth.cred`
+instead. Then `sudo systemctl restart lacd`. The line is not in the unit
+already because systemd does not start a unit whose credential file is
+missing. Since lacd starts [early in boot](#when-it-starts), before file
+systems other than the root are mounted, the file has to be on the root
+file system; for the encrypted form, so does systemd's own key,
+`/var/lib/systemd/credential.secret`, unless it was encrypted with
+`--with-key=tpm2` only. lacd reads the password once, when it starts, from
+`$CREDENTIALS_DIRECTORY/endorsement-auth`, and never prints it; it is in
+lacd's memory, where root can read it, as root could the file. If the
+password changes or is cleared, change or remove the credential to match.
+`lac-hwcheck --endorsement-auth <file>` takes the same file.
+
+If the owner hierarchy has a password too, lacd makes its signing key (the
+AK) under the null hierarchy, which no password locks; see
+[verifying.md](verifying.md#activation) for what that changes.
+
 ## Running it by hand
 
 Without the service, the daemon is started by hand, as root. It listens on
 `/run/lac/lacd.sock` unless told otherwise:
 
 ```sh
-lacd [--socket <path>] [--heartbeat <seconds>]
+lacd [--socket <path>] [--heartbeat <seconds>] [--ima-log]
 ```
 
 `--heartbeat` sets how often lacd checks on itself and prints a heartbeat;
-the default is 10 seconds. `lacd --platform` prints only the
+the default is 10 seconds. The endorsement hierarchy's password, where there
+is one, is read from the file `endorsement-auth` in the directory the
+environment variable `CREDENTIALS_DIRECTORY` names, as under systemd. `lacd --platform` prints only the
 [platform record](records.md#the-platform-record) and needs no privileges.
+
+## Handing out IMA's log
+
+Where the kernel's IMA measures files, which it does only with a policy
+(`ima_policy=tcb` on the kernel command line, or one loaded at boot), it
+extends TPM register 10 with each and lists them. A receiver can replay that
+register only with the list, and the list names the path and hash of every
+file the policy measured, for every user of the machine: more than lacd
+otherwise tells a game. lacd hands it to games only if the machine's owner
+says so, with `--ima-log`; otherwise an attestation says it is withheld, and
+register 10 stays unexplained. For the service, with a drop-in:
+
+```sh
+sudo systemctl edit lacd
+```
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/local/bin/lacd --ima-log
+```
+
+systemd's log of what it measures after boot (boot phases, the machine ID,
+file systems) is handed out always; see
+[the event log](verifying.md#the-event-log).
 
 ## SELinux
 
