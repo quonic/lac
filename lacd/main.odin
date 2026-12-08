@@ -156,6 +156,13 @@ main :: proc() {
 	if obj == nil {
 		die_errno("open BPF object")
 	}
+	// Placing a user-space probe is seen in a kernel function that a kernel
+	// built without uprobes does not have. Such a kernel has no probes to
+	// report, so the program is left out there.
+	uprobe_register := find_program(obj, "lac_uprobe_register")
+	if libbpf_find_vmlinux_btf_id("uprobe_register", BPF_TRACE_FENTRY) < 0 {
+		bpf_program__set_autoload(uprobe_register, false)
+	}
 	if rc := bpf_object__load(obj); rc < 0 {
 		die_code("load BPF object", rc)
 	}
@@ -189,6 +196,9 @@ main :: proc() {
 	// The links stay open until the process exits; the kernel detaches then.
 	// The iterators are attached per use.
 	for prog := bpf_object__next_program(obj, nil); prog != nil; prog = bpf_object__next_program(obj, prog) {
+		if !bpf_program__autoload(prog) {
+			continue
+		}
 		d.own_programs[program_id(prog)] = {}
 		if prog == d.vma_iterator || prog == d.task_iterator || prog == d.prog_iterator || prog == d.module_iterator {
 			continue

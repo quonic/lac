@@ -50,6 +50,7 @@ enum lac_event_kind {
 	LAC_EVENT_CONNECT = 9,
 	LAC_EVENT_MAPPED_FILE_WRITE = 10,
 	LAC_EVENT_CONNECT_OUT = 11,
+	LAC_EVENT_UPROBE = 12,
 };
 
 /* Starts every record in the ring buffer. */
@@ -289,6 +290,25 @@ struct lac_connect_out_event {
 	__u32 pad;
 };
 
+/*
+ * A user-space probe was placed on a file, through tracefs, a perf event or
+ * an eBPF link. Sent once per process and file. The file is given the way
+ * lac_vma_record gives it, so lacd can tell whether a session maps it.
+ *
+ * No path follows: the program that sees this cannot read one, so the
+ * actor's exe_path_len is -EOPNOTSUPP.
+ */
+struct lac_uprobe_event {
+	struct lac_event_header header;
+	struct lac_actor actor;
+	__u64 actor_session;
+	__u64 ino;
+	/* Where in the file, in bytes: the first offset if there are several. */
+	__u64 offset;
+	__u32 dev;
+	__u32 pad;
+};
+
 /* A kernel module was removed, or its loading failed after it was reported. */
 struct lac_module_free_event {
 	struct lac_event_header header;
@@ -400,6 +420,7 @@ _Static_assert(sizeof(struct lac_map_event) == 88, "lac_map_event layout changed
 _Static_assert(sizeof(struct lac_process_event) == 48, "lac_process_event layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_connect_event) == 128, "lac_connect_event layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_connect_out_event) == 208, "lac_connect_out_event layout changed; update lacd/kernel.odin");
+_Static_assert(sizeof(struct lac_uprobe_event) == 136, "lac_uprobe_event layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_module_free_event) == 160, "lac_module_free_event layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_file_write_event) == 216, "lac_file_write_event layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_task_record) == 24, "lac_task_record layout changed; update lacd/kernel.odin");

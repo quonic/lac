@@ -76,6 +76,10 @@ handle_event :: proc "c" (ctx: rawptr, data: rawptr, size: c.size_t) -> c.int {
 			ev := (^Perf_Event)(data)
 			on_perf_event(d, ev, event_path(data, size, size_of(ev^), ev.actor.exe_path_len))
 		}
+	case .Uprobe:
+		if size >= size_of(Uprobe_Event) {
+			on_uprobe_event(d, (^Uprobe_Event)(data))
+		}
 	case:
 		// Still printed, so that the sequence stays complete.
 		emitf(

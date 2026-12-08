@@ -277,6 +277,20 @@ struct {
 	__type(value, struct file_change_seen);
 } file_changes_seen SEC(".maps");
 
+/* Which process has already been reported for probing which file. */
+struct uprobe_key {
+	__u64 ino;
+	__u32 dev;
+	__u32 tgid;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 4096);
+	__type(key, struct uprobe_key);
+	__type(value, __u64); /* the process's start time */
+} uprobes_seen SEC(".maps");
+
 /* Indexed by enum lac_counter. */
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
@@ -452,6 +466,28 @@ static __always_inline void fill_actor(struct lac_actor *actor, char *path)
 	fill_file_id(&actor->exe, exe->f_inode);
 	actor->exe_path_len = bpf_path_d_path(&exe->f_path, path, LAC_PATH_LEN);
 	bpf_put_file(exe);
+}
+
+/*
+ * fill_actor for a program that is not an LSM program, which cannot read a
+ * path: which file the calling process's program is, without its path
+ * (-EOPNOTSUPP). A kernel thread has no program; its path is then -ENOENT.
+ */
+static __always_inline void fill_actor_without_path(struct lac_actor *actor)
+{
+	struct task_struct *task = bpf_get_current_task_btf();
+	struct mm_struct *mm;
+	struct file *exe;
+
+	fill_actor_task(actor);
+	mm = task->mm;
+	if (!mm)
+		return;
+	exe = mm->exe_file;
+	if (!exe)
+		return;
+	fill_file_id(&actor->exe, exe->f_inode);
+	actor->exe_path_len = -EOPNOTSUPP;
 }
 
 static __always_inline void process_event(__u64 session, __u32 change,
@@ -1172,6 +1208,52 @@ int BPF_PROG(lac_perf_event_alloc, struct perf_event *event, int ret)
 }
 
 /*
+ * A user-space probe being placed. The kernel has no security hook for
+ * this, but every way of placing one ends up here: a probe defined in
+ * tracefs when it is enabled, a perf event of the uprobe kind, and an eBPF
+ * uprobe_multi link, which registers each of its offsets. It runs in the
+ * context of the process that places the probe.
+ *
+ * A probe is placed on a file and fires in every process that runs that
+ * code, where an eBPF program attached to it can read the process's memory.
+ * So every probe is reported; lacd says which session maps the file. A
+ * kernel without uprobes has no such function, and lacd then leaves this
+ * program out.
+ */
+SEC("fentry/uprobe_register")
+int BPF_PROG(lac_uprobe_register, struct inode *inode, loff_t offset,
+	     loff_t ref_ctr_offset, struct uprobe_consumer *uc)
+{
+	struct task_struct *task = bpf_get_current_task_btf();
+	struct lac_uprobe_event *ev;
+	struct uprobe_key key = {};
+	__u64 start_ns;
+	__u64 *seen;
+
+	key.ino = inode->i_ino;
+	key.dev = inode->i_sb->s_dev;
+	key.tgid = bpf_get_current_pid_tgid() >> 32;
+	start_ns = task->group_leader->start_boottime;
+	seen = bpf_map_lookup_elem(&uprobes_seen, &key);
+	if (seen && *seen == start_ns)
+		return 0;
+	bpf_map_update_elem(&uprobes_seen, &key, &start_ns, BPF_ANY);
+
+	/* No path follows: only an LSM program could read it. */
+	ev = reserve_event(LAC_EVENT_UPROBE, sizeof(*ev));
+	if (!ev)
+		return 0;
+	fill_actor_without_path(&ev->actor);
+	ev->actor_session = session_of(task);
+	ev->ino = key.ino;
+	ev->offset = offset;
+	ev->dev = key.dev;
+	ev->pad = 0;
+	bpf_ringbuf_submit(ev, 0);
+	return 0;
+}
+
+/*
  * A file being read by the kernel as a module. The module's name is not
  * known yet, so this only remembers the file for lac_module_load, which runs
  * in the same thread once the module has been accepted.
@@ -1452,25 +1534,14 @@ static __always_inline void fill_kernel_access_actor(struct lac_actor *actor,
 						     struct module_actor *noted,
 						     char *path)
 {
-	struct task_struct *task = bpf_get_current_task_btf();
-	struct mm_struct *mm;
-	struct file *exe;
-
-	fill_actor_task(actor);
-	if (noted) {
-		actor->exe = noted->exe;
-		actor->exe_path_len = noted->path_len;
-		bpf_probe_read_kernel(path, LAC_PATH_LEN, noted->path);
+	if (!noted) {
+		fill_actor_without_path(actor);
 		return;
 	}
-	mm = task->mm;
-	if (!mm)
-		return;
-	exe = mm->exe_file;
-	if (!exe)
-		return;
-	fill_file_id(&actor->exe, exe->f_inode);
-	actor->exe_path_len = -EOPNOTSUPP;
+	fill_actor_task(actor);
+	actor->exe = noted->exe;
+	actor->exe_path_len = noted->path_len;
+	bpf_probe_read_kernel(path, LAC_PATH_LEN, noted->path);
 }
 
 SEC("fexit/security_locked_down")

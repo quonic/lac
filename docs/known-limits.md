@@ -105,8 +105,13 @@
   what was sent.
 - A performance event opened on a whole CPU instead of on a process observes
   the game too, and is not reported.
-- User-space probes created through tracefs are not reported. Probes attached
-  as an eBPF link show up only as the `bpf_prog` event of their program.
+- A user-space probe names a session only if that session had the file
+  mapped when the probe was placed. One placed before the game maps the file
+  is reported with session 0, and is not reported again when the game maps
+  it. Probes placed before lacd started are not reported. The program of
+  the process that placed one is recorded without its path, so if that
+  process has exited before lacd looks, its `actor` record has no program
+  and no hash.
 - A module whose path is longer than 4095 bytes is reported without its path
   and is not hashed (`"hash_error":"path-too-long"`). So is the program of
   an `actor` that has exited, if its path is that long.

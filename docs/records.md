@@ -36,6 +36,7 @@ dropped. Their `kind` is one of:
 | `module_free` | A kernel module was removed | `name`, `actor_*` |
 | `bpf_prog` | An eBPF program was loaded | `prog_type`, `attach_type`, `name`, `actor_*` |
 | `kernel_access` | A process opened a way into kernel or physical memory, or tried to | `access`, `allowed`, `actor_*` |
+| `uprobe` | A user-space probe was placed on a file | `session`, `dev`, `ino`, `offset`, `path`, `actor_*` |
 | `connect` | A process from outside a session connected to a unix socket that a process of the session listens on, or sent a datagram to a unix socket that a process of the session made | `session`, `listener_tgid`, `actor_session`, `socket_type`, `actor_*` |
 | `connect_out` | A process of a session connected to a unix socket that a process outside the session listens on | `session`, `listener_tgid`, `listener_session`, `listener_comm`, `socket_type`, `actor_*` |
 | `mapped_file_write` | A file that a process of the session mapped executable is being changed | `session`, `change`, `dev`, `ino`, `size`, `actor_session`, `actor_*` |
@@ -71,8 +72,8 @@ the display server, the sound server, D-Bus and the Steam client, which a
 game also talks to.
 
 An `actor` record follows the first attach-level `access_check` by a process,
-and its first `perf`, `module_load`, `bpf_prog`, `kernel_access`, `connect`
-or `mapped_file_write` event. The listening process of a `connect_out` gets
+and its first `perf`, `uprobe`, `module_load`, `bpf_prog`, `kernel_access`,
+`connect` or `mapped_file_write` event. The listening process of a `connect_out` gets
 one too.
 
 A file mapping shares the file's pages, so a write to a library that a game
@@ -103,6 +104,7 @@ own session and the records about the machine:
 | A `perf` event for a probe placed anywhere | Every game |
 | `access_check`, `connect`, `connect_out`, `perf` on a process, `exec_map`, `process`, `mapping`, `anon_exec` | The session they are about |
 | `mapped_file_write` | Each session that mapped the file, in a record of its own |
+| `uprobe` | Each session that maps the file, in a record of its own; every game if none does |
 | `session` | That session, except lacd's, which goes to every game |
 | What is done to lacd itself | Every game |
 
@@ -155,7 +157,18 @@ programs as a matter of routine.
   `breakpoint`, `bp_type` is 1 for reads, 2 for writes, 4 for execution, or a
   sum of those. A user-space probe is placed on a file and fires in every
   process that runs it, so these are reported with `session` 0 whatever they
-  were aimed at.
+  were aimed at. Such a probe also gives a `uprobe` event.
+- **`uprobe`.** A user-space probe was placed, through tracefs, a perf event
+  or an eBPF `uprobe_multi` link. A probe on a file fires in every process
+  that runs the code it is on, and an eBPF program attached there can read
+  that process's memory. `dev` and `ino` are the file, numbered as in
+  `mapping` records, and `offset` is where in it the probe is, in bytes. One
+  event is sent per process and file, so for a link that probes a file in
+  several places, `offset` is the first. If a session has the file mapped as
+  executable, the event goes to that session, with its number in `session`
+  and the file's `path`, once for each such session. Otherwise `session` is
+  0, `path` is null, and the event goes to every game: a probe can be placed
+  before the game maps the file.
 - **`module_load`.** `taints` holds the module's own taint flags, using the
   same bits as `tainted` in the platform record: 4096 for a module built
   outside the kernel tree, 8192 for an unsigned one. `from_file` is false
@@ -195,7 +208,7 @@ programs as a matter of routine.
 
 Before each heartbeat lacd does something harmless that must reach a hook,
 such as mapping a page nothing can use, and asks the kernel side whether its
-program ran. Five of the twenty-four hooks can be set off this way:
+program ran. Five of the twenty-five hooks can be set off this way:
 `ptrace_access_check`, `mmap_file`, `file_mprotect`, `perf_event_alloc` and
 `bpf_prog_load`. The rest would need a process to be started or a module to
 be loaded, and are only covered by `links_lost`.

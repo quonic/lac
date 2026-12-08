@@ -32,6 +32,7 @@ Event_Kind :: enum u32 {
 	Connect       = 9,
 	Mapped_File_Write = 10,
 	Connect_Out       = 11,
+	Uprobe            = 12,
 }
 
 Event_Header :: struct {
@@ -193,6 +194,16 @@ Connect_Out_Event :: struct {
 	_:                u32,
 }
 
+Uprobe_Event :: struct {
+	using header:  Event_Header,
+	actor:         Actor,
+	actor_session: u64,
+	ino:           u64,
+	offset:        u64,
+	dev:           u32,
+	_:             u32,
+}
+
 Module_Free_Event :: struct {
 	using header: Event_Header,
 	actor:        Actor,
@@ -276,6 +287,7 @@ Vma_Record :: struct {
 #assert(size_of(Perf_Event) == 144)
 #assert(size_of(Connect_Event) == 128)
 #assert(size_of(Connect_Out_Event) == 208)
+#assert(size_of(Uprobe_Event) == 136)
 #assert(size_of(Module_Free_Event) == 160)
 #assert(size_of(Mapped_File_Write_Event) == 216)
 #assert(size_of(Listed_Task) == 24)
