@@ -42,7 +42,7 @@ attestation_reply :: proc(d: ^Daemon, nonce: string) -> string {
 	b := strings.builder_make(context.temp_allocator)
 	evidence.write_attestation(
 		&b, nonce, d.reports.public_key[:], t.ak[:], quote, signature[:], values,
-		t.endorsement.keys[:], t.endorsement.chain[:],
+		t.endorsement.keys[:], t.endorsement.chain[:], d.event_log.cmdline,
 	)
 	return strings.to_string(b)
 }

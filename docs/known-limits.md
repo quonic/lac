@@ -85,5 +85,11 @@
   registers 11 to 15 on machines that use it, is not in it, so those
   registers show as `unexplained`; so does register 10 where the kernel
   measures files.
-- The kernel command line is read only as GRUB measures it. systemd-boot and
-  unified kernel images measure it elsewhere, and it is then `null`.
+- A kernel command line that a boot stage measures only as a digest (a
+  unified kernel image's built-in one, and the one Linux's EFI stub
+  measures) is reported only if it matches `/proc/cmdline`, which it does
+  not where the kernel adds to it itself. A unified kernel image's is read
+  from register 11, which replays only if nothing measures into it after
+  boot. The forms these are measured in were taken from systemd's and
+  Linux's sources and test logs built to match, not from real machines'
+  logs.

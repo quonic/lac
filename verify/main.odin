@@ -212,7 +212,7 @@ read_boot :: proc(path: string, result: evidence.Attestation) -> evidence.Boot {
 	if problem != "" {
 		return {problem = problem}
 	}
-	return evidence.read_boot(log, result.pcr_mask, result.pcr_values)
+	return evidence.read_boot(log, result.pcr_mask, result.pcr_values, cmdline = result.cmdline)
 }
 
 // A certificate from a file, DER or PEM.

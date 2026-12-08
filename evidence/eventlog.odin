@@ -25,6 +25,7 @@ import "core:crypto/hash"
 import "core:encoding/json"
 import "core:fmt"
 import "core:strings"
+import "core:unicode/utf16"
 
 EVENT_LOG_VERSION :: 1
 
@@ -38,6 +39,7 @@ EVENT_LOG_PIECE :: 30000
 // Event types, from the TCG PC Client Platform Firmware Profile.
 EV_NO_ACTION :: 0x00000003
 EV_SEPARATOR :: 0x00000004
+EV_EVENT_TAG :: 0x00000006
 EV_IPL :: 0x0000000d
 EV_EFI_VARIABLE_DRIVER_CONFIG :: 0x80000001
 EV_EFI_BOOT_SERVICES_APPLICATION :: 0x80000003
@@ -46,6 +48,10 @@ EV_EFI_VARIABLE_AUTHORITY :: 0x800000e0
 // Variable GUIDs, in the byte order they have in memory.
 EFI_GLOBAL_VARIABLE :: [16]u8{0x61, 0xdf, 0xe4, 0x8b, 0xca, 0x93, 0xd2, 0x11, 0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c}
 EFI_IMAGE_SECURITY_DATABASE :: [16]u8{0xcb, 0xb2, 0x19, 0xd7, 0x3a, 0x3d, 0x96, 0x45, 0xa3, 0xbc, 0xda, 0xd0, 0x0e, 0x67, 0x65, 0x6f}
+
+// The tag of Linux's EFI stub's measurement of its load options, which are
+// its command line, in an EV_EVENT_TAG event.
+LOAD_OPTIONS_EVENT_TAG_ID :: 0x8f3b22ed
 
 @(private = "file")
 SPEC_ID_SIGNATURE :: "Spec ID Event03\x00"
@@ -195,6 +201,16 @@ Boot_Application :: struct {
 	claimed_path: string,
 }
 
+// A kernel command line as one of the boot's stages measured it.
+Kernel_Cmdline :: struct {
+	register: u32,
+	// Who measured it: "grub"; "systemd-boot"; "systemd-stub", the command
+	// line the stub was given by the loader; "uki", the one built into a
+	// unified kernel image; "linux", the kernel's own EFI stub.
+	source:   string,
+	text:     string,
+}
+
 // What the event log says about the boot, as far as its registers replayed.
 Boot :: struct {
 	// Set if the log could not be read at all; nothing else is then.
@@ -217,7 +233,9 @@ Boot :: struct {
 	authorities:       []Authority,
 	// From register 4.
 	boot_applications: []Boot_Application,
-	// From register 8, where GRUB measures it.
+	// Every command line measured, in the order it was, and the last of
+	// them, which is the one the kernel was given. See read_cmdline.
+	kernel_cmdlines:   []Kernel_Cmdline,
 	kernel_cmdline:    Maybe(string),
 	// From register 14: the digests of the variables shim measures there,
 	// MokList among them, by name.
@@ -226,8 +244,18 @@ Boot :: struct {
 
 // Replays `log` against the quoted register values and reads what it says
 // about the boot. `mask` and `values` are as in a quote: one bit per
-// register covered, and their values, lowest register first.
-read_boot :: proc(log: []u8, mask: u32, values: []Digest, allocator := context.allocator) -> (boot: Boot) {
+// register covered, and their values, lowest register first. `cmdline` is
+// the kernel command line as the machine says it is (/proc/cmdline); it is
+// believed only where an event's digest is a digest of it.
+read_boot :: proc(
+	log: []u8,
+	mask: u32,
+	values: []Digest,
+	allocator := context.allocator,
+	cmdline := "",
+) -> (
+	boot: Boot,
+) {
 	context.allocator = allocator
 
 	events, problem := parse_event_log(log)
@@ -265,8 +293,19 @@ read_boot :: proc(log: []u8, mask: u32, values: []Digest, allocator := context.a
 
 	authorities := make([dynamic]Authority)
 	applications := make([dynamic]Boot_Application)
+	cmdlines := make([dynamic]Kernel_Cmdline)
+	// Whether systemd-stub has started, which it shows by measuring the
+	// sections of its image into register 11; see read_cmdline.
+	in_stub := false
 	for &event in events {
-		if boot.replayed & (1 << event.pcr) == 0 {
+		replayed := boot.replayed & (1 << event.pcr) != 0
+		if replayed {
+			read_cmdline(&boot, &cmdlines, event, cmdline, in_stub)
+		}
+		if event.pcr == 11 && event.type == EV_IPL {
+			in_stub = true
+		}
+		if !replayed {
 			continue
 		}
 		switch {
@@ -306,20 +345,6 @@ read_boot :: proc(log: []u8, mask: u32, values: []Digest, allocator := context.a
 		case event.pcr == 4 && event.type == EV_EFI_BOOT_SERVICES_APPLICATION:
 			// The digest is of the program, which is not in the log.
 			append(&applications, Boot_Application{strings.clone(to_hex(event.sha256[:])), image_path(event.data)})
-		case event.pcr == 8 && event.type == EV_IPL:
-			// GRUB describes the command line as "kernel_cmdline: " and
-			// the line, and measures the line alone.
-			PREFIX :: "kernel_cmdline: "
-			text := until_nul(event.data)
-			if !strings.has_prefix(text, PREFIX) {
-				continue
-			}
-			cmdline := text[len(PREFIX):]
-			if !digest_of(event, transmute([]u8)cmdline) {
-				boot.mismatched += 1
-				continue
-			}
-			boot.kernel_cmdline = cmdline
 		case event.pcr == 14 && event.type == EV_IPL:
 			// The digest is of the variable, which is not in the log.
 			if name := until_nul(event.data); name != "" {
@@ -329,7 +354,156 @@ read_boot :: proc(log: []u8, mask: u32, values: []Digest, allocator := context.a
 	}
 	boot.authorities = authorities[:]
 	boot.boot_applications = applications[:]
+	boot.kernel_cmdlines = cmdlines[:]
+	if len(cmdlines) > 0 {
+		boot.kernel_cmdline = cmdlines[len(cmdlines) - 1].text
+	}
 	return
+}
+
+// Adds the command line `event` measured, if it measured one. Each stage of
+// the boot that measures one does it its own way:
+//
+// - GRUB, into register 8: an EV_IPL event whose data is "kernel_cmdline: "
+//   and the line, and whose digest is of the line alone.
+// - systemd-boot, into register 12 (and 8 in older versions), and
+//   systemd-stub, when it uses the command line the loader gave it rather
+//   than the one built into its image, into register 12: an EV_IPL event
+//   whose data is the line in UTF-16, and whose digest is of that data.
+//   They are told apart by when: systemd-stub measures its image's sections
+//   into register 11 before it measures the command line.
+// - systemd-stub, the command line built into a unified kernel image, into
+//   register 11: an EV_IPL event named ".cmdline" whose digest is of the
+//   section, which is not in the log.
+// - Linux's EFI stub, into register 9: an EV_EVENT_TAG event tagged as its
+//   load options, whose digest is of them, which are not in the log.
+//
+// The first two carry the text and are believed where the digest is of it;
+// a command line that is not is counted in `mismatched`. The last two carry
+// only a digest. For those the command line the machine says it was booted
+// with, `claimed`, is reported if the digest is of it.
+@(private = "file")
+read_cmdline :: proc(boot: ^Boot, cmdlines: ^[dynamic]Kernel_Cmdline, event: Event, claimed: string, in_stub: bool) {
+	add :: proc(cmdlines: ^[dynamic]Kernel_Cmdline, event: Event, source: string, text: string) {
+		append(cmdlines, Kernel_Cmdline{event.pcr, source, strings.clone(text)})
+	}
+	switch {
+	case event.pcr == 8 && event.type == EV_IPL:
+		PREFIX :: "kernel_cmdline: "
+		if described := until_nul(event.data); strings.has_prefix(described, PREFIX) {
+			if digest_of(event, transmute([]u8)described[len(PREFIX):]) {
+				add(cmdlines, event, "grub", described[len(PREFIX):])
+			} else {
+				boot.mismatched += 1
+			}
+		} else if text, is_text := utf16_text(event.data); is_text && digest_of(event, event.data) {
+			// GRUB measures its commands here too, as ASCII, so text in
+			// UTF-16 that does not match its digest is not taken for a
+			// command line.
+			add(cmdlines, event, "systemd-boot", text)
+		}
+	case event.pcr == 12 && event.type == EV_IPL:
+		text, is_text := utf16_text(event.data)
+		if !is_text {
+			return
+		}
+		source := "systemd-stub" if in_stub else "systemd-boot"
+		switch {
+		case digest_of(event, event.data):
+			add(cmdlines, event, source, text)
+		case strings.has_suffix(text, " initrd"):
+			// What systemd-stub measures of the credentials and system
+			// extensions it passes on: the description names them, and
+			// the digest is of what it made of them.
+		case:
+			boot.mismatched += 1
+		}
+	case event.pcr == 11 && event.type == EV_IPL:
+		// The stub measures each section's name and then its contents,
+		// both under the name.
+		if name, is_text := utf16_text(event.data); is_text && name == ".cmdline" {
+			if text, matched := matching_cmdline(event, claimed); matched {
+				add(cmdlines, event, "uki", text)
+			}
+		}
+	case event.pcr == 9 && event.type == EV_EVENT_TAG:
+		r := Little_Reader{event.data, true}
+		if take_le(&r, 4) == LOAD_OPTIONS_EVENT_TAG_ID && r.ok {
+			if text, matched := matching_cmdline(event, claimed); matched {
+				add(cmdlines, event, "linux", text)
+			}
+		}
+	}
+}
+
+// `claimed` if the digest of `event` is of it, as one of the ways a command
+// line is measured writes it: as it is or in UTF-16, and with or without a
+// NUL or a newline at the end. /proc/cmdline shows what the kernel kept,
+// which leaves out what the stage before it trimmed from the end; the
+// variants cover that.
+@(private = "file")
+matching_cmdline :: proc(event: Event, claimed: string) -> (text: string, matched: bool) {
+	candidates := [2]string{claimed, strings.trim_right(claimed, " \t\n")}
+	SUFFIXES :: [?]string{"", "\x00", "\n", "\n\x00"}
+	for candidate, i in candidates {
+		if candidate == "" || (i > 0 && candidate == candidates[0]) {
+			continue
+		}
+		for suffix in SUFFIXES {
+			bytes := transmute([]u8)strings.concatenate({candidate, suffix}, context.temp_allocator)
+			if digest_of(event, bytes) || digest_of(event, utf16_bytes(string(bytes))) {
+				return candidate, true
+			}
+		}
+	}
+	return "", false
+}
+
+// UTF-16LE text that ends in a NUL, and has no other, as UTF-8.
+@(private = "file")
+utf16_text :: proc(data: []u8) -> (text: string, ok: bool) {
+	if len(data) < 2 || len(data) % 2 != 0 || read_u16le(data[len(data) - 2:]) != 0 {
+		return "", false
+	}
+	b := strings.builder_make()
+	for i := 0; i + 2 < len(data); i += 2 {
+		ch := rune(read_u16le(data[i:]))
+		if ch == 0 {
+			return "", false
+		}
+		if utf16.is_surrogate(ch) {
+			if ch >= 0xdc00 || i + 4 >= len(data) {
+				return "", false
+			}
+			low := rune(read_u16le(data[i + 2:]))
+			if low < 0xdc00 || low > 0xdfff {
+				return "", false
+			}
+			ch = utf16.decode_surrogate_pair(ch, low)
+			i += 2
+		}
+		strings.write_rune(&b, ch)
+	}
+	return strings.to_string(b), true
+}
+
+// `text` in UTF-16LE.
+@(private = "file")
+utf16_bytes :: proc(text: string) -> []u8 {
+	b := make([dynamic]u8, 0, 2 * len(text), context.temp_allocator)
+	put :: proc(b: ^[dynamic]u8, unit: rune) {
+		append(b, u8(unit), u8(unit >> 8))
+	}
+	for ch in text {
+		if ch > 0xffff {
+			high, low := utf16.encode_surrogate_pair(ch)
+			put(&b, high)
+			put(&b, low)
+		} else {
+			put(&b, ch)
+		}
+	}
+	return b[:]
 }
 
 // Writes `"boot":{...}` for a verdict.
@@ -386,6 +560,13 @@ write_boot :: proc(b: ^strings.Builder, boot: Boot) {
 	} else {
 		strings.write_string(b, "null")
 	}
+	strings.write_string(b, `,"kernel_cmdlines":[`)
+	for cmdline, i in boot.kernel_cmdlines {
+		fmt.sbprintf(b, `%s{{"register":%d,"source":"%s","text":`, "," if i > 0 else "", cmdline.register, cmdline.source)
+		write_json_string(b, transmute([]u8)cmdline.text)
+		strings.write_byte(b, '}')
+	}
+	strings.write_byte(b, ']')
 
 	// In a fixed order, so that the same log gives the same verdict.
 	names := make([dynamic]string, context.temp_allocator)
