@@ -15,6 +15,11 @@ Expectation :: struct {
 	key:   string,
 	// The chain value the last report ended with, in hex; "" if unknown.
 	chain: string,
+	// A checkpoint from an attestation, which the records must agree with
+	// if they reach it: the record number and the chain value after it, in
+	// hex; "" if none.
+	checkpoint_last:  u64,
+	checkpoint_chain: string,
 }
 
 Report :: struct {
@@ -31,6 +36,9 @@ Report :: struct {
 	// the start of the log. False if there was nothing to tie it to: records
 	// were lost, or the receiver gave no chain value.
 	continuous: bool,
+	// Whether the records reached the checkpoint given, and agreed with it.
+	// False if they did not reach it: the receiver passes it again.
+	checkpoint: bool,
 	// Both in hex, for the next Expectation.
 	key:        string,
 	chain:      string,
@@ -143,16 +151,32 @@ verify_report :: proc(text: string, expected: Expectation, allocator := context.
 		report.continuous = true
 	}
 
+	// Where the checkpoint is among these records, if it is: record
+	// `first - 1` is the chain value before them.
+	at_checkpoint := expected.checkpoint_chain != "" &&
+		expected.checkpoint_last + 1 >= statement.first && expected.checkpoint_last <= statement.last
+	agrees := true
 	chain := previous
-	for record in records {
+	for record, i in records {
+		if at_checkpoint && expected.checkpoint_last == statement.first + u64(i) - 1 {
+			agrees = to_hex(chain[:]) == expected.checkpoint_chain
+		}
 		chain = extend(chain, record)
+	}
+	if at_checkpoint && expected.checkpoint_last == statement.last {
+		agrees = to_hex(chain[:]) == expected.checkpoint_chain
 	}
 	if chain != final {
 		report.problem = "records do not match the signed chain"
 		return
 	}
+	if !agrees {
+		report.problem = "records do not match the attested checkpoint"
+		return
+	}
 
 	report.valid = true
+	report.checkpoint = at_checkpoint
 	report.session = statement.session
 	report.first = statement.first
 	report.last = statement.last

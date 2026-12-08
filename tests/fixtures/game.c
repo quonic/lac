@@ -18,8 +18,14 @@
  *   - a little later, maps memory that is writable and executable at once
  *   - maps a file that only ever existed in memory as executable
  *   - maps <device> as executable
+ *   - maps <brief> as executable and unmaps it at once
+ *   - the same with <brief-deleted>, then deletes it
+ *   - the same with <brief-changed>, then appends to it
+ *   - maps <kept> as executable and leaves it mapped, without running it,
+ *     for others to write to
  *
- * usage: game <socket-path> [<plugin> <vanishing-plugin> <device>]
+ * usage: game <socket-path> [<plugin> <vanishing-plugin> <device>
+ *                            <brief> <brief-deleted> <brief-changed> <kept>]
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -46,6 +52,61 @@ static void *early_thread(void *arg)
 	early_tid = syscall(SYS_gettid);
 	pause();
 	return arg;
+}
+
+/* Gone again long before lacd looks at the process's mappings. */
+static int map_briefly(const char *path)
+{
+	void *code;
+	int fd;
+
+	fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) {
+		perror(path);
+		return -1;
+	}
+	code = mmap(NULL, PAGE, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0);
+	close(fd);
+	if (code == MAP_FAILED) {
+		perror(path);
+		return -1;
+	}
+	munmap(code, PAGE);
+	return 0;
+}
+
+static int map_and_keep(const char *path)
+{
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+
+	if (fd < 0 ||
+	    mmap(NULL, PAGE, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0) == MAP_FAILED) {
+		perror(path);
+		return -1;
+	}
+	close(fd);
+	return 0;
+}
+
+static int map_briefly_and_change(const char *brief, const char *deleted,
+				  const char *changed)
+{
+	int fd;
+
+	if (map_briefly(brief) < 0 || map_briefly(deleted) < 0 ||
+	    map_briefly(changed) < 0)
+		return -1;
+	if (unlink(deleted) < 0) {
+		perror("unlink");
+		return -1;
+	}
+	fd = open(changed, O_WRONLY | O_APPEND | O_CLOEXEC);
+	if (fd < 0 || write(fd, "x", 1) != 1) {
+		perror(changed);
+		return -1;
+	}
+	close(fd);
+	return 0;
 }
 
 static int gain_executable_memory(const char *plugin, const char *vanishing,
@@ -101,8 +162,9 @@ int main(int argc, char **argv)
 	pid_t forked, execed;
 	int err;
 
-	if (argc != 2 && argc != 5) {
-		fprintf(stderr, "usage: game <socket-path> [<plugin> <vanishing-plugin> <device>]\n");
+	if (argc != 2 && argc != 9) {
+		fprintf(stderr, "usage: game <socket-path> [<plugin> <vanishing-plugin> <device> "
+			"<brief> <brief-deleted> <brief-changed> <kept>]\n");
 		return 2;
 	}
 
@@ -148,7 +210,9 @@ int main(int argc, char **argv)
 	       (unsigned long long)session, getpid(), early_tid, forked, execed);
 	fflush(stdout);
 
-	if (argc == 5 && gain_executable_memory(argv[2], argv[3], argv[4]) < 0)
+	if (argc == 9 && (gain_executable_memory(argv[2], argv[3], argv[4]) < 0 ||
+			  map_briefly_and_change(argv[5], argv[6], argv[7]) < 0 ||
+			  map_and_keep(argv[8]) < 0))
 		return 1;
 
 	pause();

@@ -18,9 +18,17 @@ import "core:strings"
 // vouch for this report key. It does not say that the something was lacd.
 // That only follows if the boot state is one in which nothing else could
 // have asked, which is for the receiver to judge from the register values.
+//
+// The quote also covers a checkpoint: the session's newest record number
+// and chain value when lacd asked. A report key copied out of lacd's memory
+// signs whatever its holder likes, but records up to the checkpoint must
+// still chain to the value the TPM vouched for; see verify_report. Only
+// records after the receiver's last attestation can be forged that way.
 
-// Version 2 adds the TPM's endorsement keys and their certificates.
-ATTESTATION_VERSION :: 2
+// Version 2 adds the TPM's endorsement keys and their certificates; version
+// 3 the checkpoint; version 4 the kernel command line; version 5 the size
+// of each event log.
+ATTESTATION_VERSION :: 5
 
 PCR_COUNT :: 24
 
@@ -34,12 +42,31 @@ TPM_GENERATED_VALUE :: 0xff544347
 TPM_ST_ATTEST_QUOTE :: 0x8018
 TPM_ALG_SHA256 :: 0x000b
 
-// What the TPM is asked to include in the quote on lacd's behalf.
-qualifying_data :: proc(key: []u8, nonce: string) -> (digest: Digest) {
+// Where a session's log stood when an attestation was asked for: the
+// number of its newest record and the chain value after it (the log's
+// genesis value if it had none).
+Checkpoint :: struct {
+	session: u64,
+	last:    u64,
+	chain:   Digest,
+}
+
+// What the TPM is asked to include in the quote on lacd's behalf. Everything
+// of fixed size comes before the nonce, so that no two inputs run together.
+qualifying_data :: proc(key: []u8, checkpoint: Checkpoint, nonce: string) -> (digest: Digest) {
+	checkpoint := checkpoint
 	ctx: hash.Context
 	hash.init(&ctx, .SHA256)
-	hash.update(&ctx, transmute([]u8)string("lac attest v1\n"))
+	hash.update(&ctx, transmute([]u8)string("lac attest v2\n"))
 	hash.update(&ctx, key)
+	number: [8]u8
+	for value in ([2]u64{checkpoint.session, checkpoint.last}) {
+		for i in 0 ..< 8 {
+			number[i] = u8(value >> (8 * uint(i)))
+		}
+		hash.update(&ctx, number[:])
+	}
+	hash.update(&ctx, checkpoint.chain[:])
 	hash.update(&ctx, transmute([]u8)nonce)
 	hash.final(&ctx, digest[:])
 	return
@@ -145,6 +172,11 @@ Attestation :: struct {
 	reset_count:      u32,
 	restart_count:    u32,
 	firmware_version: u64,
+	// The checkpoint: the session, its record number and chain value in hex,
+	// for verify_report.
+	session:          u64,
+	last:             u64,
+	chain:            string,
 	pcr_mask:         u32,
 	// The covered registers' values in hex, lowest register first, and
 	// the same as bytes.
@@ -154,6 +186,21 @@ Attestation :: struct {
 	// as sent along; nothing vouches for these. See ek.odin.
 	ek:               []Ek,
 	ek_chain:         [][]u8,
+	// The kernel command line as the machine says it is, which nothing
+	// vouches for; see read_boot.
+	cmdline:          string,
+	// How much of each event log there was when the quote was made.
+	logs:             [Measurement_Log]Log_State,
+}
+
+// What an attestation says about one of the event logs.
+Log_State :: struct {
+	// Its size right after the quote, which holds everything the quote
+	// covers; it can hold more.
+	size:    int,
+	// Why lacd does not serve it: "none" if the machine has none,
+	// "withheld" if its owner did not allow it, "too large".
+	problem: string,
 }
 
 @(private)
@@ -162,12 +209,17 @@ Attestation_Record :: struct {
 	version:   int,
 	nonce:     string,
 	key:       string,
+	session:   u64,
+	last:      u64,
+	chain:     string,
 	ak:        string,
 	quote:     string,
 	signature: string,
 	pcrs:      []string,
 	ek:        []Ek_Record,
 	ek_chain:  []string,
+	cmdline:   string,
+	logs:      map[string]Log_State,
 }
 
 @(private)
@@ -182,15 +234,22 @@ Ek_Record :: struct {
 write_attestation :: proc(
 	b: ^strings.Builder,
 	nonce: string,
-	key, ak, quote, signature: []u8,
+	key: []u8,
+	checkpoint: Checkpoint,
+	ak, quote, signature: []u8,
 	pcrs: []Digest,
 	ek: []Ek,
 	ek_chain: [][]u8,
+	cmdline: []u8,
+	logs: [Measurement_Log]Log_State,
 ) {
+	checkpoint := checkpoint
 	fmt.sbprintf(
 		b,
-		`{{"type":"attestation","version":%d,"nonce":"%s","key":"%s","ak":"%s","quote":"%s","signature":"%s","pcrs":[`,
-		ATTESTATION_VERSION, nonce, to_hex(key), to_hex(ak), to_hex(quote), to_hex(signature),
+		`{{"type":"attestation","version":%d,"nonce":"%s","key":"%s","session":%d,"last":%d,"chain":"%s",` +
+		`"ak":"%s","quote":"%s","signature":"%s","pcrs":[`,
+		ATTESTATION_VERSION, nonce, to_hex(key), checkpoint.session, checkpoint.last, to_hex(checkpoint.chain[:]),
+		to_hex(ak), to_hex(quote), to_hex(signature),
 	)
 	for &value, i in pcrs {
 		fmt.sbprintf(b, `%s"%s"`, "," if i > 0 else "", to_hex(value[:]))
@@ -212,7 +271,17 @@ write_attestation :: proc(
 	for certificate, i in ek_chain {
 		fmt.sbprintf(b, `%s"%s"`, "," if i > 0 else "", to_hex(certificate))
 	}
-	strings.write_string(b, "]}\n")
+	// In hex, since it can be any bytes.
+	fmt.sbprintf(b, `],"cmdline":"%s","logs":{{`, to_hex(cmdline))
+	for state, which in logs {
+		fmt.sbprintf(b, `%s"%s":`, "," if which != min(Measurement_Log) else "", LOG_NAMES[which])
+		if state.problem != "" {
+			fmt.sbprintf(b, `{{"problem":"%s"}}`, state.problem)
+		} else {
+			fmt.sbprintf(b, `{{"size":%d}}`, state.size)
+		}
+	}
+	strings.write_string(b, "}}\n")
 }
 
 // Checks an attestation record: that the quote is signed by the TPM key it
@@ -237,9 +306,13 @@ verify_attestation :: proc(
 	key: [KEY_SIZE]u8
 	ak: [AK_SIZE]u8
 	signature: [QUOTE_SIGNATURE_SIZE]u8
+	checkpoint := Checkpoint {
+		session = record.session,
+		last    = record.last,
+	}
 	quote_bytes := make([]u8, len(record.quote) / 2, allocator)
 	public_key: ecdsa.Public_Key
-	if !from_hex(record.key, key[:]) || !from_hex(record.ak, ak[:]) ||
+	if !from_hex(record.key, key[:]) || !from_hex(record.ak, ak[:]) || !from_hex(record.chain, checkpoint.chain[:]) ||
 	   !from_hex(record.signature, signature[:]) || !from_hex(record.quote, quote_bytes) ||
 	   !ecdsa.public_key_set_bytes(&public_key, .SECP256R1, ak[:]) {
 		result.problem = "malformed"
@@ -264,9 +337,9 @@ verify_attestation :: proc(
 		result.problem = "not an answer to this nonce and key"
 		return
 	}
-	qualifying := qualifying_data(key[:], record.nonce)
+	qualifying := qualifying_data(key[:], checkpoint, record.nonce)
 	if string(quote.extra_data) != string(qualifying[:]) {
-		result.problem = "quote was not made for this nonce and key"
+		result.problem = "quote was not made for this nonce, key and checkpoint"
 		return
 	}
 
@@ -292,6 +365,9 @@ verify_attestation :: proc(
 	result.reset_count = quote.reset_count
 	result.restart_count = quote.restart_count
 	result.firmware_version = quote.firmware_version
+	result.session = record.session
+	result.last = record.last
+	result.chain = record.chain
 	result.pcr_mask = quote.pcr_mask
 	result.pcrs = record.pcrs
 	result.pcr_values = values
@@ -321,7 +397,21 @@ verify_attestation :: proc(
 			return {problem = "malformed"}
 		}
 	}
+	cmdline := make([]u8, len(record.cmdline) / 2, allocator)
+	if !from_hex(record.cmdline, cmdline) {
+		return {problem = "malformed"}
+	}
+	for which in Measurement_Log {
+		state, stated := record.logs[LOG_NAMES[which]]
+		if !stated {
+			state.problem = "not stated"
+		} else if state.problem == "" && (state.size <= 0 || state.size > MAX_LOG_SIZE[which]) {
+			return {problem = "malformed"}
+		}
+		result.logs[which] = state
+	}
 	result.ek = keys
 	result.ek_chain = chain
+	result.cmdline = string(cmdline)
 	return
 }

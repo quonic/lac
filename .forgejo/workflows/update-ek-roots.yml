@@ -1,0 +1,79 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# Refreshes the TPM makers' authorities built into lac-verify (ekroots/)
+# once a month: runs tools/update-ek-roots, with the cab's signature checked,
+# and the tests of ekroots and evidence, and if that changed anything, pushes
+# a branch and opens a pull request for the maintainer to look at and merge.
+# It never merges anything itself. docs/building.md has the same steps by
+# hand, which are to be taken before a release in any case.
+#
+# Needs a runner with the label "docker" that can reach the network, and
+# write access to the repository for the job's token (to push the branch
+# and open the pull request).
+name: update-ek-roots
+
+on:
+  schedule:
+    # The 2nd of each month, 04:23 UTC.
+    - cron: '23 4 2 * *'
+  workflow_dispatch:
+
+jobs:
+  refresh:
+    runs-on: docker
+    container:
+      image: registry.fedoraproject.org/fedora:44
+    env:
+      # The Odin release LAC is built with, pinned by its SHA-256.
+      ODIN_URL: https://github.com/odin-lang/Odin/releases/download/dev-2026-12/odin-linux-amd64-dev-2026-12.tar.gz
+      ODIN_SHA256: ba6a84b22abf05827792352b859a573ddca5c25c7fd1743ca9194609b11fec01
+      LAC_REQUIRE_SIGNATURE: '1'
+    steps:
+      - name: Install what the refresh needs
+        run: |
+          dnf install -y --setopt=install_weak_deps=False \
+            git curl cabextract openssl osslsigncode clang nodejs python3
+      - uses: https://code.forgejo.org/actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install Odin
+        run: |
+          curl -fsSL -o /tmp/odin.tar.gz "$ODIN_URL"
+          echo "$ODIN_SHA256  /tmp/odin.tar.gz" | sha256sum -c -
+          mkdir /opt/odin
+          tar xzf /tmp/odin.tar.gz -C /opt/odin --strip-components=1
+          echo /opt/odin >>"$GITHUB_PATH"
+      - name: Fetch the authorities again
+        run: tools/update-ek-roots
+      - name: Test them
+        run: |
+          odin test ekroots -out:/tmp/ekroots-test -vet
+          odin test evidence -out:/tmp/evidence-test -vet
+      - name: Open a pull request if they changed
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SERVER: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+          BASE: ${{ github.ref_name }}
+        run: |
+          git config --global --add safe.directory "$PWD"
+          if git diff --quiet -- ekroots; then
+            echo "The bundled authorities are current."
+            exit 0
+          fi
+          version=$(sed -n '2s/^# TrustedTpm.cab of \([^,]*\),.*/\1/p' ekroots/MANIFEST)
+          branch="update-ek-roots-$(date -u +%Y-%m-%d)"
+          git config user.name "LAC refresh job"
+          git config user.email "noreply@localhost"
+          git checkout -b "$branch"
+          git add ekroots
+          git commit -q -m "Refresh the bundled EK roots from TrustedTpm.cab of $version" \
+            -m "Made by .forgejo/workflows/update-ek-roots.yml; look at what changed in ekroots/MANIFEST before merging."
+          git push -q "https://x-access-token:${TOKEN}@${SERVER#https://}/${REPOSITORY}.git" "$branch"
+          body=$(printf '%s\n\n```\n%s\n```\n' \
+            "tools/update-ek-roots found changes. Every change here changes what receivers trust: look at the MANIFEST diff before merging." \
+            "$(git diff --stat HEAD~1 -- ekroots)")
+          curl -fsS -X POST -H "Authorization: token ${TOKEN}" -H "Content-Type: application/json" \
+            "${SERVER}/api/v1/repos/${REPOSITORY}/pulls" \
+            --data "$(python3 -c 'import json,sys; print(json.dumps({"head": sys.argv[1], "base": sys.argv[2], "title": sys.argv[3], "body": sys.argv[4]}))' \
+              "$branch" "$BASE" "Refresh the bundled EK roots from TrustedTpm.cab of $version" "$body")"

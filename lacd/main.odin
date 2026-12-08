@@ -14,7 +14,6 @@ import "core:sys/posix"
 import "core:time"
 
 import "../evidence"
-import "../tpm"
 import "crosscheck"
 
 BPF_OBJECT := #load("../build/lac.bpf.o")
@@ -40,7 +39,9 @@ MAX_CLIENTS :: 64
 // What an epoll entry refers to; client slots follow TAG_CLIENT.
 TAG_RING :: 0
 TAG_LISTENER :: 1
-TAG_CLIENT :: 2
+TAG_HASHES :: 2
+TAG_TPM :: 3
+TAG_CLIENT :: 4
 
 Daemon :: struct {
 	started:      time.Tick,
@@ -50,14 +51,22 @@ Daemon :: struct {
 	epoll:        linux.Fd,
 	listener:     linux.Fd,
 	clients:      [MAX_CLIENTS]linux.Fd,
+	// Clients whose request is with a worker; they are not given way.
+	waiting:      [MAX_CLIENTS]bool,
 	next_evicted: int,
 	next_session: u64,
 	// Processes of registered games, by thread-group id.
 	processes:    map[u32]^Process,
-	// Actors already reported.
-	actors:       map[Actor_Id]struct{},
-	digests:      map[File_Version]string,
-	hash_buffer:  []u8,
+	// Last given out to a Process; see settle_mapping.
+	process_serial: u64,
+	// Actors already reported, and to which session.
+	actors:       map[Described_Actor]struct{},
+	// Digests of files as they were, and what waits for one; see hashing.odin.
+	digests:       map[File_Version]string,
+	hashing:       map[Hash_Key][dynamic]Digest_Waiter,
+	hashes_queued: int,
+	hash_worker:   Worker(Hash_Job, Hash_Result),
+	hasher:        Hasher,
 	// Kinds of performance event by the number the kernel gave them.
 	pmus:         map[u32]string,
 	// The taint flags and lockdown mode last printed, and when to look again.
@@ -75,6 +84,8 @@ Daemon :: struct {
 	canary_page:        rawptr,
 	heartbeat_interval: i64,
 	heartbeat_due:      i64, // in now_ns() time
+	// When to compare the lists again ahead of the heartbeat, or 0.
+	recheck_due:        i64, // in now_ns() time
 	heartbeats:         u64,
 	last_seq:           u64,
 	seen_events:        bool,
@@ -82,9 +93,14 @@ Daemon :: struct {
 	// For comparing the kernel's lists with each other; see consistency.odin.
 	task_iterator:     ^Bpf_Program,
 	prog_iterator:     ^Bpf_Program,
+	module_iterator:   ^Bpf_Program,
+	perf_iterator:     ^Bpf_Program,
 	own_programs:      map[u32]struct{},
-	// Modules seen being loaded and not removed since.
+	// Modules seen being loaded, or loaded at startup, and not removed since.
 	loaded_modules:    map[string]struct{},
+	// existing_module records not printed yet, and how many there are.
+	modules_unprinted: int,
+	modules_listed:    int,
 	// What the last comparison found, to see whether it lasts.
 	unlisted_tasks:    [dynamic]crosscheck.Task,
 	unknown_tasks:     [dynamic]crosscheck.Task,
@@ -97,6 +113,7 @@ Daemon :: struct {
 main :: proc() {
 	socket_path := DEFAULT_SOCKET
 	heartbeat_seconds: i64 = DEFAULT_HEARTBEAT_SECONDS
+	serve_ima := false
 
 	args := os.args[1:]
 	for i := 0; i < len(args); i += 1 {
@@ -110,6 +127,10 @@ main :: proc() {
 				usage()
 			}
 			socket_path = args[i]
+		case "--ima-log":
+			// The machine's owner allows games to have IMA's log; see
+			// eventlog.odin.
+			serve_ima = true
 		case "--heartbeat":
 			i += 1
 			if i >= len(args) {
@@ -141,6 +162,13 @@ main :: proc() {
 	if obj == nil {
 		die_errno("open BPF object")
 	}
+	// Placing a user-space probe is seen in a kernel function that a kernel
+	// built without uprobes does not have. Such a kernel has no probes to
+	// report, so the program is left out there.
+	uprobe_register := find_program(obj, "lac_uprobe_register")
+	if libbpf_find_vmlinux_btf_id("uprobe_register", BPF_TRACE_FENTRY) < 0 {
+		bpf_program__set_autoload(uprobe_register, false)
+	}
 	if rc := bpf_object__load(obj); rc < 0 {
 		die_code("load BPF object", rc)
 	}
@@ -150,6 +178,8 @@ main :: proc() {
 	d.vma_iterator = find_program(obj, "lac_dump_exec_vmas")
 	d.task_iterator = find_program(obj, "lac_dump_tasks")
 	d.prog_iterator = find_program(obj, "lac_dump_bpf_progs")
+	d.module_iterator = find_program(obj, "lac_dump_modules")
+	d.perf_iterator = find_program(obj, "lac_dump_perf_events")
 	d.ring = ring_buffer__new(find_map(obj, "events"), handle_event, &d, nil)
 	if d.ring == nil {
 		die_errno("open ring buffer")
@@ -173,8 +203,12 @@ main :: proc() {
 	// The links stay open until the process exits; the kernel detaches then.
 	// The iterators are attached per use.
 	for prog := bpf_object__next_program(obj, nil); prog != nil; prog = bpf_object__next_program(obj, prog) {
+		if !bpf_program__autoload(prog) {
+			continue
+		}
 		d.own_programs[program_id(prog)] = {}
-		if prog == d.vma_iterator || prog == d.task_iterator || prog == d.prog_iterator {
+		if prog == d.vma_iterator || prog == d.task_iterator || prog == d.prog_iterator || prog == d.module_iterator ||
+		   prog == d.perf_iterator {
 			continue
 		}
 		link := bpf_program__attach(prog)
@@ -196,20 +230,22 @@ main :: proc() {
 	}
 	watch(&d, linux.Fd(ring_buffer__epoll_fd(d.ring)), TAG_RING)
 	watch(&d, d.listener, TAG_LISTENER)
-
-	d.event_log = read_event_log()
-	// Making the TPM's keys can take seconds on a real TPM, an RSA EK most
-	// of all. Better now, while no game is waiting, than at the first
-	// request for an attestation.
-	tpm.open(&d.tpm.device)
+	d.hash_worker.run = run_hash_job
+	d.hash_worker.state = &d.hasher
+	worker_start(&d, &d.hash_worker, "lacd-hash", TAG_HASHES)
+	d.event_log = read_event_log(serve_ima)
+	tpm_start(&d, serve_ima)
 
 	// The platform record states the taint flags and lockdown mode as they
 	// are now; later changes are printed as kernel_state records.
 	emit(&d, 0, platform_record(), .Pinned)
-	emit(&d, 0, fmt.tprintf(`{{"type":"key","alg":"ed25519","key":"%s"}}`, evidence.to_hex(d.reports.public_key[:])), .Pinned)
+	// The key is in lacd's memory, not the TPM's: each attestation vouches
+	// for the log up to where it was asked instead (see tpm.odin).
+	emit(&d, 0, fmt.tprintf(`{{"type":"key","alg":"ed25519","key":"%s","in_tpm":false}}`, evidence.to_hex(d.reports.public_key[:])), .Pinned)
 	d.kernel_state = strings.clone(kernel_state())
 	d.state_check_due = now_ns(&d) + KERNEL_STATE_INTERVAL
 	print_existing_bpf_progs(&d)
+	print_existing_modules(&d)
 	{
 		b := strings.builder_make(context.temp_allocator)
 		fmt.sbprintf(&b, `{{"type":"ready","programs":%d,"socket":`, programs)
@@ -244,6 +280,10 @@ main :: proc() {
 				}
 			case TAG_LISTENER:
 				accept_clients(&d)
+			case TAG_HASHES:
+				take_hash_results(&d)
+			case TAG_TPM:
+				take_tpm_replies(&d)
 			case:
 				serve_client(&d, int(tag - TAG_CLIENT))
 			}
@@ -254,6 +294,8 @@ main :: proc() {
 		}
 		if now_ns(&d) >= d.heartbeat_due {
 			heartbeat(&d)
+		} else if d.recheck_due != 0 && now_ns(&d) >= d.recheck_due {
+			compare_lists(&d)
 		}
 		free_all(context.temp_allocator)
 	}
@@ -261,7 +303,11 @@ main :: proc() {
 
 // Milliseconds until lacd next has something to do without being woken.
 next_timeout :: proc(d: ^Daemon) -> i32 {
-	wait := max(min(d.state_check_due, d.heartbeat_due) - now_ns(d), 0)
+	due := min(d.state_check_due, d.heartbeat_due)
+	if d.recheck_due != 0 {
+		due = min(due, d.recheck_due)
+	}
+	wait := max(due - now_ns(d), 0)
 	timeout := i32((wait + MILLISECOND - 1) / MILLISECOND)
 	if snapshot := next_snapshot_timeout(d); snapshot >= 0 {
 		timeout = min(timeout, snapshot)
@@ -369,10 +415,17 @@ accept_clients :: proc(d: ^Daemon) {
 				break
 			}
 		}
+		for tries := 0; slot < 0 && tries < MAX_CLIENTS; tries += 1 {
+			candidate := d.next_evicted
+			d.next_evicted = (candidate + 1) % MAX_CLIENTS
+			if !d.waiting[candidate] {
+				slot = candidate
+				linux.close(d.clients[slot])
+			}
+		}
 		if slot < 0 {
-			slot = d.next_evicted
-			d.next_evicted = (slot + 1) % MAX_CLIENTS
-			linux.close(d.clients[slot])
+			linux.close(fd)
+			continue
 		}
 
 		d.clients[slot] = fd
@@ -396,21 +449,38 @@ serve_client :: proc(d: ^Daemon, slot: int) {
 		// The slot was handed to a newer connection that has not sent yet.
 		return
 	}
+	reply := ""
 	if errno == .NONE && n > 0 {
-		reply := answer(d, fd, string(request_buf[:n]))
+		reply = answer(d, fd, slot, string(request_buf[:n]))
+		if reply == "" {
+			// A worker answers; until then the connection stays open, and
+			// is not looked at.
+			d.waiting[slot] = true
+			linux.epoll_ctl(d.epoll, .DEL, fd, nil)
+			return
+		}
+	}
+	reply_to_client(d, slot, reply)
+}
+
+// Sends a reply, if there is one, and closes the connection.
+reply_to_client :: proc(d: ^Daemon, slot: int, reply: string) {
+	fd := d.clients[slot]
+	if reply != "" {
 		linux.send(fd, transmute([]u8)reply, {.DONTWAIT, .NOSIGNAL})
 	}
 	linux.close(fd)
 	d.clients[slot] = -1
+	d.waiting[slot] = false
 }
 
 // The longest request: "activate" and a challenge.
 MAX_REQUEST :: 16 + 2 * MAX_CHALLENGE
 
-// The reply to one request. The kernel supplies a pidfd for the process at
-// the other end of `sock`, so the caller is identified without trusting
-// anything it says and without a pid race.
-answer :: proc(d: ^Daemon, sock: linux.Fd, request: string) -> string {
+// The reply to one request, or "" if a worker will give it. The kernel
+// supplies a pidfd for the process at the other end of `sock`, so the caller
+// is identified without trusting anything it says and without a pid race.
+answer :: proc(d: ^Daemon, sock: linux.Fd, slot: int, request: string) -> string {
 	verb, _, arguments := strings.partition(request, " ")
 	if verb != "register" && verb != "report" && verb != "attest" && verb != "eventlog" && verb != "activate" {
 		return "error unknown request"
@@ -437,9 +507,9 @@ answer :: proc(d: ^Daemon, sock: linux.Fd, request: string) -> string {
 	case "eventlog":
 		return event_log_reply(d, arguments)
 	case "activate":
-		return activation_reply(d, arguments)
+		return activation_reply(d, slot, arguments)
 	}
-	return attestation_reply(d, arguments)
+	return attestation_reply(d, slot, record.session, arguments)
 }
 
 // Marks the process behind `pidfd` as protected.
@@ -467,6 +537,7 @@ register_peer :: proc(d: ^Daemon, sock: linux.Fd, pidfd: c.int) -> string {
 	// Report what the game had mapped before it registered, which is where
 	// a library preloaded into it shows up.
 	schedule_snapshot(d, track_process(d, u32(cred.pid), record.session), false)
+	list_open_perf_events(d, record.session)
 	return fmt.tprintf("ok %d", record.session)
 }
 
@@ -483,7 +554,7 @@ peer_option :: proc(sock: linux.Fd, option: int, value: ^$T) -> linux.Errno {
 }
 
 usage :: proc() -> ! {
-	fmt.eprintln("usage: lacd [--socket <path>] [--heartbeat <seconds>]")
+	fmt.eprintln("usage: lacd [--socket <path>] [--heartbeat <seconds>] [--ima-log]")
 	fmt.eprintln("       lacd --platform")
 	os.exit(2)
 }

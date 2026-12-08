@@ -25,10 +25,13 @@ import "core:crypto/hash"
 import "core:encoding/json"
 import "core:fmt"
 import "core:strings"
+import "core:unicode/utf16"
 
-EVENT_LOG_VERSION :: 1
+// Version 2 names the log a piece is of.
+EVENT_LOG_VERSION :: 2
 
-// The most lacd hands out, and the most a receiver reads.
+// The most lacd hands out of the firmware's log, and the most a receiver
+// reads; see MAX_LOG_SIZE for the others.
 MAX_EVENT_LOG :: 1 << 20
 
 // How much of the log one reply carries: in hex, with the rest of the reply,
@@ -38,6 +41,7 @@ EVENT_LOG_PIECE :: 30000
 // Event types, from the TCG PC Client Platform Firmware Profile.
 EV_NO_ACTION :: 0x00000003
 EV_SEPARATOR :: 0x00000004
+EV_EVENT_TAG :: 0x00000006
 EV_IPL :: 0x0000000d
 EV_EFI_VARIABLE_DRIVER_CONFIG :: 0x80000001
 EV_EFI_BOOT_SERVICES_APPLICATION :: 0x80000003
@@ -46,6 +50,10 @@ EV_EFI_VARIABLE_AUTHORITY :: 0x800000e0
 // Variable GUIDs, in the byte order they have in memory.
 EFI_GLOBAL_VARIABLE :: [16]u8{0x61, 0xdf, 0xe4, 0x8b, 0xca, 0x93, 0xd2, 0x11, 0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c}
 EFI_IMAGE_SECURITY_DATABASE :: [16]u8{0xcb, 0xb2, 0x19, 0xd7, 0x3a, 0x3d, 0x96, 0x45, 0xa3, 0xbc, 0xda, 0xd0, 0x0e, 0x67, 0x65, 0x6f}
+
+// The tag of Linux's EFI stub's measurement of its load options, which are
+// its command line, in an EV_EVENT_TAG event.
+LOAD_OPTIONS_EVENT_TAG_ID :: 0x8f3b22ed
 
 @(private = "file")
 SPEC_ID_SIGNATURE :: "Spec ID Event03\x00"
@@ -167,14 +175,21 @@ replay_event_log :: proc(events: []Event) -> (replay: Replay, problem: string) {
 		if !event.has_sha256 {
 			return {}, "an event has no SHA-256 digest"
 		}
-		ctx: hash.Context
-		hash.init(&ctx, .SHA256)
-		hash.update(&ctx, replay.values[event.pcr][:])
-		hash.update(&ctx, event.sha256[:])
-		hash.final(&ctx, replay.values[event.pcr][:])
+		extend_register(&replay.values[event.pcr], event.sha256)
 		replay.touched |= 1 << event.pcr
 	}
 	return replay, ""
+}
+
+// What a register holding `value` holds once extended with `digest`.
+@(private)
+extend_register :: proc(value: ^Digest, digest: Digest) {
+	digest := digest
+	ctx: hash.Context
+	hash.init(&ctx, .SHA256)
+	hash.update(&ctx, value[:])
+	hash.update(&ctx, digest[:])
+	hash.final(&ctx, value[:])
 }
 
 // A key that vouched for something loaded at boot, and the variable it was
@@ -193,6 +208,16 @@ Authority :: struct {
 Boot_Application :: struct {
 	digest:       string,
 	claimed_path: string,
+}
+
+// A kernel command line as one of the boot's stages measured it.
+Kernel_Cmdline :: struct {
+	register: u32,
+	// Who measured it: "grub"; "systemd-boot"; "systemd-stub", the command
+	// line the stub was given by the loader; "uki", the one built into a
+	// unified kernel image; "linux", the kernel's own EFI stub.
+	source:   string,
+	text:     string,
 }
 
 // What the event log says about the boot, as far as its registers replayed.
@@ -217,17 +242,41 @@ Boot :: struct {
 	authorities:       []Authority,
 	// From register 4.
 	boot_applications: []Boot_Application,
-	// From register 8, where GRUB measures it.
+	// Every command line measured, in the order it was, and the last of
+	// them, which is the one the kernel was given. See read_cmdline.
+	kernel_cmdlines:   []Kernel_Cmdline,
 	kernel_cmdline:    Maybe(string),
 	// From register 14: the digests of the variables shim measures there,
 	// MokList among them, by name.
 	shim_variables:    map[string]string,
+	// From the logs of what was measured after boot, if they were given.
+	systemd:           Maybe(Systemd_Log),
+	ima:               Maybe(Ima_Log),
 }
 
 // Replays `log` against the quoted register values and reads what it says
 // about the boot. `mask` and `values` are as in a quote: one bit per
-// register covered, and their values, lowest register first.
-read_boot :: proc(log: []u8, mask: u32, values: []Digest, allocator := context.allocator) -> (boot: Boot) {
+// register covered, and their values, lowest register first. `cmdline` is
+// the kernel command line as the machine says it is (/proc/cmdline); it is
+// believed only where an event's digest is a digest of it.
+//
+// `systemd` and `ima` are the logs of what was measured after boot, if
+// given; see runtime_logs.odin. Each register is extended with the
+// firmware's events, then with systemd's records for it, then with IMA's,
+// and replays if it comes out as quoted at any point after the firmware's:
+// those logs grow, and may hold measurements made after the quote. What
+// comes after that point is left out.
+read_boot :: proc(
+	log: []u8,
+	mask: u32,
+	values: []Digest,
+	allocator := context.allocator,
+	cmdline := "",
+	systemd: Maybe(Runtime_Log) = nil,
+	ima: Maybe(Runtime_Log) = nil,
+) -> (
+	boot: Boot,
+) {
 	context.allocator = allocator
 
 	events, problem := parse_event_log(log)
@@ -242,12 +291,51 @@ read_boot :: proc(log: []u8, mask: u32, values: []Digest, allocator := context.a
 	}
 	boot.events = len(events)
 
+	// The measurements made after boot, in the order they extend each
+	// register.
+	later := make([dynamic]Runtime_Event, context.temp_allocator)
+	systemd_records: []Systemd_Record
+	if given, is_given := systemd.?; is_given {
+		systemd_log := Systemd_Log {
+			problem = given.problem,
+		}
+		if systemd_log.problem == "" {
+			systemd_records, systemd_log.problem = parse_systemd_log(given.data)
+		}
+		for record in systemd_records {
+			append(&later, record.event)
+		}
+		systemd_log.records = len(systemd_records)
+		boot.systemd = systemd_log
+	}
+	ima_entries: []Ima_Entry
+	if given, is_given := ima.?; is_given {
+		ima_log := Ima_Log {
+			problem = given.problem,
+		}
+		if ima_log.problem == "" {
+			ima_entries, ima_log.problem = parse_ima_log(given.data)
+		}
+		for entry in ima_entries {
+			append(&later, entry.event)
+		}
+		ima_log.entries = len(ima_entries)
+		boot.ima = ima_log
+	}
+	touched := replay.touched
+	for event in later {
+		touched |= 1 << event.pcr
+	}
+
+	// How many of the later measurements of each register the quote
+	// covers.
+	used: [PCR_COUNT]int
 	next := 0
 	for index in 0 ..< u32(PCR_COUNT) {
 		bit := u32(1) << index
 		if mask & bit == 0 {
 			// Not quoted, so nothing it says can be checked.
-			if replay.touched & bit != 0 {
+			if touched & bit != 0 {
 				boot.unexplained |= bit
 			}
 			continue
@@ -255,18 +343,44 @@ read_boot :: proc(log: []u8, mask: u32, values: []Digest, allocator := context.a
 		if next >= len(values) {
 			break
 		}
-		if replay.values[index] != values[next] {
+		quoted := values[next]
+		next += 1
+		value := replay.values[index]
+		covered := 0 if value == quoted else -1
+		for i := 0; covered < 0 && i < len(later); i += 1 {
+			if later[i].pcr != index {
+				continue
+			}
+			extend_register(&value, later[i].sha256)
+			used[index] += 1
+			if value == quoted {
+				covered = used[index]
+			}
+		}
+		used[index] = max(covered, 0)
+		if covered < 0 {
 			boot.unexplained |= bit
-		} else if replay.touched & bit != 0 {
+		} else if replay.touched & bit != 0 || covered > 0 {
 			boot.replayed |= bit
 		}
-		next += 1
 	}
+	read_runtime_logs(&boot, systemd_records, ima_entries, used)
 
 	authorities := make([dynamic]Authority)
 	applications := make([dynamic]Boot_Application)
+	cmdlines := make([dynamic]Kernel_Cmdline)
+	// Whether systemd-stub has started, which it shows by measuring the
+	// sections of its image into register 11; see read_cmdline.
+	in_stub := false
 	for &event in events {
-		if boot.replayed & (1 << event.pcr) == 0 {
+		replayed := boot.replayed & (1 << event.pcr) != 0
+		if replayed {
+			read_cmdline(&boot, &cmdlines, event, cmdline, in_stub)
+		}
+		if event.pcr == 11 && event.type == EV_IPL {
+			in_stub = true
+		}
+		if !replayed {
 			continue
 		}
 		switch {
@@ -306,20 +420,6 @@ read_boot :: proc(log: []u8, mask: u32, values: []Digest, allocator := context.a
 		case event.pcr == 4 && event.type == EV_EFI_BOOT_SERVICES_APPLICATION:
 			// The digest is of the program, which is not in the log.
 			append(&applications, Boot_Application{strings.clone(to_hex(event.sha256[:])), image_path(event.data)})
-		case event.pcr == 8 && event.type == EV_IPL:
-			// GRUB describes the command line as "kernel_cmdline: " and
-			// the line, and measures the line alone.
-			PREFIX :: "kernel_cmdline: "
-			text := until_nul(event.data)
-			if !strings.has_prefix(text, PREFIX) {
-				continue
-			}
-			cmdline := text[len(PREFIX):]
-			if !digest_of(event, transmute([]u8)cmdline) {
-				boot.mismatched += 1
-				continue
-			}
-			boot.kernel_cmdline = cmdline
 		case event.pcr == 14 && event.type == EV_IPL:
 			// The digest is of the variable, which is not in the log.
 			if name := until_nul(event.data); name != "" {
@@ -329,7 +429,156 @@ read_boot :: proc(log: []u8, mask: u32, values: []Digest, allocator := context.a
 	}
 	boot.authorities = authorities[:]
 	boot.boot_applications = applications[:]
+	boot.kernel_cmdlines = cmdlines[:]
+	if len(cmdlines) > 0 {
+		boot.kernel_cmdline = cmdlines[len(cmdlines) - 1].text
+	}
 	return
+}
+
+// Adds the command line `event` measured, if it measured one. Each stage of
+// the boot that measures one does it its own way:
+//
+// - GRUB, into register 8: an EV_IPL event whose data is "kernel_cmdline: "
+//   and the line, and whose digest is of the line alone.
+// - systemd-boot, into register 12 (and 8 in older versions), and
+//   systemd-stub, when it uses the command line the loader gave it rather
+//   than the one built into its image, into register 12: an EV_IPL event
+//   whose data is the line in UTF-16, and whose digest is of that data.
+//   They are told apart by when: systemd-stub measures its image's sections
+//   into register 11 before it measures the command line.
+// - systemd-stub, the command line built into a unified kernel image, into
+//   register 11: an EV_IPL event named ".cmdline" whose digest is of the
+//   section, which is not in the log.
+// - Linux's EFI stub, into register 9: an EV_EVENT_TAG event tagged as its
+//   load options, whose digest is of them, which are not in the log.
+//
+// The first two carry the text and are believed where the digest is of it;
+// a command line that is not is counted in `mismatched`. The last two carry
+// only a digest. For those the command line the machine says it was booted
+// with, `claimed`, is reported if the digest is of it.
+@(private = "file")
+read_cmdline :: proc(boot: ^Boot, cmdlines: ^[dynamic]Kernel_Cmdline, event: Event, claimed: string, in_stub: bool) {
+	add :: proc(cmdlines: ^[dynamic]Kernel_Cmdline, event: Event, source: string, text: string) {
+		append(cmdlines, Kernel_Cmdline{event.pcr, source, strings.clone(text)})
+	}
+	switch {
+	case event.pcr == 8 && event.type == EV_IPL:
+		PREFIX :: "kernel_cmdline: "
+		if described := until_nul(event.data); strings.has_prefix(described, PREFIX) {
+			if digest_of(event, transmute([]u8)described[len(PREFIX):]) {
+				add(cmdlines, event, "grub", described[len(PREFIX):])
+			} else {
+				boot.mismatched += 1
+			}
+		} else if text, is_text := utf16_text(event.data); is_text && digest_of(event, event.data) {
+			// GRUB measures its commands here too, as ASCII, so text in
+			// UTF-16 that does not match its digest is not taken for a
+			// command line.
+			add(cmdlines, event, "systemd-boot", text)
+		}
+	case event.pcr == 12 && event.type == EV_IPL:
+		text, is_text := utf16_text(event.data)
+		if !is_text {
+			return
+		}
+		source := "systemd-stub" if in_stub else "systemd-boot"
+		switch {
+		case digest_of(event, event.data):
+			add(cmdlines, event, source, text)
+		case strings.has_suffix(text, " initrd"):
+			// What systemd-stub measures of the credentials and system
+			// extensions it passes on: the description names them, and
+			// the digest is of what it made of them.
+		case:
+			boot.mismatched += 1
+		}
+	case event.pcr == 11 && event.type == EV_IPL:
+		// The stub measures each section's name and then its contents,
+		// both under the name.
+		if name, is_text := utf16_text(event.data); is_text && name == ".cmdline" {
+			if text, matched := matching_cmdline(event, claimed); matched {
+				add(cmdlines, event, "uki", text)
+			}
+		}
+	case event.pcr == 9 && event.type == EV_EVENT_TAG:
+		r := Little_Reader{event.data, true}
+		if take_le(&r, 4) == LOAD_OPTIONS_EVENT_TAG_ID && r.ok {
+			if text, matched := matching_cmdline(event, claimed); matched {
+				add(cmdlines, event, "linux", text)
+			}
+		}
+	}
+}
+
+// `claimed` if the digest of `event` is of it, as one of the ways a command
+// line is measured writes it: as it is or in UTF-16, and with or without a
+// NUL or a newline at the end. /proc/cmdline shows what the kernel kept,
+// which leaves out what the stage before it trimmed from the end; the
+// variants cover that.
+@(private = "file")
+matching_cmdline :: proc(event: Event, claimed: string) -> (text: string, matched: bool) {
+	candidates := [2]string{claimed, strings.trim_right(claimed, " \t\n")}
+	SUFFIXES :: [?]string{"", "\x00", "\n", "\n\x00"}
+	for candidate, i in candidates {
+		if candidate == "" || (i > 0 && candidate == candidates[0]) {
+			continue
+		}
+		for suffix in SUFFIXES {
+			bytes := transmute([]u8)strings.concatenate({candidate, suffix}, context.temp_allocator)
+			if digest_of(event, bytes) || digest_of(event, utf16_bytes(string(bytes))) {
+				return candidate, true
+			}
+		}
+	}
+	return "", false
+}
+
+// UTF-16LE text that ends in a NUL, and has no other, as UTF-8.
+@(private = "file")
+utf16_text :: proc(data: []u8) -> (text: string, ok: bool) {
+	if len(data) < 2 || len(data) % 2 != 0 || read_u16le(data[len(data) - 2:]) != 0 {
+		return "", false
+	}
+	b := strings.builder_make()
+	for i := 0; i + 2 < len(data); i += 2 {
+		ch := rune(read_u16le(data[i:]))
+		if ch == 0 {
+			return "", false
+		}
+		if utf16.is_surrogate(ch) {
+			if ch >= 0xdc00 || i + 4 >= len(data) {
+				return "", false
+			}
+			low := rune(read_u16le(data[i + 2:]))
+			if low < 0xdc00 || low > 0xdfff {
+				return "", false
+			}
+			ch = utf16.decode_surrogate_pair(ch, low)
+			i += 2
+		}
+		strings.write_rune(&b, ch)
+	}
+	return strings.to_string(b), true
+}
+
+// `text` in UTF-16LE.
+@(private = "file")
+utf16_bytes :: proc(text: string) -> []u8 {
+	b := make([dynamic]u8, 0, 2 * len(text), context.temp_allocator)
+	put :: proc(b: ^[dynamic]u8, unit: rune) {
+		append(b, u8(unit), u8(unit >> 8))
+	}
+	for ch in text {
+		if ch > 0xffff {
+			high, low := utf16.encode_surrogate_pair(ch)
+			put(&b, high)
+			put(&b, low)
+		} else {
+			put(&b, ch)
+		}
+	}
+	return b[:]
 }
 
 // Writes `"boot":{...}` for a verdict.
@@ -386,6 +635,13 @@ write_boot :: proc(b: ^strings.Builder, boot: Boot) {
 	} else {
 		strings.write_string(b, "null")
 	}
+	strings.write_string(b, `,"kernel_cmdlines":[`)
+	for cmdline, i in boot.kernel_cmdlines {
+		fmt.sbprintf(b, `%s{{"register":%d,"source":"%s","text":`, "," if i > 0 else "", cmdline.register, cmdline.source)
+		write_json_string(b, transmute([]u8)cmdline.text)
+		strings.write_byte(b, '}')
+	}
+	strings.write_byte(b, ']')
 
 	// In a fixed order, so that the same log gives the same verdict.
 	names := make([dynamic]string, context.temp_allocator)
@@ -405,7 +661,11 @@ write_boot :: proc(b: ^strings.Builder, boot: Boot) {
 		write_json_string(b, transmute([]u8)name)
 		fmt.sbprintf(b, `:"%s"`, boot.shim_variables[name])
 	}
-	strings.write_string(b, "}}")
+	strings.write_string(b, "},")
+	write_systemd_log(b, boot.systemd)
+	strings.write_byte(b, ',')
+	write_ima_log(b, boot.ima)
+	strings.write_byte(b, '}')
 }
 
 @(private = "file")
@@ -554,19 +814,23 @@ take_le :: proc(r: ^Little_Reader, size: int) -> (value: u64) {
 	return
 }
 
-// One piece of the log, as lacd sends it.
+// One piece of a log, as lacd sends it.
 @(private = "file")
 Event_Log_Piece :: struct {
 	type:    string,
 	version: int,
+	log:     string,
 	offset:  int,
 	size:    int,
 	sha256:  string,
 	data:    string,
 }
 
-// Writes the reply carrying the piece of `log` that starts at `offset`.
-write_event_log_piece :: proc(b: ^strings.Builder, log: []u8, digest: Digest, offset: int) -> bool {
+// Writes the reply carrying the piece of `log`, named `which`, that starts
+// at `offset`. `size` and `sha256` are those of the log as lacd has it now;
+// a log that grows only ever grows at its end, so a later piece's size is
+// never smaller and the log as it was is the start of the log as it is.
+write_event_log_piece :: proc(b: ^strings.Builder, which: Measurement_Log, log: []u8, digest: Digest, offset: int) -> bool {
 	if offset < 0 || offset > len(log) {
 		return false
 	}
@@ -574,21 +838,29 @@ write_event_log_piece :: proc(b: ^strings.Builder, log: []u8, digest: Digest, of
 	end := min(offset + EVENT_LOG_PIECE, len(log))
 	fmt.sbprintf(
 		b,
-		`{{"type":"event_log","version":%d,"offset":%d,"size":%d,"sha256":"%s","data":"%s"}}`,
-		EVENT_LOG_VERSION, offset, len(log), to_hex(digest[:]), to_hex(log[offset:end]),
+		`{{"type":"event_log","version":%d,"log":"%s","offset":%d,"size":%d,"sha256":"%s","data":"%s"}}`,
+		EVENT_LOG_VERSION, LOG_NAMES[which], offset, len(log), to_hex(digest[:]), to_hex(log[offset:end]),
 	)
 	strings.write_byte(b, '\n')
 	return true
 }
 
-// Puts the log back together from the pieces lacd sent, one per line, in
-// order. The pieces must cover the whole log, which must hash to what they
-// say it does.
-assemble_event_log :: proc(text: string, allocator := context.allocator) -> (log: []u8, problem: string) {
+// Puts the logs back together from the pieces lacd sent, one per line, each
+// log's in order; the pieces of different logs may be mixed. A log's pieces
+// must cover it up to the size the last of them names, and it must hash to
+// what that piece says it does. A log with no pieces is nil, and its problem
+// "". `problem` is set if a piece cannot be read at all.
+assemble_event_logs :: proc(
+	text: string,
+	allocator := context.allocator,
+) -> (
+	logs: [Measurement_Log][]u8,
+	problems: [Measurement_Log]string,
+	problem: string,
+) {
 	text := text
-	buffer: []u8
-	expected: string
-	filled := 0
+	buffers: [Measurement_Log][dynamic]u8
+	last: [Measurement_Log]Event_Log_Piece
 	for line in strings.split_lines_iterator(&text) {
 		if line == "" {
 			continue
@@ -596,35 +868,64 @@ assemble_event_log :: proc(text: string, allocator := context.allocator) -> (log
 		piece: Event_Log_Piece
 		if json.unmarshal_string(line, &piece, allocator = context.temp_allocator) != nil ||
 		   piece.type != "event_log" {
-			return nil, "malformed"
+			problem = "malformed"
+			return
 		}
 		if piece.version != EVENT_LOG_VERSION {
-			return nil, "unsupported version"
+			problem = "unsupported version"
+			return
 		}
-		if buffer == nil {
-			if piece.size <= 0 || piece.size > MAX_EVENT_LOG {
-				return nil, "malformed"
-			}
-			buffer = make([]u8, piece.size, allocator)
-			expected = piece.sha256
+		which, known := log_by_name(piece.log)
+		if !known {
+			problem = "malformed"
+			return
 		}
-		if piece.size != len(buffer) || piece.sha256 != expected {
-			return nil, "pieces of different logs"
+		if problems[which] != "" {
+			continue
 		}
+		buffer := &buffers[which]
+		first := buffer^ == nil
 		length := len(piece.data) / 2
-		if piece.offset != filled || length > len(buffer) - filled ||
-		   !from_hex(piece.data, buffer[filled:filled + length]) {
-			return nil, "pieces missing or out of order"
+		switch {
+		case piece.size <= 0 || piece.size > MAX_LOG_SIZE[which]:
+			problems[which] = "too large" if piece.size > 0 else "malformed"
+		case !first && piece.size < last[which].size:
+			problems[which] = "pieces of different logs"
+		case piece.offset != len(buffer) || length > piece.size - len(buffer):
+			problems[which] = "pieces missing or out of order"
 		}
-		filled += length
+		if problems[which] != "" {
+			continue
+		}
+		if first {
+			buffer^ = make([dynamic]u8, 0, piece.size, allocator)
+		}
+		start := len(buffer)
+		resize(buffer, start + length)
+		if !from_hex(piece.data, buffer[start:]) {
+			problems[which] = "malformed"
+			continue
+		}
+		last[which] = piece
 	}
-	if buffer == nil || filled != len(buffer) {
-		return nil, "pieces missing or out of order"
+	for which in Measurement_Log {
+		if buffers[which] == nil || problems[which] != "" {
+			delete(buffers[which])
+			continue
+		}
+		if len(buffers[which]) != last[which].size {
+			problems[which] = "pieces missing or out of order"
+			delete(buffers[which])
+			continue
+		}
+		digest: Digest
+		hash.hash_bytes_to_buffer(.SHA256, buffers[which][:], digest[:])
+		if to_hex(digest[:]) != last[which].sha256 {
+			problems[which] = "does not match its digest"
+			delete(buffers[which])
+			continue
+		}
+		logs[which] = buffers[which][:]
 	}
-	digest: Digest
-	hash.hash_bytes_to_buffer(.SHA256, buffer, digest[:])
-	if to_hex(digest[:]) != expected {
-		return nil, "does not match its digest"
-	}
-	return buffer, ""
+	return
 }
