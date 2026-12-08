@@ -221,6 +221,9 @@ Ek_Check :: struct {
 	issuer:       string,
 	// The root the chain ends at, if it verified.
 	root:         string,
+	// The date of the bundled authorities (ekroots.as_of), where they were
+	// checked against; set by the caller, which knows.
+	roots_as_of:  string,
 	// "sha1" if the chain verified only by accepting a signature made with
 	// SHA-1, which is broken for collisions, or a revocation list signed so
 	// was relied on; "" if nothing weak was.
@@ -505,6 +508,7 @@ write_ek_check :: proc(b: ^strings.Builder, check: Ek_Check) {
 		{"version", check.version},
 		{"issuer", check.issuer},
 		{"root", check.root},
+		{"roots_as_of", check.roots_as_of},
 		{"weak", check.weak},
 		{"revocation", check.revocation},
 		{"not_before", check.not_before},

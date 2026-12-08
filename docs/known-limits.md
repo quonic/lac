@@ -102,8 +102,12 @@
   own certificate does, and names are matched byte for byte; three start
   before their issuer does, so an EK certificate below them chains only if it
   was issued after the issuer's start.
-- The roots are as of the last `tools/update-ek-roots`; a maker's new
-  authority is unknown until then.
+- The built-in roots are as of the last refresh (`roots_as_of` in the
+  verdict), which a monthly job proposes when Microsoft's collection changes
+  and which is made before each release; a receiver has it once it builds
+  again. Until then a maker's new authority is unknown, and a receiver adds
+  it with `--ek-roots-add`. The job only proposes a refresh; a person merges
+  it.
 - lac-verify checks one reply at a time and keeps nothing; remembering keys
   and chain values, issuing nonces and noticing that heartbeats stopped is up
   to the receiver.

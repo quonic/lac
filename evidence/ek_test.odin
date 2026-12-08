@@ -233,6 +233,14 @@ the_ek_check_is_written_for_a_verdict :: proc(t: ^testing.T) {
 	testing.expect(t, strings.has_prefix(verdict, `"ek":{"verified":true,"template":"L-1","certificate":"x509:`))
 	testing.expect(t, strings.contains(verdict, `"manufacturer":"id:00001014","model":"swtpm","version":"id:20240125"`))
 	testing.expect(t, !strings.contains(verdict, `"problem"`))
+	testing.expect(t, !strings.contains(verdict, `"roots_as_of"`))
+
+	// The caller says how old the bundled roots are.
+	check := check_ek(keys, nil, nil, &store, context.temp_allocator)
+	check.roots_as_of = "2026-11-17"
+	strings.builder_reset(&b)
+	write_ek_check(&b, check)
+	testing.expect(t, strings.contains(strings.to_string(b), `"root":"CN=swtpm-localca-rootca","roots_as_of":"2026-11-17",`))
 }
 
 // Chains with SHA-1 and P-521 signatures, from testdata/chains/generate.

@@ -1,5 +1,6 @@
 # The certificates in roots.der and intermediates.der; see tools/update-ek-roots.
 # TrustedTpm.cab of 17-November-2026, SHA-256 df1693d826ba89967f3cbf96d6b3fdcf6ff25c2f802032355b636bb93fa4a96b
+# Its signature: checked with osslsigncode against tools/microsoft-root-ca-2011.pem
 # <SHA-256 of the certificate> <file> <maker> <source> <subject>
 08dd2c92fa16bce65cfd1984b6a5391ae81ce266625dafd71b6655bcee001686 intermediates AMD TrustedTpm.cab:AMD/IntermediateCA/AMD Pluton Per-Product Factory NON-FIPS-EKICA DFID00B70F00.crt CN=AMD Pluton Per-Product Factory NON-FIPS EK ICA DFID00B70F00,OU=IT,O=Advanced Micro Devices Inc.,L=Santa Clara,ST=California,C=US
 12cf04c979d8e89ac9839db1217796304376746efc8d518d83b73838e4bb5c6f intermediates AMD TrustedTpm.cab:AMD/IntermediateCA/AMD fTPM EK MDS-02 CA R2.cer CN=AMD fTPM EK MDS-02 CA R2,O=Advanced Micro Devices\, Inc.,ST=CA,L=Santa Clara,C=US
@@ -336,8 +337,8 @@ dc62a3b996414573df20bcaf013f0aae47b102e599f63b23c9bf0b6448a60b53 intermediates S
 7954a80c48f59d1bbcbc5de39da42de963bf9d6fce2e7b0614fec0abed7d0c61 intermediates STMicro TrustedTpm.cab:STMicro/IntermediateCA/STSAFE TPM ECC384 Intermediate CA 11.crt CN=STSAFE TPM ECC Intermediate CA 11,O=STMicroelectronics NV,C=CH
 af644ce30a372fc59d0185bcc515779fea77e7d662281b39b36c32bb36b2f3a9 intermediates STMicro TrustedTpm.cab:STMicro/IntermediateCA/STSAFE TPM ECC384 Intermediate CA 10.crt CN=STSAFE TPM ECC Intermediate CA 10,O=STMicroelectronics NV,C=CH
 77a174e9e1c47cb788e31ac8f39a65d07c0cd35f850da8addf427c14810af88b intermediates STMicro TrustedTpm.cab:STMicro/IntermediateCA/stsafetpmrsaint11.crt CN=STSAFE TPM RSA Intermediate CA 11,O=STMicroelectronics NV,C=CH
-14aac9fd58471a612afd75d8c0955daf99f091b1863702f9e0d4113faf234f9d roots AMD http://ftpm.amd.com/pki/aia/23452201D41C5AB064032BD23F158FEF CN=AMDTPM,O=Advanced Micro Devices,ST=CA,L=Sunnyvale,C=US,OU=Engineering
-67bd2472a546751caca5f358a78f80727531671338960a9bcfdfbe6a34d0c6a1 roots AMD http://ftpm.amd.com/pki/aia/264D39A23CEB5D5B49D610044EEBD121 CN=AMDTPM,O=Advanced Micro Devices,ST=CA,L=Sunnyvale,C=US,OU=Engineering
+14aac9fd58471a612afd75d8c0955daf99f091b1863702f9e0d4113faf234f9d roots AMD https://ftpm.amd.com/pki/aia/23452201D41C5AB064032BD23F158FEF CN=AMDTPM,O=Advanced Micro Devices,ST=CA,L=Sunnyvale,C=US,OU=Engineering
+67bd2472a546751caca5f358a78f80727531671338960a9bcfdfbe6a34d0c6a1 roots AMD https://ftpm.amd.com/pki/aia/264D39A23CEB5D5B49D610044EEBD121 CN=AMDTPM,O=Advanced Micro Devices,ST=CA,L=Sunnyvale,C=US,OU=Engineering
 0a6719a070d2540f40e5213b16c948b2e53e6b6bf77947f06a115e1f9242136c roots AMD TrustedTpm.cab:AMD/RootCA/AMD fTPM EK Root E3.cer CN=AMD fTPM EK Root E3,O=Advanced Micro Devices\, Inc.,ST=California,L=Santa Clara,C=US
 fecb0014f49f7ceaa25d478c626665bee9160cda0a8c66bab859e66c3ad71a34 roots AMD TrustedTpm.cab:AMD/RootCA/AMD fTPM EK Root R2.cer CN=AMD fTPM EK Root R2,O=Advanced Micro Devices\, Inc.,ST=California,L=Santa Clara,C=US
 593a1794f9e17476c7ad427d2908a97c451451c9e0939fdc80d5d662c232d401 roots AMD TrustedTpm.cab:AMD/RootCA/AMD-Pluton-Global-Factory-ICA.crt CN=AMD Pluton Global Factory ICA,OU=IT,O=Advanced Micro Devices Inc.,L=Santa Clara,ST=California,C=US
