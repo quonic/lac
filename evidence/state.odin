@@ -286,7 +286,11 @@ follow_heartbeats :: proc(state: ^State, records: []string, now: i64) -> (facts:
 		count, has_count := object["count"].(json.Integer)
 		uptime, has_uptime := object["uptime_ns"].(json.Integer)
 		interval, _ := object["interval_s"].(json.Integer)
-		if !has_count || !has_uptime || count <= 0 {
+		// lacd's count only goes up within a run, so one that does not is
+		// not news of lacd: it must not move the state back or make the
+		// heartbeat look fresh. A new run starts from a state whose count
+		// check_report has set back to 0.
+		if !has_count || !has_uptime || count <= 0 || u64(count) <= previous.count {
 			continue
 		}
 		if previous.count > 0 && u64(count) > previous.count {

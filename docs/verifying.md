@@ -394,9 +394,11 @@ attestation said, and the nonces and challenges handed out. One file
 follows one game on one machine; a receiver that checks many players keeps
 one for each. lac-verify makes the file if there is none, readable by its
 owner only. A call holds an exclusive lock on it (`flock`), so calls on the
-same file take turns, and replaces it, by writing `<file>.tmp` and renaming
-it, only if the input was valid. A file that cannot be read, locked or
-replaced is exit status 2.
+same file take turns, and replaces it, by writing a new `<file>.tmp` and
+renaming it, only if the input was valid; the rename is on disk before the
+verdict is printed. Neither is opened through a symbolic link: a `<file>`
+that is one is refused, and a `<file>.tmp` left over is removed first. A
+file that cannot be read, locked or replaced is exit status 2.
 
 With a state:
 

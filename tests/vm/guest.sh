@@ -100,6 +100,8 @@ modules_before=$(wc -l </proc/modules)
 "${as_service[@]}" "$build/lacd" --socket "$socket" --heartbeat 1 --ima-log >"$events" 2>"$work/lacd.err" &
 lacd=$!
 check "lacd loads and attaches" wait_for '"type":"ready"'
+check "the socket is read-write for everyone, and no more ($(stat -c %A "$socket"))" \
+	[ "$(stat -c %a "$socket")" = 666 ]
 check "a module loaded before lacd is reported, with its file and that the file has its build ID" \
 	wait_for "\"type\":\"existing_module\",\"name\":\"vxcan\",\"taint\":\"\",\"build_id\":\"[0-9a-f]\{40\}\",\"path\":\"[^\"]*/vxcan.ko[^\"]*\",\"sha256\":\"$(sha256 "$vxcan_file")\",\"build_id_matches\":true}"
 check "a module whose file is not the one it was loaded from is reported as such" \
@@ -1629,8 +1631,8 @@ done
 check "a large file mapped executable is hashed" \
 	wait_for "\"type\":\"mapping\",.*\"path\":\"[^\"]*/large\",.*\"sha256\":\"$(sha256 "$work/large")\""
 dropped=$(grep '"type":"heartbeat"' "$events" | tail -n 1 | sed 's/.*"dropped":\([0-9]*\).*/\1/')
-check "no event is dropped while it is hashed (dropped: $dropped_before before, $dropped after)" \
-	[ "$dropped" = "$dropped_before" ]
+check "no event is dropped while it is hashed (dropped: ${dropped_before:-unknown} before, ${dropped:-unknown} after)" \
+	[ -n "$dropped" -a "$dropped" = "$dropped_before" ]
 gap=$(grep '"type":"heartbeat"' "$events" | tail -n +"$beats_before" | sed 's/.*"uptime_ns":\([0-9]*\).*/\1/' |
 	awk 'NR > 1 && $1 - prev > most { most = $1 - prev } { prev = $1 } END { print int(most / 1000000) }')
 check "heartbeats keep their interval meanwhile (longest gap: $gap ms)" [ "$gap" -lt 1300 ]
@@ -1812,6 +1814,21 @@ handed_out=$(sed -n 's/.*"nonce":"\([0-9a-f]*\)".*/\1/p' "$work"/concurrent.[0-9
 kept=$(grep -o '"nonce":"[0-9a-f]*"' "$work/concurrent.state" | sed 's/.*:"\(.*\)"/\1/' | sort -u)
 check "twenty calls at once on one state lose nothing ($(echo "$kept" | grep -c .) of 20 kept)" \
 	eval '[ "$(echo "$handed_out" | grep -c .)" = 20 ] && [ "$handed_out" = "$kept" ]'
+
+# lac-verify writes its state into the state's directory and nowhere else:
+# a link where the new state is written is replaced, not written through,
+# and a state that is a link is refused.
+echo elsewhere >"$work/elsewhere"
+ln -s "$work/elsewhere" "$work/linked.state.tmp"
+check "a link left where the new state is written is not written through" \
+	eval '"$build/lac-verify" nonce --state "$work/linked.state" >/dev/null &&
+		[ "$(cat "$work/elsewhere")" = elsewhere ] && [ ! -L "$work/linked.state" ] &&
+		[ ! -e "$work/linked.state.tmp" ] && grep -q "\"nonces\":\[{" "$work/linked.state"'
+ln -s "$work/elsewhere" "$work/link.state"
+"$build/lac-verify" nonce --state "$work/link.state" >/dev/null 2>&1
+status=$?
+check "a state that is a link is refused (status $status)" \
+	eval '[ "$status" = 2 ] && [ "$(cat "$work/elsewhere")" = elsewhere ]'
 
 # --- lacd in its SELinux domain ---
 

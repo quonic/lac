@@ -29,6 +29,23 @@ rpmlint /var/lib/mock/fedora-44-x86_64/result/*.rpm
 mock builds without network access, from the two tarballs only, and runs
 the unit tests (`make check`) in `%check`.
 
+## Another Odin release
+
+Odin compiles everything in the package, so `lac.spec` pins its source by
+SHA-256 as well as by name, and `%prep` stops if `Source1` does not match.
+To move to another release, change `odin_version` and `odin_sha256`
+together. The forge makes the tarball on request, so fetch it twice
+(`spectool -g -s 1` into two empty directories) and check that both give
+the same `sha256sum`, and that it holds the commit the tag names:
+
+```sh
+zcat Odin-<release>.tar.gz | git get-tar-commit-id
+git ls-remote https://github.com/odin-lang/Odin refs/tags/<release>
+```
+
+Then put that SHA-256 in `odin_sha256`. docs/building.md says where else
+the release is named.
+
 ## Trying the package
 
 On a Fedora machine or VM that can be lost (lacd loads eBPF programs):

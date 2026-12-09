@@ -272,6 +272,59 @@ heartbeats_are_followed_across_reports :: proc(t: ^testing.T) {
 	testing.expect_value(t, skipped.unmet, Requirements{})
 }
 
+// lacd's count only goes up, so a heartbeat whose count does not is not
+// one lacd sent: it neither takes the state back nor counts as recent.
+@(test)
+a_heartbeat_that_does_not_count_up_is_passed_over :: proc(t: ^testing.T) {
+	r: Run
+	start_run(&r)
+	add(
+		&r,
+		`{"type":"heartbeat","count":5,"uptime_ns":5000000000,"interval_s":1}`,
+		`{"type":"heartbeat","count":3,"uptime_ns":9000000000,"interval_s":1}`,
+	)
+	state := new_state()
+	result := fetch_with(&state, &r, 100, {.Heartbeat})
+	testing.expect_value(t, result.problem, "")
+	testing.expect_value(t, result.heartbeat.count, 5)
+	testing.expect_value(t, state.heartbeat.count, 5)
+	testing.expect_value(t, state.heartbeat.uptime_ns, 5_000_000_000)
+
+	// Nor in a later reply, where it would make the heartbeat look fresh.
+	add(&r, `{"type":"heartbeat","count":5,"uptime_ns":9000000000,"interval_s":1}`)
+	later := fetch_with(&state, &r, 100 + HEARTBEAT_TOLERANCE + 1, {.Heartbeat})
+	testing.expect_value(t, later.problem, "")
+	testing.expect_value(t, later.heartbeat.count, 5)
+	testing.expect_value(t, later.heartbeat.seconds_since, HEARTBEAT_TOLERANCE + 1)
+	testing.expect_value(t, later.unmet, Requirements{.Heartbeat})
+}
+
+// A restarted lacd counts from 1 again, and is followed from there.
+@(test)
+heartbeats_are_followed_after_a_restart :: proc(t: ^testing.T) {
+	old: Run
+	start_run(&old)
+	for _ in 0 ..< 5 {
+		beat(&old)
+	}
+	state := new_state()
+	testing.expect_value(t, fetch_with(&state, &old, 10).heartbeat.count, 5)
+
+	restarted: Run
+	start_run(&restarted)
+	beat(&restarted)
+	beat(&restarted)
+	state.last = 0
+	result := fetch_with(&state, &restarted, 20, {.Heartbeat})
+	testing.expect_value(t, result.problem, "")
+	testing.expect_value(t, result.previous_key, old.key)
+	testing.expect_value(t, result.heartbeat.count, 2)
+	testing.expect_value(t, result.heartbeat.gap, 0)
+	testing.expect_value(t, result.heartbeat.seconds_since, 0)
+	testing.expect_value(t, result.unmet, Requirements{})
+	testing.expect_value(t, state.heartbeat.count, 2)
+}
+
 @(test)
 a_heartbeat_without_an_interval_does_not_meet_the_requirement :: proc(t: ^testing.T) {
 	r: Run
@@ -368,6 +421,27 @@ an_answered_challenge_is_remembered :: proc(t: ^testing.T) {
 	testing.expect_value(t, problem, "secret does not match")
 	_, problem = check_state_activation(&state, activation_reply("0102"), 10 + CHALLENGE_LIFETIME + 1)
 	testing.expect_value(t, problem, "no challenge outstanding")
+}
+
+// A reply that is not an answer at all says nothing of any challenge, and
+// leaves them all outstanding.
+@(test)
+a_malformed_answer_leaves_the_challenges :: proc(t: ^testing.T) {
+	state := new_state()
+	state.ak = "04aa"
+	state_issue_challenge(&state, "0102", 10)
+	state_issue_challenge(&state, "0304", 10)
+	for reply in ([]string{"", "not an answer\n", `{"type":"other"}`}) {
+		_, problem := check_state_activation(&state, reply, 11)
+		testing.expect_value(t, problem, "malformed")
+		testing.expect_value(t, len(state.challenges), 2)
+		testing.expect_value(t, state.challenges[0].answer, "0102")
+		testing.expect_value(t, state.challenges[1].answer, "0304")
+		testing.expect_value(t, state.activated, "")
+	}
+	ak, problem := check_state_activation(&state, activation_reply("0102"), 12)
+	testing.expect_value(t, problem, "")
+	testing.expect_value(t, ak, "04aa")
 }
 
 @(test)

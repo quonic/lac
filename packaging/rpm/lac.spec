@@ -6,6 +6,10 @@
 # libbpf is the distribution's.
 
 %global odin_version dev-2026-12
+# The SHA-256 of Source1, checked in %%prep: Odin compiles everything in the
+# package, and the forge it comes from could serve other source under the
+# same tag. It changes with odin_version.
+%global odin_sha256 7e696509647cba80d67648ed65ae2302c490d50c6132314ba69fdacec38f5c1c
 %global selinuxtype targeted
 %global modulename lac
 # Odin does not write the debugging information find-debuginfo looks for.
@@ -76,6 +80,7 @@ Requires(post): selinux-policy-%{selinuxtype}
 A domain of its own for lacd, lacd_t, and a label for its socket.
 
 %prep
+echo "%{odin_sha256}  %{SOURCE1}" | sha256sum -c -
 %autosetup -n lac-%{version}
 %setup -q -T -D -a 1 -n lac-%{version}
 

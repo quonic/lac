@@ -8,6 +8,12 @@
   development files for libelf, zlib and zstd. The Odin release LAC is built
   with is `dev-2026-12`; Odin makes no promise that its language or library
   stay the same from one release to the next, so another may not work.
+  Moving to another release means changing it, and its SHA-256, in two
+  places: `ODIN_URL` and `ODIN_SHA256` in
+  `.forgejo/workflows/update-ek-roots.yml` (the binary release), and
+  `odin_version` and `odin_sha256` in `packaging/rpm/lac.spec` (the source
+  tarball; see
+  [packaging/rpm/README.md](../packaging/rpm/README.md#another-odin-release)).
 - To test: `virtme-ng`, QEMU, and access to `/dev/kvm`. No root on the host.
   With `swtpm` installed the guest gets a software TPM and the attestation
   tests run; without it they are skipped. Those tests also use `openssl` and
@@ -30,8 +36,8 @@ git submodule update --init
 make
 ```
 
-`make` also runs the unit tests of `lacd/crosscheck`, `lacd/buildid` and `evidence`, which
-need no VM.
+`make` also runs the unit tests of `lacd/crosscheck`, `lacd/buildid`,
+`evidence` and `ekroots`, which need no VM.
 
 `make` builds everything: what is installed, `lac-hwcheck`, the stand-ins the
 VM tests run, and the unit tests. The parts have targets of their own:
@@ -128,11 +134,16 @@ back, as [installing.md](installing.md#selinux) says to.
 
 The image is downloaded the first time, about 600 MB, into `build/fedora`,
 and checked against the release's checksums, which are checked against
-Fedora's signing key in `/etc/pki/rpm-gpg` where there is one. The VM writes
-nothing back to it. It needs `qemu-system-x86_64`, `genisoimage`, `curl` and
-`gpgv`, and `swtpm` for the TPM tests. `LAC_FEDORA=45 make vm-test-selinux`
-boots another release; the default is this machine's, if it runs Fedora, and
-44 otherwise. Its log is `build/vm-test-selinux.log`.
+Fedora's signing key for the release, from the `fedora-gpg-keys` package
+(in `/etc/pki/rpm-gpg` or `/usr/share/pki/rpm-gpg`). Where that key is not
+installed, as on a machine that does not run Fedora, nothing shows the
+checksums are Fedora's, and the test stops before downloading the image;
+`LAC_TRUST_UNSIGNED_IMAGE=1 make vm-test-selinux` goes on and trusts them
+as fetched. The VM writes nothing back to the image. It needs
+`qemu-system-x86_64`, `genisoimage`, `curl` and `gpgv`, and `swtpm` for the
+TPM tests. `LAC_FEDORA=45 make vm-test-selinux` boots another release; the
+default is this machine's, if it runs Fedora, and 44 otherwise. Its log is
+`build/vm-test-selinux.log`.
 
 Do not load the BPF programs or run the fixtures on a machine you care about;
 `guest.sh` refuses to run outside the guest for that reason.
@@ -208,12 +219,15 @@ it is made.
   make
   ```
 
-  Then check, in the `MANIFEST` diff: that line 3 says the cab's signature
-  was checked (install osslsigncode if it was not, and run it again); that
-  new and removed authorities are ones the makers would add or drop; that
-  no maker's roots changed without a reason; and that the `unchained` and
-  `left-out` lines at the end, which say what does not chain and what was
-  left out, did not grow unexplained. `make` runs the `ekroots` tests, which
-  check every certificate can be read, that at least as many intermediates
-  chain as before, and that the `unchained` lines match. Commit `ekroots/`
-  with the cab's date in the message.
+  Without osslsigncode the script warns and goes on, and line 3 of
+  `MANIFEST` says the cab's signature was not checked; the `ekroots` tests,
+  which `make` runs, then fail, so install osslsigncode and run it again.
+  `LAC_REQUIRE_SIGNATURE=1 tools/update-ek-roots` stops at once instead.
+  Then check, in the `MANIFEST` diff: that new and removed authorities are
+  ones the makers would add or drop; that no maker's roots changed without
+  a reason; and that the `unchained` and `left-out` lines at the end, which
+  say what does not chain and what was left out, did not grow unexplained.
+  `make` runs the `ekroots` tests, which check that line 3 says the cab's
+  signature was checked, that every certificate can be read, that at least
+  as many intermediates chain as before, and that the `unchained` lines
+  match. Commit `ekroots/` with the cab's date in the message.

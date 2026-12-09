@@ -8,16 +8,26 @@
 # boot through virtme-ng, whose guests see this machine's files without their
 # labels, so they cannot do this.
 #
-# The image is downloaded once into build/fedora, after its checksum, signed
-# by Fedora, is checked. The VM writes nothing back to it. What the guest is
-# given goes in on a CD-ROM that cloud-init reads, and its output comes back
-# on the second serial port; the first is the guest's console. No root on the host is needed, only access to /dev/kvm,
-# and qemu-system-x86_64, genisoimage, curl and gpgv. With swtpm installed
-# the guest gets a software TPM, and the attestation tests run.
+# The image is downloaded once into build/fedora, and checked against the
+# release's CHECKSUM file, whose signature is checked first against Fedora's
+# key for the release (RPM-GPG-KEY-fedora-<release>-primary, from the
+# fedora-gpg-keys package, in /etc/pki/rpm-gpg or /usr/share/pki/rpm-gpg).
+# Without the key, as on a machine that does not run Fedora, nothing says the
+# checksums are Fedora's, so the script stops, unless
+# LAC_TRUST_UNSIGNED_IMAGE=1 asks it to trust them as fetched. The VM writes
+# nothing back to the image. What the guest is given goes in on a CD-ROM
+# that cloud-init reads, and its output comes back on the second serial
+# port; the first is the guest's console. No root on the host is needed, only
+# access to /dev/kvm, and qemu-system-x86_64, genisoimage, curl and gpgv.
+# With swtpm installed the guest gets a software TPM, and the attestation
+# tests run.
 #
 #   LAC_FEDORA      the Fedora release to boot (default: this machine's, if
 #                   it runs Fedora, otherwise 44)
 #   LAC_VM_TIMEOUT  seconds before the guest is killed (default 600)
+#   LAC_TRUST_UNSIGNED_IMAGE
+#                   1 to go on when Fedora's key for the release is not
+#                   installed, trusting the checksums as fetched
 #
 # Exit status 0 means every test passed. The guest's output is kept in
 # build/vm-test-selinux.log.
@@ -53,15 +63,24 @@ if [ -z "$image" ]; then
 	sums=$(grep -o "Fedora-Cloud-$release-[0-9.]*-x86_64-CHECKSUM" <<<"$listing" | head -n 1)
 	[ -n "$name" ] && [ -n "$sums" ] || die "no cloud image for Fedora $release at $url"
 	curl -sfL -o "$cache/$sums" "$url/$sums" || die "cannot fetch $sums"
-	# Only what the signature covers counts.
-	key=/etc/pki/rpm-gpg/RPM-GPG-KEY-fedora-$release-primary
-	if [ -r "$key" ]; then
+	# Only what the signature covers counts. fedora-gpg-keys put the keys in
+	# /etc/pki/rpm-gpg, and Fedora 45's puts them in /usr/share/pki/rpm-gpg.
+	key=
+	for dir in /etc/pki/rpm-gpg /usr/share/pki/rpm-gpg; do
+		if [ -r "$dir/RPM-GPG-KEY-fedora-$release-primary" ]; then
+			key=$dir/RPM-GPG-KEY-fedora-$release-primary
+			break
+		fi
+	done
+	if [ -n "$key" ]; then
 		gpg --dearmor <"$key" >"$cache/fedora-$release.gpg" || die "cannot read $key"
 		gpgv --keyring "$PWD/$cache/fedora-$release.gpg" --output "$cache/$sums.signed" "$cache/$sums" 2>/dev/null ||
 			die "$sums is not signed by Fedora $release's key"
-	else
-		echo "vmtest-selinux: no key for Fedora $release in /etc/pki/rpm-gpg; trusting the checksums as fetched" >&2
+	elif [ "${LAC_TRUST_UNSIGNED_IMAGE:-}" = 1 ]; then
+		echo "vmtest-selinux: no key for Fedora $release; trusting the checksums as fetched (LAC_TRUST_UNSIGNED_IMAGE=1)" >&2
 		cp "$cache/$sums" "$cache/$sums.signed"
+	else
+		die "no key for Fedora $release (RPM-GPG-KEY-fedora-$release-primary in /etc/pki/rpm-gpg or /usr/share/pki/rpm-gpg), so nothing shows $sums is Fedora's; install fedora-gpg-keys, or set LAC_TRUST_UNSIGNED_IMAGE=1 to trust it as fetched"
 	fi
 	expected=$(sed -n "s/^SHA256 ($name) = \([0-9a-f]*\)$/\1/p" "$cache/$sums.signed")
 	[ -n "$expected" ] || die "$sums has no checksum for $name"
