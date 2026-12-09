@@ -100,6 +100,8 @@ modules_before=$(wc -l </proc/modules)
 "${as_service[@]}" "$build/lacd" --socket "$socket" --heartbeat 1 --ima-log >"$events" 2>"$work/lacd.err" &
 lacd=$!
 check "lacd loads and attaches" wait_for '"type":"ready"'
+check "the socket is read-write for everyone, and no more ($(stat -c %A "$socket"))" \
+	[ "$(stat -c %a "$socket")" = 666 ]
 check "a module loaded before lacd is reported, with its file and that the file has its build ID" \
 	wait_for "\"type\":\"existing_module\",\"name\":\"vxcan\",\"taint\":\"\",\"build_id\":\"[0-9a-f]\{40\}\",\"path\":\"[^\"]*/vxcan.ko[^\"]*\",\"sha256\":\"$(sha256 "$vxcan_file")\",\"build_id_matches\":true}"
 check "a module whose file is not the one it was loaded from is reported as such" \
@@ -1609,8 +1611,8 @@ done
 check "a large file mapped executable is hashed" \
 	wait_for "\"type\":\"mapping\",.*\"path\":\"[^\"]*/large\",.*\"sha256\":\"$(sha256 "$work/large")\""
 dropped=$(grep '"type":"heartbeat"' "$events" | tail -n 1 | sed 's/.*"dropped":\([0-9]*\).*/\1/')
-check "no event is dropped while it is hashed (dropped: $dropped_before before, $dropped after)" \
-	[ "$dropped" = "$dropped_before" ]
+check "no event is dropped while it is hashed (dropped: ${dropped_before:-unknown} before, ${dropped:-unknown} after)" \
+	[ -n "$dropped" -a "$dropped" = "$dropped_before" ]
 gap=$(grep '"type":"heartbeat"' "$events" | tail -n +"$beats_before" | sed 's/.*"uptime_ns":\([0-9]*\).*/\1/' |
 	awk 'NR > 1 && $1 - prev > most { most = $1 - prev } { prev = $1 } END { print int(most / 1000000) }')
 check "heartbeats keep their interval meanwhile (longest gap: $gap ms)" [ "$gap" -lt 1300 ]
