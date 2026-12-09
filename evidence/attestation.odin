@@ -152,6 +152,11 @@ parse_quote :: proc(bytes: []u8) -> (quote: Quote, ok: bool) {
 	for b, i in bitmap {
 		quote.pcr_mask |= u32(b) << (8 * uint(i))
 	}
+	// A TPM has registers 0 to 23, and the rest of these checks know only
+	// those; a quote that claims to cover another is not one to use.
+	if quote.pcr_mask >> PCR_COUNT != 0 {
+		return {}, false
+	}
 	quote.pcr_digest = take_sized(&r)
 	return quote, r.ok && len(r.data) == 0
 }

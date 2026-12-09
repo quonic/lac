@@ -1795,6 +1795,21 @@ kept=$(grep -o '"nonce":"[0-9a-f]*"' "$work/concurrent.state" | sed 's/.*:"\(.*\
 check "twenty calls at once on one state lose nothing ($(echo "$kept" | grep -c .) of 20 kept)" \
 	eval '[ "$(echo "$handed_out" | grep -c .)" = 20 ] && [ "$handed_out" = "$kept" ]'
 
+# lac-verify writes its state into the state's directory and nowhere else:
+# a link where the new state is written is replaced, not written through,
+# and a state that is a link is refused.
+echo elsewhere >"$work/elsewhere"
+ln -s "$work/elsewhere" "$work/linked.state.tmp"
+check "a link left where the new state is written is not written through" \
+	eval '"$build/lac-verify" nonce --state "$work/linked.state" >/dev/null &&
+		[ "$(cat "$work/elsewhere")" = elsewhere ] && [ ! -L "$work/linked.state" ] &&
+		[ ! -e "$work/linked.state.tmp" ] && grep -q "\"nonces\":\[{" "$work/linked.state"'
+ln -s "$work/elsewhere" "$work/link.state"
+"$build/lac-verify" nonce --state "$work/link.state" >/dev/null 2>&1
+status=$?
+check "a state that is a link is refused (status $status)" \
+	eval '[ "$status" = 2 ] && [ "$(cat "$work/elsewhere")" = elsewhere ]'
+
 # --- lacd in its SELinux domain ---
 
 # The machine's policy with lac's module in it (make selinux-check), loaded

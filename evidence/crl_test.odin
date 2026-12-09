@@ -274,3 +274,60 @@ a_chain_matched_by_key_identifier_is_looked_up_as_verified :: proc(t: ^testing.T
 	testing.expect(t, check.verified)
 	testing.expect_value(t, check.revocation, "unknown")
 }
+
+// A DER element of `tag` holding `parts` one after another.
+@(private = "file")
+tlv :: proc(tag: u8, parts: ..[]u8) -> []u8 {
+	content := make([dynamic]u8, context.temp_allocator)
+	for part in parts {
+		append(&content, ..part)
+	}
+	out := make([dynamic]u8, context.temp_allocator)
+	append(&out, tag)
+	switch n := len(content); {
+	case n < 0x80:
+		append(&out, u8(n))
+	case n <= 0xff:
+		append(&out, 0x81, u8(n))
+	case:
+		append(&out, 0x82, u8(n >> 8), u8(n))
+	}
+	append(&out, ..content[:])
+	return out[:]
+}
+
+// A CRL revoking one serial number, given as the INTEGER's content. Its
+// signature is not a signature; parse_crl does not check it.
+@(private = "file")
+crl_revoking :: proc(serial: []u8) -> []u8 {
+	SEQUENCE :: 0x30
+	algorithm := tlv(SEQUENCE, tlv(0x06, {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b}), tlv(0x05))
+	issuer := tlv(SEQUENCE, tlv(0x31, tlv(SEQUENCE, tlv(0x06, {0x55, 0x04, 0x03}), tlv(0x0c, transmute([]u8)string("Root")))))
+	date := tlv(0x17, transmute([]u8)string("250601000000Z"))
+	entry := tlv(SEQUENCE, tlv(0x02, serial), date)
+	tbs := tlv(SEQUENCE, tlv(0x02, {0x01}), algorithm, issuer, date, tlv(SEQUENCE, entry))
+	return tlv(SEQUENCE, tbs, algorithm, tlv(0x03, {0x00, 0x00}))
+}
+
+// revocation_status compares serial numbers byte for byte, which is only
+// right because both are read as DER, where an INTEGER has one encoding: a
+// CRL that writes one with a needless leading zero is refused, not read as
+// a serial that matches nothing.
+@(test)
+a_crl_with_a_serial_not_in_its_shortest_form_is_refused :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	crl, ok := parse_crl(crl_revoking({0x30}))
+	testing.expect(t, ok)
+	testing.expect_value(t, len(crl.revoked), 1)
+	testing.expect(t, ok && slice.equal(crl.revoked[0], []u8{0x30}))
+	// A leading zero is needed before a byte with its top bit set.
+	_, ok = parse_crl(crl_revoking({0x00, 0x80}))
+	testing.expect(t, ok)
+
+	padded := crl_revoking({0x00, 0x30})
+	_, ok = parse_crl(padded)
+	testing.expect(t, !ok)
+	store: Trust_Store
+	testing.expect(t, !trust_store_add_crls(&store, padded))
+	testing.expect_value(t, len(store.crls), 0)
+}
