@@ -219,8 +219,8 @@ programs as a matter of routine.
 | `uptime_ns` | Time since lacd started, on its clock |
 | `interval_s` | How often lacd sends a heartbeat, in seconds (`--heartbeat`) |
 | `last_seq` | `seq` of the last event lacd printed, so events cut off the end show |
-| `dropped` | Events the kernel side could not queue, since lacd started |
-| `hooks_silent` | Hooks that did not notice lacd setting them off |
+| `dropped` | Events the kernel side could not queue, since lacd started; `null` if lacd could not read the count |
+| `hooks_silent` | Hooks that did not notice lacd setting them off, or whose count lacd could not read |
 | `links_lost` | Programs that are no longer attached the way lacd attached them |
 | `processes_checked`, `modules_checked` | False if lacd could not get the lists to compare |
 | `mismatches` | `mismatch` records printed so far |
