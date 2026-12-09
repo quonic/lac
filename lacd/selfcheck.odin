@@ -62,11 +62,11 @@ remember_link :: proc(d: ^Daemon, prog: ^Bpf_Program, link: ^Bpf_Link) {
 	append(&d.attached, Attached{bpf_program__name(prog), link, info.id, info.prog_id})
 }
 
-read_counter :: proc(d: ^Daemon, counter: Counter) -> u64 {
+// One of the kernel side's counters, and whether it could be read.
+read_counter :: proc(d: ^Daemon, counter: Counter) -> (value: u64, ok: bool) {
 	key := u32(counter)
-	value: u64
-	bpf_map_lookup_elem(d.counters_fd, &key, &value)
-	return value
+	ok = bpf_map_lookup_elem(d.counters_fd, &key, &value) == 0
+	return
 }
 
 // Does one harmless thing for each hook in CANARIES. Whether it succeeds
@@ -127,15 +127,18 @@ set_off_hooks :: proc(d: ^Daemon) {
 write_silent_hooks :: proc(d: ^Daemon, b: ^strings.Builder) {
 	canaries := CANARIES
 	before: [len(CANARIES)]u64
+	read_before: [len(CANARIES)]bool
 	for canary, i in canaries {
-		before[i] = read_counter(d, canary.counter)
+		before[i], read_before[i] = read_counter(d, canary.counter)
 	}
 	set_off_hooks(d)
 
+	// A hook counts as having noticed only if both counts could be read;
+	// one that cannot be told apart from a silent hook is listed as one.
 	strings.write_byte(b, '[')
 	first := true
 	for canary, i in canaries {
-		if read_counter(d, canary.counter) != before[i] {
+		if after, read_after := read_counter(d, canary.counter); read_before[i] && read_after && after != before[i] {
 			continue
 		}
 		if !first {
@@ -185,7 +188,13 @@ heartbeat :: proc(d: ^Daemon) {
 	} else {
 		strings.write_string(&b, "null")
 	}
-	fmt.sbprintf(&b, `,"dropped":%d,"hooks_checked":%d,"hooks_silent":`, read_counter(d, .Dropped), len(CANARIES))
+	// A count lacd could not read is null, never a zero it does not know.
+	if dropped, ok := read_counter(d, .Dropped); ok {
+		fmt.sbprintf(&b, `,"dropped":%d`, dropped)
+	} else {
+		strings.write_string(&b, `,"dropped":null`)
+	}
+	fmt.sbprintf(&b, `,"hooks_checked":%d,"hooks_silent":`, len(CANARIES))
 	write_silent_hooks(d, &b)
 	fmt.sbprintf(&b, `,"links_checked":%d,"links_lost":`, len(d.attached))
 	write_lost_links(d, &b)

@@ -391,12 +391,17 @@ open_listener :: proc(path: string) -> linux.Fd {
 	if errno != .NONE {
 		die_linux("create socket", errno)
 	}
-	if errno = linux.bind(fd, &addr); errno != .NONE {
+	// Any local process may register itself, so the socket is read-write
+	// for everyone. bind gives it that mode as it creates it, less the
+	// umask; changing the mode afterwards would go by the path, which
+	// someone who can write to the directory could by then have made a
+	// link to another file. The umask belongs to the whole process, but no
+	// other thread has started yet.
+	old_mask := linux.umask({.IXUSR, .IXGRP, .IXOTH})
+	errno = linux.bind(fd, &addr)
+	linux.umask(old_mask)
+	if errno != .NONE {
 		die_linux(fmt.tprintf("bind %s", path), errno)
-	}
-	// Any local process may register itself.
-	if errno = linux.chmod(cpath, {.IRUSR, .IWUSR, .IRGRP, .IWGRP, .IROTH, .IWOTH}); errno != .NONE {
-		die_linux(fmt.tprintf("chmod %s", path), errno)
 	}
 	if errno = linux.listen(fd, 16); errno != .NONE {
 		die_linux("listen", errno)
@@ -479,7 +484,12 @@ serve_client :: proc(d: ^Daemon, slot: int) {
 reply_to_client :: proc(d: ^Daemon, slot: int, reply: string) {
 	fd := d.clients[slot]
 	if reply != "" {
-		linux.send(fd, transmute([]u8)reply, {.DONTWAIT, .NOSIGNAL})
+		// A client that has already gone is nothing to remark on; any other
+		// failure would otherwise look to the client like a connection
+		// closed for no reason, and leave nothing in lacd's log.
+		if _, errno := linux.send(fd, transmute([]u8)reply, {.DONTWAIT, .NOSIGNAL}); errno != .NONE && errno != .EPIPE && errno != .ECONNRESET {
+			fmt.eprintfln("lacd: send a reply of %d bytes: %v", len(reply), errno)
+		}
 	}
 	linux.close(fd)
 	d.clients[slot] = -1
@@ -528,7 +538,9 @@ answer :: proc(d: ^Daemon, sock: linux.Fd, slot: int, request: string) -> string
 register_peer :: proc(d: ^Daemon, sock: linux.Fd, pidfd: c.int) -> string {
 	pidfd := pidfd
 	cred: Peer_Cred
-	peer_option(sock, SO_PEERCRED, &cred)
+	if peer_option(sock, SO_PEERCRED, &cred) != .NONE {
+		return "error cannot identify caller"
+	}
 
 	// Already registered, or started by a registered process?
 	record: Task_Record
