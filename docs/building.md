@@ -62,6 +62,7 @@ VM tests run, and the unit tests. The parts have targets of their own:
 | `make check` | The unit tests, and the check that the eBPF object cannot touch user memory |
 | `make fixtures` | The stand-in games and cheat of the VM tests |
 | `make dist` | A source tarball, `build/lac-<VERSION>.tar.gz` (see below) |
+| `make dist-bin` | A tarball of static programs, `build/lac-<VERSION>-<arch>.tar.gz` (see below) |
 
 lacd links libbpf statically, from the copy pinned in `third_party/libbpf`
 that `git submodule update --init` fetches. `make LIBBPF=system` links the
@@ -93,6 +94,60 @@ make build check LIBBPF=system
 
 The Fedora package is built that way; see `packaging/rpm/lac.spec` and
 [installing.md](installing.md#from-a-package).
+
+### A tarball of static programs
+
+```sh
+make selinux        # optional: puts the SELinux module in the tarball
+make dist-bin VERSION=0.1.0
+```
+
+makes `build/lac-0.1.0-x86_64.tar.gz`, for machines LAC is not packaged
+for ([installing.md](installing.md#from-a-binary-tarball)). It holds what
+`make install` installs below `PREFIX` (`/usr/local` by default, which the
+units name), with `lacd`, `lac-verify` and `lac-ek-fetch` linked statically
+in `build/static/` and stripped of debugging information, and `lac` as it
+always is; the licenses of everything linked into them, with
+`packaging/static-licenses.md` saying which is where; and the docs. lacd is
+linked with the pinned libbpf in `third_party/libbpf`, so `LIBBPF=system`
+does not work here.
+
+It needs the static libraries of libelf, zlib, zstd and the GNU C library.
+On Fedora, three of them are packages:
+
+```sh
+sudo dnf install zlib-ng-compat-static libzstd-static glibc-static
+```
+
+Fedora has no static libelf (`elfutils-libelf-devel-static` is gone), so
+build one from Fedora's own elfutils source, in a directory of its own
+(this needs `flex`, `bison` and `gettext-devel` as well):
+
+```sh
+mkdir ~/elfutils && cd ~/elfutils
+dnf download --source elfutils
+rpm2cpio elfutils-*.src.rpm | cpio -id
+tar xf elfutils-*.tar.bz2 && cd elfutils-0.*/
+./configure --disable-debuginfod --disable-libdebuginfod --without-bzlib --without-lzma
+make -C lib && make -C libelf libelf.a
+```
+
+and name the directory that holds `libelf.a` with `STATIC_LIBDIR`, back in
+LAC's tree:
+
+```sh
+make dist-bin VERSION=0.1.0 STATIC_LIBDIR=$HOME/elfutils/elfutils-0.197/libelf
+```
+
+The license texts of libelf, zstd and the C library are copied from the
+directories in `STATIC_LICENSEDIRS`, Fedora's `/usr/share/licenses/...` by
+default; elsewhere, name the directories that hold them. The tarball has
+been built so in a Fedora 44 container, with Odin `dev-2026-12`, and run on
+another Fedora 44 machine; other distributions are untried.
+
+Built twice from the same commit with the same tools, the tarball is the
+same, byte for byte: its files carry the time of the last commit, and no
+owner.
 
 ## Testing in a VM
 

@@ -34,6 +34,69 @@ sudo grubby --update-kernel=ALL --args="lsm=$(cat /sys/kernel/security/lsm),bpf"
 
 and to reboot.
 
+## From a binary tarball
+
+For a machine LAC is not packaged for, `lac-<version>-x86_64.tar.gz` holds
+the programs linked statically: they use no library of the machine's, and
+run on any x86_64 Linux that LAC supports. It holds what `make install`
+installs, laid out as below `/usr/local`:
+
+| Path | What it is |
+|---|---|
+| `bin/` | `lacd`, `lac`, `lac-verify` and `lac-ek-fetch` |
+| `include/lac_client.h`, `lib/liblac_client.a` | The client's header and static library |
+| `lib/systemd/system/` | `lacd.service`, `lac-ek-fetch.service` and `lac-ek-fetch.timer`, which name the programs in `/usr/local/bin` |
+| `share/selinux/packages/lac.pp` | The SELinux module, if it was built along with the tarball |
+| `share/licenses/lac/` | The licenses of LAC and of the libraries linked into the programs; its `README.md` says which is in which |
+| `share/doc/lac/` | The README and these docs |
+
+It unpacks into `/usr/local`, without its first directory:
+
+```sh
+sudo tar -C /usr/local --strip-components=1 --no-same-owner --no-overwrite-dir \
+    -xzf lac-0.1.0-x86_64.tar.gz
+sudo systemctl daemon-reload
+sudo systemctl enable --now lacd
+```
+
+`--no-overwrite-dir` leaves the directories that are already there as they
+are. The units name `/usr/local/bin`; for another place, build the tarball
+yourself with another `PREFIX` ([building.md](building.md#a-tarball-of-static-programs)).
+
+Nothing is done beyond unpacking the files:
+
+- Nothing updates it. A new release is unpacked over the old one the same
+  way, then `sudo systemctl restart lacd`. The libraries linked into the
+  programs (the GNU C library, libelf, zlib, zstd and libbpf) are those of
+  the machine that built the tarball, and their fixes reach the programs
+  only with a new tarball; so do new [EK roots](verifying.md#the-tpms-maker),
+  which are built into `lac-verify`.
+- Nothing checks for the BPF LSM: lacd stops at once with `the BPF LSM is
+  not active` where it is missing; see [above](#from-a-package) for the fix.
+- The SELinux module is not loaded. Where SELinux is used and the module is
+  wanted ([SELinux](#selinux)):
+
+  ```sh
+  sudo semodule -i /usr/local/share/selinux/packages/lac.pp
+  sudo restorecon -v /usr/local/bin/lacd
+  sudo systemctl restart lacd
+  ```
+
+- `lac-ek-fetch.timer` is not enabled, as with the other ways in
+  ([EK certificates for firmware TPMs](#ek-certificates-for-firmware-tpms)).
+
+To take it out again, stop the service, then remove the files the tarball
+holds and nothing else:
+
+```sh
+sudo systemctl disable --now lacd lac-ek-fetch.timer
+tar -tzf lac-0.1.0-x86_64.tar.gz | sed -n 's|^[^/]*/\(.*[^/]\)$|\1|p' |
+    (cd /usr/local && sudo xargs rm -f)
+sudo systemctl daemon-reload
+```
+
+and `sudo semodule -r lac` if the module was loaded.
+
 ## From the source
 
 ```sh

@@ -38,8 +38,16 @@ endif
 # depend on the kernel of the machine building it.
 VMLINUX_BTF ?= /sys/kernel/btf/vmlinux
 
-# The version "make dist" names the tarball with.
+# The version "make dist" and "make dist-bin" name the tarball with, and the
+# machine "make dist-bin" builds for.
 VERSION ?= $(shell git describe --tags --always 2>/dev/null || echo 0)
+ARCH    := $(shell uname -m)
+
+# Where "make install" takes lacd, lac, lac-verify and lac-ek-fetch from:
+# $(BUILD), or $(STATIC) for the statically linked ones of "make dist-bin".
+STATIC  := $(BUILD)/static
+PROGDIR ?= $(BUILD)
+PROGS   := $(PROGDIR)/lacd $(PROGDIR)/lac $(PROGDIR)/lac-verify $(PROGDIR)/lac-ek-fetch
 
 # Where "make install" puts things, below DESTDIR.
 PREFIX     ?= /usr/local
@@ -58,7 +66,7 @@ ifneq ($(shell command -v $(MINGW_CC) 2>/dev/null),)
 FIXTURES += $(BUILD)/wingame.exe
 endif
 
-.PHONY: all build fixtures check vm-test vm-test-service vm-test-selinux install uninstall selinux selinux-check dist clean
+.PHONY: all build fixtures check vm-test vm-test-service vm-test-selinux install uninstall selinux selinux-check dist dist-bin clean
 all: build $(BUILD)/lac-hwcheck fixtures check
 
 # What "make install" installs, and nothing else.
@@ -115,6 +123,40 @@ $(BUILD)/lac-ek-fetch: $(wildcard ekfetch/*.odin evidence/*.odin tpm/*.odin)
 	@mkdir -p $(BUILD)
 	$(ODIN) build ekfetch -out:$@ -o:speed -vet
 
+# The same programs linked statically, for "make dist-bin": with the bundled
+# libbpf, and libelf, zlib, zstd and the C library from their static
+# libraries, looked for first in STATIC_LIBDIR if it is set. lac already is.
+# libelf uses zstd, and Odin names zstd to the linker before libelf, so lacd
+# names it again after.
+ifneq ($(filter dist-bin $(STATIC)/%,$(MAKECMDGOALS)),)
+ifneq ($(LIBBPF),bundled)
+$(error make dist-bin links the bundled libbpf; leave LIBBPF unset)
+endif
+endif
+STATIC_LIBDIR ?=
+STATIC_LDFLAGS := -static$(if $(STATIC_LIBDIR), -L$(abspath $(STATIC_LIBDIR)))
+STATIC_FLAGS   := -reloc-mode:static -extra-linker-flags:"$(STATIC_LDFLAGS)"
+# The license texts of libelf, zstd and the C library, as the building
+# machine has them; these are Fedora's directories. zlib's, which Fedora
+# does not keep in a file, is in packaging/static-licenses.md.
+STATIC_LICENSEDIRS ?= /usr/share/licenses/elfutils-libelf /usr/share/licenses/libzstd /usr/share/licenses/glibc
+
+$(STATIC)/lacd: $(wildcard lacd/*.odin lacd/crosscheck/*.odin lacd/buildid/*.odin evidence/*.odin tpm/*.odin) $(BUILD)/lac.bpf.o $(LIBBPF_DEP)
+	@mkdir -p $(STATIC)
+	$(ODIN) build lacd -out:$@ -o:speed -vet -reloc-mode:static -extra-linker-flags:"$(STATIC_LDFLAGS) -lzstd"
+
+$(STATIC)/lac: $(BUILD)/lac
+	@mkdir -p $(STATIC)
+	cp $< $@
+
+$(STATIC)/lac-verify: $(wildcard verify/*.odin evidence/*.odin ekroots/*)
+	@mkdir -p $(STATIC)
+	$(ODIN) build verify -out:$@ -o:speed -vet $(STATIC_FLAGS)
+
+$(STATIC)/lac-ek-fetch: $(wildcard ekfetch/*.odin evidence/*.odin tpm/*.odin)
+	@mkdir -p $(STATIC)
+	$(ODIN) build ekfetch -out:$@ -o:speed -vet $(STATIC_FLAGS)
+
 # Tries the TPM checks on a real machine; see hwcheck/main.odin. Not
 # installed: it is copied to the machine to be tried along with the rest.
 $(BUILD)/lac-hwcheck: $(wildcard hwcheck/*.odin evidence/*.odin tpm/*.odin ekroots/*)
@@ -168,6 +210,34 @@ dist: $(BUILD)/vmlinux.h
 		--mtime=@$$(git log -1 --format=%ct) -czf $(BUILD)/lac-$(VERSION).tar.gz lac-$(VERSION)
 	@echo $(BUILD)/lac-$(VERSION).tar.gz
 
+# A tarball of static programs, for machines LAC is not packaged for: what
+# "make install" installs below PREFIX, with the programs linked statically
+# and without debugging information, the licenses of what is linked into
+# them, and the docs. It unpacks into
+# PREFIX with its first directory stripped; see docs/installing.md.
+DIST_BIN := lac-$(VERSION)-$(ARCH)
+DIST_BIN_DIR := $(BUILD)/dist-bin/$(DIST_BIN)
+dist-bin: $(STATIC)/lacd $(STATIC)/lac $(STATIC)/lac-verify $(STATIC)/lac-ek-fetch $(BUILD)/liblac_client.a
+	rm -rf $(BUILD)/dist-bin
+	$(MAKE) install PROGDIR=$(STATIC) DESTDIR=$(abspath $(BUILD))/dist-bin/stage
+	mkdir -p $(DIST_BIN_DIR)
+	cp -a $(BUILD)/dist-bin/stage$(PREFIX)/. $(DIST_BIN_DIR)
+	strip --strip-debug $(DIST_BIN_DIR)/bin/*
+	install -D -m 0644 LICENSE $(DIST_BIN_DIR)/share/licenses/lac/LICENSE
+	install -D -m 0644 bpf/LICENSE $(DIST_BIN_DIR)/share/licenses/lac/bpf/LICENSE
+	install -D -m 0644 client/LICENSE $(DIST_BIN_DIR)/share/licenses/lac/client/LICENSE
+	install -D -m 0644 -t $(DIST_BIN_DIR)/share/licenses/lac/libbpf third_party/libbpf/LICENSE*
+	install -D -m 0644 $$($(ODIN) root)/LICENSE $(DIST_BIN_DIR)/share/licenses/lac/odin/LICENSE
+	install -D -m 0644 packaging/static-licenses.md $(DIST_BIN_DIR)/share/licenses/lac/README.md
+	for d in $(STATIC_LICENSEDIRS); do \
+		install -D -m 0644 -t $(DIST_BIN_DIR)/share/licenses/lac/$$(basename $$d) $$d/* || exit 1; \
+	done
+	install -D -m 0644 -t $(DIST_BIN_DIR)/share/doc/lac README.md
+	install -D -m 0644 -t $(DIST_BIN_DIR)/share/doc/lac/docs docs/*.md
+	tar -C $(BUILD)/dist-bin --sort=name --owner=0 --group=0 --numeric-owner \
+		--mtime=@$$(git log -1 --format=%ct) -czf $(BUILD)/$(DIST_BIN).tar.gz $(DIST_BIN)
+	@echo $(BUILD)/$(DIST_BIN).tar.gz
+
 # Boots a throwaway VM and runs the end-to-end tests inside it as root.
 vm-test: all
 	if command -v semodule_link >/dev/null && [ -e /etc/selinux/config ]; then \
@@ -201,10 +271,10 @@ $(BUILD)/liblac_client.a: client/lac_client.c client/lac_client.h
 	$(AR) rcs $@ $(BUILD)/lac_client.o
 
 # The unit names lacd by where it is installed, so it is made anew each time.
-install: $(BUILD)/lacd $(BUILD)/lac $(BUILD)/lac-verify $(BUILD)/lac-ek-fetch $(BUILD)/liblac_client.a
+install: $(PROGS) $(BUILD)/liblac_client.a
 	sed 's|@BINDIR@|$(BINDIR)|g' packaging/lacd.service.in > $(BUILD)/lacd.service
 	sed 's|@BINDIR@|$(BINDIR)|g' packaging/lac-ek-fetch.service.in > $(BUILD)/lac-ek-fetch.service
-	install -D -m 0755 -t $(DESTDIR)$(BINDIR) $(BUILD)/lacd $(BUILD)/lac $(BUILD)/lac-verify $(BUILD)/lac-ek-fetch
+	install -D -m 0755 -t $(DESTDIR)$(BINDIR) $(PROGS)
 	install -D -m 0644 -t $(DESTDIR)$(INCLUDEDIR) client/lac_client.h
 	install -D -m 0644 -t $(DESTDIR)$(LIBDIR) $(BUILD)/liblac_client.a
 	install -D -m 0644 -t $(DESTDIR)$(UNITDIR) $(BUILD)/lacd.service $(BUILD)/lac-ek-fetch.service packaging/lac-ek-fetch.timer
