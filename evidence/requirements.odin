@@ -126,3 +126,121 @@ iommu_confines_devices :: proc(value: json.Value) -> bool {
 	}
 	return translating
 }
+
+// What a receiver can require of a valid attestation: registers it must
+// cover, and registers the event log must explain. A valid attestation may
+// cover any of the TPM's registers, even none: lacd quotes every register
+// the TPM has, but the TPM signs whatever selection it is asked for, and
+// root on the machine can ask it with lacd's key. Without these, the
+// receiver reads `pcrs` itself.
+Attestation_Requirement :: enum {
+	// The quote covers each of the registers.
+	Pcrs,
+	// The event log replays each of them to its quoted value (and so the
+	// quote covers it). Needs an event log.
+	Replayed,
+}
+Attestation_Requirements :: bit_set[Attestation_Requirement]
+
+ATTESTATION_REQUIREMENT_NAMES := [Attestation_Requirement]string {
+	.Pcrs     = "pcrs",
+	.Replayed = "replayed",
+}
+
+// The registers a requirement named without a list covers: those the
+// firmware and boot loader measure into before the kernel runs.
+DEFAULT_REQUIRED_REGISTERS :: 0xff
+
+// Which registers each requirement names, one bit each; zero for one not
+// required.
+Attestation_Required :: [Attestation_Requirement]u32
+
+// Reads a comma-separated list of requirements, each a name, or a name, "="
+// and the registers: numbers and ranges ("0-7"), separated by commas as
+// well. A number or range belongs to the requirement before it, so
+// "pcrs=0-7,14,replayed=4" asks for registers 0 to 7 and 14 to be covered
+// and register 4 replayed. A name without "=" stands for registers 0 to 7.
+parse_attestation_requirements :: proc(text: string) -> (required: Attestation_Required, ok: bool) {
+	current: Maybe(Attestation_Requirement)
+	for item in strings.split(text, ",", context.temp_allocator) {
+		name, has_list, registers := strings.partition(item, "=")
+		found := false
+		for requirement in Attestation_Requirement {
+			if name == ATTESTATION_REQUIREMENT_NAMES[requirement] {
+				found = true
+				current = nil
+				if has_list == "" {
+					required[requirement] |= DEFAULT_REQUIRED_REGISTERS
+				} else {
+					current = requirement
+				}
+			}
+		}
+		if !found {
+			// A number or range, of the requirement before it.
+			registers = item
+		} else if has_list == "" {
+			continue
+		}
+		requirement, listing := current.?
+		mask, read := parse_register_range(registers)
+		if !listing || !read {
+			return {}, false
+		}
+		required[requirement] |= mask
+	}
+	return required, true
+}
+
+// "n" or "n-m", registers 0 to 23.
+@(private = "file")
+parse_register_range :: proc(text: string) -> (mask: u32, ok: bool) {
+	first_text, dash, last_text := strings.partition(text, "-")
+	first, last: int
+	if first, ok = parse_register(first_text); !ok {
+		return
+	}
+	last = first
+	if dash != "" {
+		if last, ok = parse_register(last_text); !ok || last < first {
+			return 0, false
+		}
+	}
+	for register in first ..= last {
+		mask |= 1 << uint(register)
+	}
+	return mask, true
+}
+
+@(private = "file")
+parse_register :: proc(text: string) -> (register: int, ok: bool) {
+	if len(text) == 0 || len(text) > 2 {
+		return
+	}
+	for ch in transmute([]u8)text {
+		if ch < '0' || ch > '9' {
+			return 0, false
+		}
+		register = register * 10 + int(ch - '0')
+	}
+	return register, register < PCR_COUNT
+}
+
+// The requirements a valid attestation leaves unmet: `pcr_mask` is the
+// registers its quote covers, `replayed` those the event log replayed to
+// their quoted values (Boot.replayed; zero without a log, or with one that
+// could not be read).
+unmet_attestation_requirements :: proc(
+	pcr_mask, replayed: u32,
+	required: Attestation_Required,
+) -> (
+	unmet: Attestation_Requirements,
+) {
+	if required[.Pcrs] & ~pcr_mask != 0 {
+		unmet += {.Pcrs}
+	}
+	if required[.Replayed] & ~replayed != 0 {
+		unmet += {.Replayed}
+	}
+	return
+}

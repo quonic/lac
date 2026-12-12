@@ -101,6 +101,9 @@ reading of the records, for receivers that want it: some machines put a
 device in passthrough on their own, often an integrated graphics chip, and a
 receiver that accepts that reads the `iommu` object itself.
 
+An attestation takes requirements of its own, about the registers it
+covers; see [requiring registers](#requiring-registers).
+
 ## Attestation
 
 A valid report does not say who holds the key. For that, the receiver can
@@ -134,6 +137,15 @@ nothing else could have asked, and judging that from the register values is
 the receiver's job, as is deciding which states it accepts. lac-verify checks
 the signatures and that everything matches; it does not judge.
 
+Nor does lac-verify judge which registers the quote covers. A valid
+attestation may cover any subset of the registers, even none, and `pcrs`
+then holds only those. lacd quotes every register the TPM has, but the TPM
+signs whatever selection it is asked for, and root on the machine can ask it
+with lacd's key. A quote over register 23 alone, or over nothing, is as
+valid as lacd's. A receiver that relies on some registers checks that they
+are in `pcrs`, or has lac-verify check it ([below](#requiring-registers)).
+`"valid":true` alone does not say that the boot was attested.
+
 The attestation also carries the kernel command line as the machine says
 it is (`/proc/cmdline`), which nothing vouches for, and how large each event
 log was when the quote was made; see [the event log](#the-event-log) for
@@ -144,6 +156,42 @@ lacd asks the TPM at most once a second. The attestation record is version 6
 logs either, 3 no command line either, and 2 no checkpoint either);
 lac-verify takes only that version and answers others with `unsupported
 version`.
+
+### Requiring registers
+
+A receiver can name registers the attestation must cover, and registers the
+[event log](#the-event-log) must explain:
+
+```sh
+lac-verify attest --nonce <nonce> --key <key> ... --require pcrs=0-7,14 < attestation
+lac-verify attest --nonce <nonce> --key <key> ... --event-log <pieces> --require replayed=0-7 < attestation
+```
+
+| Requirement | Met when |
+|---|---|
+| `pcrs` | The quote covers each of the registers. |
+| `replayed` | The event log replays each of them to its quoted value (it is in `boot`'s `replayed`), so the quote covers it too. Needs `--event-log`. |
+
+The registers are numbers from 0 to 23 and ranges (`0-7`), separated by
+commas; a number or range belongs to the requirement before it, so
+`--require pcrs=0-7,14,replayed=4` asks for registers 0 to 7 and 14 to be
+covered and register 4 replayed. A requirement named without `=` stands for
+registers 0 to 7, which the firmware and the boot loader measure into before
+the kernel runs: `--require pcrs,replayed`. The report requirements
+(`iommu`, `heartbeat`) are not taken here, nor these for a report.
+
+As for reports, the verdict then lists the requirements this attestation
+leaves unmet, and the exit status is 3 if there are any. The attestation is
+still valid, and with [`--state`](#keeping-state) it is kept as usual.
+
+```json
+{"valid":true,"session":3,"last":80,…,"boot":{…,"replayed":[0,1,2,3,4,5,6,7,8,9,14],…},"unmet":["replayed"]}
+```
+
+A log that cannot be read replays nothing, so it leaves `replayed` unmet,
+as does a register no log touches. These say only that the registers are
+there, or that the log explains them; which values are acceptable is still
+the receiver's to judge.
 
 ### The checkpoint
 
@@ -520,8 +568,8 @@ With a state:
   adds `"activated"`, whether this TPM key has answered a challenge made with
   this state, and, after the first, `"previous"`: the `reset_count`,
   `restart_count` and EK `certificate` and `verified` of the attestation
-  before. `--event-log`, `--ek-roots`, `--ek-roots-add`, `--ek-cert` and
-  `--crl` are taken as without a state.
+  before. `--event-log`, `--ek-roots`, `--ek-roots-add`, `--ek-cert`,
+  `--ek-chain`, `--crl` and `--require` are taken as without a state.
 - The attestation's verdict also says what became of its checkpoint, as
   `"checkpoint"`. `"agreed"`: it is of the last record the state has, and
   its chain value is the one the reports gave; if it is not, the

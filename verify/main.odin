@@ -12,7 +12,7 @@ package main
 //                     [--checkpoint L:C] [--require R,...] < report
 //   lac-verify attest --nonce N --key K [--ak A] [--event-log F]
 //                     [--ek-roots D] [--ek-roots-add D] [--ek-cert C]
-//                     [--ek-chain L] [--crl L] < attestation
+//                     [--ek-chain L] [--crl L] [--require R,...] < attestation
 //   lac-verify challenge --ak A --ek E
 //   lac-verify activation --answer S < reply
 //   lac-verify ek-url --ek E
@@ -25,7 +25,7 @@ package main
 //   lac-verify report --state F [--require R,...] < report
 //   lac-verify attest --state F [--event-log F] [--ek-roots D]
 //                     [--ek-roots-add D] [--ek-cert C] [--ek-chain L]
-//                     [--crl L] < attestation
+//                     [--crl L] [--require R,...] < attestation
 //   lac-verify challenge --state F
 //   lac-verify activation --state F < reply
 //
@@ -58,6 +58,12 @@ package main
 // then also lists, as "unmet", the ones this report shows unmet, and if
 // there are any the exit status is 3. The report is still valid, and its key and chain are still the ones to
 // pass next time.
+//
+// For "attest", --require names registers the quote must cover ("pcrs")
+// or the event log must replay ("replayed", which needs --event-log); see
+// evidence.parse_attestation_requirements. A valid attestation may cover
+// any registers, even none; without --require, lac-verify does not look.
+// "unmet" and the exit status 3 are as for reports.
 //
 // --event-log names a file holding the pieces of the event logs that "lac
 // eventlog" or lac_event_log() gave: the firmware's, and systemd's and
@@ -187,16 +193,22 @@ main :: proc() {
 		expected.key, has_key = take_option(&options, "key")
 		expected.ak, _ = take_option(&options, "ak")
 		sources := take_sources(&options)
+		required, has_require := take_attestation_requirements(&options, sources)
 		if !has_key || len(options) != 0 {
 			usage()
 		}
 		result := evidence.verify_attestation(string(input), expected)
 		boot: Maybe(evidence.Boot)
 		ek: evidence.Ek_Check
+		unmet: evidence.Attestation_Requirements
 		if result.valid {
 			boot, ek = check_boot_and_ek(result, sources)
+			unmet = attestation_unmet(result, boot, required)
 		}
-		valid = print_attestation(result, boot, ek)
+		valid = print_attestation(result, boot, ek, unmet = unmet if has_require else nil)
+		if valid && unmet != {} {
+			os.exit(3)
+		}
 	}
 	os.exit(0 if valid else 1)
 }
@@ -219,6 +231,43 @@ take_requirements :: proc(options: ^map[string]string) -> (required: evidence.Re
 		}
 	}
 	return
+}
+
+// --require for an attestation. "replayed" needs the event log.
+take_attestation_requirements :: proc(
+	options: ^map[string]string,
+	sources: Sources,
+) -> (
+	required: evidence.Attestation_Required,
+	given: bool,
+) {
+	text: string
+	if text, given = take_option(options, "require"); !given {
+		return
+	}
+	ok: bool
+	if required, ok = evidence.parse_attestation_requirements(text); !ok {
+		usage()
+	}
+	if required[.Replayed] != 0 && !sources.has_log {
+		fmt.eprintln("lac-verify: --require replayed needs --event-log")
+		os.exit(2)
+	}
+	return
+}
+
+// The requirements a valid attestation leaves unmet, given what its event
+// log said.
+attestation_unmet :: proc(
+	result: evidence.Attestation,
+	boot: Maybe(evidence.Boot),
+	required: evidence.Attestation_Required,
+) -> evidence.Attestation_Requirements {
+	replayed: u32
+	if boot, given := boot.?; given {
+		replayed = boot.replayed
+	}
+	return evidence.unmet_attestation_requirements(result.pcr_mask, replayed, required)
 }
 
 // --checkpoint <last>:<chain>, from an attestation's verdict.
@@ -435,12 +484,14 @@ print_ek_urls :: proc(options: ^map[string]string) -> ! {
 	os.exit(0)
 }
 
-// `boot` is nil if no event log was given. `facts` is added to the verdict.
+// `boot` is nil if no event log was given. `facts` is added to the verdict
+// before "unmet"; `unmet` is nil if nothing was required.
 print_attestation :: proc(
 	result: evidence.Attestation,
 	boot: Maybe(evidence.Boot),
 	ek: evidence.Ek_Check,
 	facts := "",
+	unmet: Maybe(evidence.Attestation_Requirements) = nil,
 ) -> bool {
 	if !result.valid {
 		fmt.printfln(`{{"valid":false,"problem":"%s"}}`, result.problem)
@@ -468,6 +519,15 @@ print_attestation :: proc(
 		evidence.write_boot(&b, boot)
 	}
 	strings.write_string(&b, facts)
+	if unmet, required := unmet.?; required {
+		strings.write_string(&b, `,"unmet":[`)
+		count := 0
+		for requirement in unmet {
+			fmt.sbprintf(&b, `%s"%s"`, "," if count > 0 else "", evidence.ATTESTATION_REQUIREMENT_NAMES[requirement])
+			count += 1
+		}
+		strings.write_byte(&b, ']')
+	}
 	strings.write_byte(&b, '}')
 	fmt.println(strings.to_string(b))
 	return true
@@ -547,10 +607,12 @@ usage :: proc() -> ! {
 	fmt.eprintln("       lac-verify report --state <file> [--require iommu,heartbeat] < report")
 	fmt.eprintln("       lac-verify attest --nonce <nonce> --key <key> [--ak <tpm key>] [--event-log <file>]")
 	fmt.eprintln("                         [--ek-roots <directory>] [--ek-roots-add <directory>] [--ek-cert <file>]")
-	fmt.eprintln("                         [--ek-chain <file or directory>] [--crl <file or directory>] < attestation")
+	fmt.eprintln("                         [--ek-chain <file or directory>] [--crl <file or directory>]")
+	fmt.eprintln("                         [--require pcrs[=<registers>],replayed[=<registers>]] < attestation")
 	fmt.eprintln("       lac-verify attest --state <file> [--event-log <file>] [--ek-roots <directory>]")
 	fmt.eprintln("                         [--ek-roots-add <directory>] [--ek-cert <file>]")
-	fmt.eprintln("                         [--ek-chain <file or directory>] [--crl <file or directory>] < attestation")
+	fmt.eprintln("                         [--ek-chain <file or directory>] [--crl <file or directory>]")
+	fmt.eprintln("                         [--require pcrs[=<registers>],replayed[=<registers>]] < attestation")
 	fmt.eprintln("       lac-verify challenge --ak <tpm key> --ek <endorsement key>")
 	fmt.eprintln("       lac-verify challenge --state <file>")
 	fmt.eprintln("       lac-verify activation --answer <answer> < reply")

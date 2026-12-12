@@ -82,6 +82,7 @@ report_with_state :: proc(path: string, options: ^map[string]string) -> ! {
 attest_with_state :: proc(path: string, options: ^map[string]string) -> ! {
 	nonce, _ := take_option(options, "nonce")
 	sources := take_sources(options)
+	required, has_require := take_attestation_requirements(options, sources)
 	locked := lock_state(path)
 	agrees(options, "key", locked.state.key)
 	if locked.state.ak != "" {
@@ -97,12 +98,13 @@ attest_with_state :: proc(path: string, options: ^map[string]string) -> ! {
 		os.exit(1)
 	}
 	boot, ek := check_boot_and_ek(result, sources)
+	unmet := attestation_unmet(result, boot, required)
 	evidence.state_record_ek(&locked.state, ek)
 	save_state(&locked)
 	facts := strings.builder_make()
 	evidence.write_attestation_facts(&facts, result)
-	print_attestation(result, boot, ek, strings.to_string(facts))
-	os.exit(0)
+	print_attestation(result, boot, ek, strings.to_string(facts), unmet if has_require else nil)
+	os.exit(3 if unmet != {} else 0)
 }
 
 @(private = "file")

@@ -736,6 +736,18 @@ if [ -e /dev/tpmrm0 ]; then
 		attested --nonce "$nonce" --key "$key" <"$work/attestation"
 	ak=$(verdict ak)
 
+	# --- What the receiver can require of an attestation ---
+	# lacd quotes every register the TPM has; swtpm has 24.
+	check "an attestation meets --require pcrs=0-23, and its verdict says so" \
+		eval 'attested --nonce "$nonce" --key "$key" --require pcrs=0-23 <"$work/attestation" &&
+			grep -q "^{\"valid\":true,.*\"unmet\":\[\]}$" "$work/verdict"'
+	check "--require replayed needs --event-log" \
+		eval '"$build/lac-verify" attest --nonce "$nonce" --key "$key" --require replayed <"$work/attestation" >/dev/null 2>&1
+			[ $? -eq 2 ]'
+	check "a report's requirement is not an attestation's" \
+		eval '"$build/lac-verify" attest --nonce "$nonce" --key "$key" --require iommu <"$work/attestation" >/dev/null 2>&1
+			[ $? -eq 2 ]'
+
 	# The same, checked without any of lac's code: the TPM's signature
 	# with openssl, and the register values against the kernel's.
 	{
@@ -1007,6 +1019,14 @@ if [ -e /dev/tpmrm0 ]; then
 		unexplained=$(sed -n 's/.*"unexplained":\[\([0-9,]*\)\].*/\1/p' "$work/verdict")
 		check "and none of them is unexplained (unexplained: $unexplained)" \
 			eval '! echo ",$unexplained," | grep -q ",[0-7],"'
+		check "the firmware's registers meet --require replayed" \
+			eval 'attested --nonce "$nonce" --key "$key" --event-log "$work/eventlog" --require pcrs,replayed <"$work/attestation" &&
+				grep -q "\"unmet\":\[\]}$" "$work/verdict"'
+		# Register 23 is quoted, but no log touches it.
+		attested --nonce "$nonce" --key "$key" --event-log "$work/eventlog" --require pcrs,replayed=0-7,23 <"$work/attestation"
+		status=$?
+		check "a register no log replays does not, with exit status 3 ($status), and the attestation stays valid" \
+			eval '[ $status -eq 3 ] && grep -q "^{\"valid\":true,.*\"unmet\":\[\"replayed\"\]}$" "$work/verdict"'
 		# One hex digit of the log changed in transit.
 		line=$(head -n 1 "$work/eventlog")
 		data=${line#*'"data":"'}
@@ -1842,8 +1862,9 @@ if [ -e /dev/tpmrm0 ]; then
 	sleep 1.1
 	request && ask attest "$snonce" "$work/state.attestation" || not_ok "fixture: attest ($asked)"
 	check "and the next attestation says that its TPM key answered a challenge" \
-		eval 'stateful attest <"$work/state.attestation" &&
+		eval 'stateful attest --require pcrs=0-23 <"$work/state.attestation" &&
 			grep -q "\"activated\":true,\"previous\":{\"reset_count\":" "$work/verdict"'
+	check "with --state, --require is taken as without" grep -q '"checkpoint":"[a-z]*","unmet":\[\]}$' "$work/verdict"
 fi
 kill "$REPORTER_PID" "$lacd" 2>/dev/null
 wait "$lacd" 2>/dev/null
