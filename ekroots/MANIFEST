@@ -2,6 +2,7 @@
 # TrustedTpm.cab of 17-November-2026, SHA-256 df1693d826ba89967f3cbf96d6b3fdcf6ff25c2f802032355b636bb93fa4a96b
 # Its signature: checked with osslsigncode against tools/microsoft-root-ca-2011.pem
 # <SHA-256 of the certificate> <file> <maker> <source> <subject>
+9642d2658d94f7f4357f43945b3a4eecc6933e809cd87705835d9c3738935bdf intermediates AMD https://ftpm.amd.com/pki/aia/CC5AB663EE845CA9654A582121F50381 CN=PRG-RN,O=Advanced Micro Devices,ST=CA,L=Santa Clara,C=US,OU=Engineering
 08dd2c92fa16bce65cfd1984b6a5391ae81ce266625dafd71b6655bcee001686 intermediates AMD TrustedTpm.cab:AMD/IntermediateCA/AMD Pluton Per-Product Factory NON-FIPS-EKICA DFID00B70F00.crt CN=AMD Pluton Per-Product Factory NON-FIPS EK ICA DFID00B70F00,OU=IT,O=Advanced Micro Devices Inc.,L=Santa Clara,ST=California,C=US
 12cf04c979d8e89ac9839db1217796304376746efc8d518d83b73838e4bb5c6f intermediates AMD TrustedTpm.cab:AMD/IntermediateCA/AMD fTPM EK MDS-02 CA R2.cer CN=AMD fTPM EK MDS-02 CA R2,O=Advanced Micro Devices\, Inc.,ST=CA,L=Santa Clara,C=US
 1aa792f211d3499a9280bc6dba4db144559d7b24fad5cf4a7e32363e8a9048b6 intermediates AMD TrustedTpm.cab:AMD/IntermediateCA/AMD Pluton Per-Product Factory NON-FIPS-EKICA DFID00B20F00.crt CN=AMD Pluton Per-Product Factory NON-FIPS EK ICA DFID00B20F00,OU=IT,O=Advanced Micro Devices Inc.,L=Santa Clara,ST=California,C=US

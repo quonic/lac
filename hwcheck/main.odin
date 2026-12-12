@@ -6,7 +6,8 @@ package main
 // QEMU boots with; this is for a real machine, where TPMs and firmware differ
 // in what they do.
 //
-//   lac-hwcheck [--save <directory>] [--ek-roots <directory>] [--ek-cert <file>]
+//   lac-hwcheck [--save <directory>] [--ek-roots <directory>]
+//               [--ek-roots-add <directory>] [--ek-cert <file>]
 //               [--endorsement-auth <file>]
 //
 // It loads no eBPF and needs no lacd, so it does nothing a machine you care
@@ -22,8 +23,9 @@ package main
 // fail. Exit status 0 means every check passed.
 //
 // --ek-roots checks the EK certificate against the certificates in a
-// directory instead of the makers' ones built in, as lac-verify's option of
-// the same name does.
+// directory instead of the makers' ones built in, and --ek-roots-add against
+// them as well as the built-in ones, as lac-verify's options of the same
+// names do: for an authority the built-in ones do not have yet.
 //
 // --ek-cert names a file with the EK certificate, DER or PEM, for a TPM that
 // does not hold its own: firmware TPMs, whose makers hand the certificate out
@@ -57,6 +59,7 @@ PCR_SYSFS :: "/sys/class/tpm/tpm0/pcr-sha256/"
 failed := false
 saved: map[string]string
 roots_directory := ""
+added_roots_directory := ""
 certificate_file := ""
 endorsement_auth_file := ""
 
@@ -92,12 +95,15 @@ main :: proc() {
 			save_to = args[1]
 		case len(args) >= 2 && args[0] == "--ek-roots":
 			roots_directory = args[1]
+		case len(args) >= 2 && args[0] == "--ek-roots-add":
+			added_roots_directory = args[1]
 		case len(args) >= 2 && args[0] == "--ek-cert":
 			certificate_file = args[1]
 		case len(args) >= 2 && args[0] == "--endorsement-auth":
 			endorsement_auth_file = args[1]
 		case:
-			fmt.eprintln("usage: lac-hwcheck [--save <directory>] [--ek-roots <directory>] [--ek-cert <file>]")
+			fmt.eprintln("usage: lac-hwcheck [--save <directory>] [--ek-roots <directory>]")
+			fmt.eprintln("                   [--ek-roots-add <directory>] [--ek-cert <file>]")
 			fmt.eprintln("                   [--endorsement-auth <file>]")
 			os.exit(2)
 		}
@@ -327,6 +333,13 @@ check_endorsement :: proc(t: ^tpm.Tpm, result: evidence.Attestation) {
 			not_ok(problem)
 			return
 		}
+	}
+	if added_roots_directory != "" {
+		if problem := ekroots.add_directory(&store, added_roots_directory); problem != "" {
+			not_ok(problem)
+			return
+		}
+		note("EK authorities added from: %s", added_roots_directory)
 	}
 	ek := evidence.check_ek(result.ek, result.ek_chain, extra, &store)
 	if roots_directory == "" {
