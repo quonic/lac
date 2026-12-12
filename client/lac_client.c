@@ -40,6 +40,7 @@ static const struct {
 } errors[] = {
 	{ "not registered", EPERM },
 	{ "too many sessions", EUSERS },
+	{ "too many sessions for this user", EDQUOT },
 	{ "bad request", EINVAL },
 	{ "no such record", EINVAL },
 	{ "busy", EBUSY },

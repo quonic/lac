@@ -1591,17 +1591,71 @@ else
 	echo "skipped - Steam as a Flatpak (bwrap is not installed)"
 fi
 
-# Any local process may register, so lacd bounds how many sessions it keeps.
-crowd=()
-for i in $(seq 40); do
-	sleep 1 | "$build/reporter" "$socket" >"$work/crowd.$i" 2>&1 &
-	crowd+=("$!")
+# Any local process may register, so lacd bounds how many sessions it keeps,
+# and how many of them one user may have. The users here have nothing but a
+# uid, and reach the socket and the programs through a directory of their own.
+quota=$(mktemp -d)
+cp "$build/reporter" "$build/lac" "$quota/"
+chmod 755 "$quota" "$(dirname "$socket")"
+mkfifo "$work/hold"
+exec {hold}<>"$work/hold"
+as_user() { # as_user <uid> <command...>
+	local uid=$1
+	shift
+	setpriv --reuid "$uid" --regid "$uid" --clear-groups "$@"
+}
+held=()
+hold_sessions() { # hold_sessions <uid> <how many>: registers and stays
+	local i
+	for i in $(seq "$2"); do
+		as_user "$1" "$quota/reporter" "$socket" <"$work/hold" >"$work/held.$1.$i" 2>&1 &
+		held+=("$!")
+	done
+}
+held_by() { cat "$work/held.$1".* 2>/dev/null | grep -c -- "$2"; } # held_by <uid> <pattern>
+held_answered() { # held_answered <uid>...: waits until every one of them has registered or not
+	local uid answered want
+	for _ in $(seq 40); do
+		answered=0 want=0
+		for uid in "$@"; do
+			answered=$((answered + $(held_by "$uid" '^session=\|lac_register:')))
+			want=$((want + $(ls "$work/held.$uid".* | wc -l)))
+		done
+		[ "$answered" -eq "$want" ] && return 0
+		sleep 0.1
+	done
+	return 1
+}
+# One user tries to take every session.
+hold_sessions 60001 40
+held_answered 60001 || not_ok "fixture: 40 registrations of one user"
+check "a user may have 8 sessions ($(held_by 60001 '^session=') registered, $(held_by 60001 'EDQUOT') refused as over quota)" \
+	[ "$(held_by 60001 '^session=')" -eq 8 -a "$(held_by 60001 'lac_register: EDQUOT')" -eq 32 ]
+as_user 60001 "$quota/reporter" "$socket" </dev/null >/dev/null 2>"$work/ninth.err"
+check "and not one more ($(cat "$work/ninth.err"))" \
+	grep -qx "reporter: lac_register: EDQUOT" "$work/ninth.err"
+as_user 60001 "$quota/lac" run -- sh -c 'exit 7' 2>"$work/ninth-run.err"
+check "lac run says so and starts the command all the same" \
+	[ $? -eq 7 -a "$(cat "$work/ninth-run.err")" = "lac: not registered: too many sessions for this user; starting sh all the same" ]
+as_user 60001 "$quota/lac" run --require -- sh -c 'exit 7' 2>"$work/ninth-require.err"
+check "and with --require does not start it" \
+	[ $? -eq 125 -a "$(cat "$work/ninth-require.err")" = "lac: not registered: too many sessions for this user" ]
+as_user 60002 "$quota/reporter" "$socket" </dev/null >"$work/other.out" 2>"$work/other.err"
+check "another user still registers after one tried to take every session ($(cat "$work/other.err"))" \
+	grep -q '^session=[0-9]* ' "$work/other.out"
+# Four more users want 32 more, which is more than lacd has left.
+for uid in 60003 60004 60005 60006; do
+	hold_sessions "$uid" 8
 done
-wait "${crowd[@]}"
-admitted=$(cat "$work"/crowd.* | grep -c '^session=')
-refused=$(cat "$work"/crowd.* | grep -c 'Too many users')
+held_answered 60003 60004 60005 60006 || not_ok "fixture: 32 registrations of four users"
+admitted=$(cat "$work"/held.6000[3-6].* | grep -c '^session=')
+refused=$(cat "$work"/held.6000[3-6].* | grep -c 'lac_register: EUSERS')
 check "the number of sessions is bounded ($admitted admitted, $refused refused)" \
-	[ "$admitted" -gt 0 -a "$refused" -gt 0 -a $((admitted + refused)) -eq 40 ]
+	[ "$admitted" -gt 8 -a "$admitted" -le 24 -a "$refused" -gt 0 -a $((admitted + refused)) -eq 32 ]
+kill "${held[@]}" 2>/dev/null
+wait "${held[@]}" 2>/dev/null
+exec {hold}>&-
+chmod 700 "$(dirname "$socket")"
 
 # Idle connections must not keep a game from registering, and neither must
 # the sessions of the processes above, which have ended.

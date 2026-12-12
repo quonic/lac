@@ -25,8 +25,11 @@ extern "C" {
  * variable LAC_SOCKET says, or else LAC_DEFAULT_SOCKET, and is what a game
  * should pass. On success returns 0 and
  * stores the session id in *session; on failure returns a negative errno
- * value, -EUSERS if lacd already has as many sessions as it allows. Never
- * blocks for more than about two seconds.
+ * value: -EUSERS if lacd already has as many sessions as it allows (32),
+ * -EDQUOT if the user the calling process runs as already has as many as
+ * one user may have (8). A session lasts as long as any of its processes,
+ * so either clears only when sessions end. Never blocks for more than about
+ * two seconds.
  */
 int lac_register(const char *socket_path, uint64_t *session);
 

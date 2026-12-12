@@ -59,7 +59,7 @@ int main(int argc, char **argv)
 	}
 	err = argc == 2 ? lac_register(argv[1], &session) : 0;
 	if (err) {
-		fprintf(stderr, "reporter: lac_register: %s\n", strerror(-err));
+		fprintf(stderr, "reporter: lac_register: %s\n", strerrorname_np(-err));
 		return 1;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);

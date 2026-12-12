@@ -548,8 +548,12 @@ register_peer :: proc(d: ^Daemon, sock: linux.Fd, pidfd: c.int) -> string {
 		return fmt.tprintf("ok %d", record.session)
 	}
 	// The log comes first, so that nothing about the session is missed.
-	if !open_log(d, d.next_session) {
+	switch open_log(d, d.next_session, cred.uid) {
+	case .None:
+	case .Too_Many:
 		return "error too many sessions"
+	case .Too_Many_Of_User:
+		return "error too many sessions for this user"
 	}
 	record.session = d.next_session
 	if bpf_map_update_elem(d.tasks_fd, &pidfd, &record, BPF_NOEXIST) < 0 {

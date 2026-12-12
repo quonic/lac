@@ -19,8 +19,37 @@ process can only register itself. Registration covers the process, its
 threads, and every process it starts afterwards, until they exit.
 
 lacd registers itself as session 1 when it starts, so that a process reaching
-into lacd is reported the same way. Games are numbered from 2. At most 32
-sessions exist at a time; a game and everything it starts is one.
+into lacd is reported the same way. Games are numbered from 2.
+
+### How many sessions there can be
+
+A game and everything it starts is one session, and a session lasts until
+the last of its processes exits. Any local process may register, so lacd
+keeps at most 32 sessions at a time, and at most 8 of them for any one user.
+A session counts against the user that the registering process ran as when
+it connected; root is a user like the others here. lacd's own session does
+not count.
+
+Past either limit, lacd refuses to register a new session, and nothing makes
+room: it does not end another session to make one, since that would throw
+away a game's evidence. `lac_register()` returns `-EDQUOT` if the user
+already has 8 sessions and `-EUSERS` if lacd has 32; `lac run` says
+`not registered: too many sessions for this user` or `not registered: too
+many sessions`, and then starts the game unregistered, or with `--require`
+exits with status 125.
+
+The limit per user keeps one user from stopping other users' games from
+registering. It does not keep a process from blocking games of its own
+user, for example a cheat that the player runs, by starting 8 sessions that
+stay alive; such a process could as well kill the game. Nor does it stop four
+users acting together from taking all 32.
+
+So a refusal is not something a server can tell apart from a cheat at work,
+and a game that is refused has no reports to send. **A server must treat a
+game that sends no reports as one that failed the check**, whatever the game
+says the reason was, not as one that passed by default. The player can free
+sessions by ending the processes that hold them; `journalctl -u lacd -o cat`
+lists every `session` record with its process and user.
 
 ### What a game learns
 
@@ -65,9 +94,11 @@ lac run %command%
 For a game under Proton, what Steam starts there is the Steam Linux Runtime,
 then Wine, Wine's server, and the game, so all of them are in the session.
 
-- If lacd cannot be reached, `lac run` says so and starts the command all the
-  same; the game finds out when it asks for a report. With `--require` it
-  exits with status 125 instead.
+- If lacd cannot be reached, or refuses to register it (see
+  [How many sessions there can be](#how-many-sessions-there-can-be)),
+  `lac run` says so and starts the command all the same; the game finds out
+  when it asks for a report. With `--require` it exits with status 125
+  instead.
 - If a Wine server of the same user is running, `lac run` first waits up to
   four seconds for it to exit, since the game's Wine processes would use it
   and it is not in the session. Wine keeps its server for three seconds after
@@ -227,7 +258,8 @@ lower-case hex digits. The reasons, and what `lac_client` returns for each:
 | Reason | Returned | Means |
 |---|---|---|
 | `not registered` | `-EPERM` | The asking process is in no session |
-| `too many sessions` | `-EUSERS` | lacd already has as many as it allows |
+| `too many sessions` | `-EUSERS` | lacd already has as many as it allows (32); see [How many sessions there can be](#how-many-sessions-there-can-be) |
+| `too many sessions for this user` | `-EDQUOT` | The user the asking process runs as already has as many as one user may (8) |
 | `bad request`, `no such record` | `-EINVAL` | The request was malformed or asked past the end |
 | `busy` | `-EBUSY` | The TPM was asked less than a second ago, or is still busy with another request |
 | `no tpm` | `-ENODEV` | The machine has no usable TPM |

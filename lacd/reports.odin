@@ -22,6 +22,13 @@ SESSION_LOG_LIMIT :: 1 << 20
 // Any local process may register, and each session has a log, so their
 // number is bounded. A game and everything it starts is one session.
 MAX_SESSIONS :: 32
+// So that one user cannot take every session and keep other users' games
+// from registering, each user may have only this many of them. Sessions are
+// counted against the user that registered them, as the socket gives it.
+// Root counts as a user like any other: much that runs as root is confined,
+// by a bounded set of capabilities or by SELinux, and an exemption would let
+// any of it take every session.
+MAX_SESSIONS_PER_USER :: 8
 // How much of the machine's records is kept for sessions yet to register.
 HISTORY_LIMIT :: 1 << 20
 // How much one reply carries; it must fit in one packet.
@@ -42,6 +49,8 @@ Reports :: struct {
 	private_key: ed25519.Private_Key,
 	public_key:  [evidence.KEY_SIZE]u8,
 	logs:        map[u64]^evidence.Log,
+	// The user that registered each session.
+	owners:      map[u64]u32,
 	pinned:      [dynamic]string,
 	history:     queue.Queue(string),
 	history_len: int,
@@ -92,12 +101,31 @@ emitf :: proc(d: ^Daemon, session: u64, format: string, args: ..any) {
 	emit(d, session, fmt.tprintf(format, ..args))
 }
 
-// Starts the log of a new session with what is known about the machine.
-// False if there are too many sessions already.
-open_log :: proc(d: ^Daemon, session: u64) -> bool {
+Refusal :: enum {
+	None,
+	// lacd has MAX_SESSIONS already.
+	Too_Many,
+	// The user has MAX_SESSIONS_PER_USER already.
+	Too_Many_Of_User,
+}
+
+// Starts the log of a new session of user `uid` with what is known about
+// the machine, unless there are too many sessions already. A user at their
+// own limit is told so even if lacd is at its limit too, since it is that
+// user's own sessions that would have to end.
+open_log :: proc(d: ^Daemon, session: u64, uid: u32) -> Refusal {
 	r := &d.reports
+	of_user := 0
+	for _, owner in r.owners {
+		if owner == uid {
+			of_user += 1
+		}
+	}
+	if of_user >= MAX_SESSIONS_PER_USER {
+		return .Too_Many_Of_User
+	}
 	if len(r.logs) >= MAX_SESSIONS {
-		return false
+		return .Too_Many
 	}
 	log := new(evidence.Log)
 	evidence.log_init(log, r.public_key[:], session, SESSION_LOG_LIMIT)
@@ -108,7 +136,8 @@ open_log :: proc(d: ^Daemon, session: u64) -> bool {
 		evidence.log_append(log, queue.get(&r.history, i))
 	}
 	r.logs[session] = log
-	return true
+	r.owners[session] = uid
+	return .None
 }
 
 // Drops the log of a session none of whose processes are left.
@@ -123,6 +152,7 @@ close_log_if_over :: proc(d: ^Daemon, session: u64) {
 		free(log)
 		delete_key(&d.reports.logs, session)
 	}
+	delete_key(&d.reports.owners, session)
 }
 
 // The reply to "report <after> <nonce>" from a process of `session`.
