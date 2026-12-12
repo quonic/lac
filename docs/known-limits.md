@@ -26,10 +26,10 @@
   last launch does three seconds after its last client. One that stays is
   reported through the game's `connect_out` to it, and what it does to the
   game as access from outside.
-- lacd keeps at most 32 sessions, and at most 8 of one user. Sessions end
+- lacd keeps at most 64 sessions, and at most 8 of one user. Sessions end
   only when their processes do, and lacd never ends one to make room, so a
   process that starts 8 sessions and keeps them alive stops its own user's
-  games from registering until it exits, and four users together can stop
+  games from registering until it exits, and eight users together can stop
   everyone's. A refused game runs without reports (`lac run --require` does
   not start it), so a receiver must treat "no reports" as a failure, never
   as a pass. See

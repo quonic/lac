@@ -1615,7 +1615,7 @@ hold_sessions() { # hold_sessions <uid> <how many>: registers and stays
 held_by() { cat "$work/held.$1".* 2>/dev/null | grep -c -- "$2"; } # held_by <uid> <pattern>
 held_answered() { # held_answered <uid>...: waits until every one of them has registered or not
 	local uid answered want
-	for _ in $(seq 40); do
+	for _ in $(seq 100); do
 		answered=0 want=0
 		for uid in "$@"; do
 			answered=$((answered + $(held_by "$uid" '^session=\|lac_register:')))
@@ -1643,15 +1643,19 @@ check "and with --require does not start it" \
 as_user 60002 "$quota/reporter" "$socket" </dev/null >"$work/other.out" 2>"$work/other.err"
 check "another user still registers after one tried to take every session ($(cat "$work/other.err"))" \
 	grep -q '^session=[0-9]* ' "$work/other.out"
-# Four more users want 32 more, which is more than lacd has left.
-for uid in 60003 60004 60005 60006; do
+# Eight more users want 64 more, which is more than lacd has left.
+crowd=$(seq 60003 60010)
+for uid in $crowd; do
 	hold_sessions "$uid" 8
 done
-held_answered 60003 60004 60005 60006 || not_ok "fixture: 32 registrations of four users"
-admitted=$(cat "$work"/held.6000[3-6].* | grep -c '^session=')
-refused=$(cat "$work"/held.6000[3-6].* | grep -c 'lac_register: EUSERS')
+held_answered $crowd || not_ok "fixture: 64 registrations of eight users"
+admitted=0 refused=0
+for uid in $crowd; do
+	admitted=$((admitted + $(held_by "$uid" '^session=')))
+	refused=$((refused + $(held_by "$uid" 'lac_register: EUSERS')))
+done
 check "the number of sessions is bounded ($admitted admitted, $refused refused)" \
-	[ "$admitted" -gt 8 -a "$admitted" -le 24 -a "$refused" -gt 0 -a $((admitted + refused)) -eq 32 ]
+	[ "$admitted" -gt 40 -a "$admitted" -le 56 -a "$refused" -gt 0 -a $((admitted + refused)) -eq 64 ]
 kill "${held[@]}" 2>/dev/null
 wait "${held[@]}" 2>/dev/null
 exec {hold}>&-

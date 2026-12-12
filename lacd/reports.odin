@@ -21,7 +21,7 @@ import "../evidence"
 SESSION_LOG_LIMIT :: 1 << 20
 // Any local process may register, and each session has a log, so their
 // number is bounded. A game and everything it starts is one session.
-MAX_SESSIONS :: 32
+MAX_SESSIONS :: 64
 // So that one user cannot take every session and keep other users' games
 // from registering, each user may have only this many of them. Sessions are
 // counted against the user that registered them, as the socket gives it.

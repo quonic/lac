@@ -25,7 +25,7 @@ into lacd is reported the same way. Games are numbered from 2.
 
 A game and everything it starts is one session, and a session lasts until
 the last of its processes exits. Any local process may register, so lacd
-keeps at most 32 sessions at a time, and at most 8 of them for any one user.
+keeps at most 64 sessions at a time, and at most 8 of them for any one user.
 A session counts against the user that the registering process ran as when
 it connected; root is a user like the others here. lacd's own session does
 not count.
@@ -33,7 +33,7 @@ not count.
 Past either limit, lacd refuses to register a new session, and nothing makes
 room: it does not end another session to make one, since that would throw
 away a game's evidence. `lac_register()` returns `-EDQUOT` if the user
-already has 8 sessions and `-EUSERS` if lacd has 32; `lac run` says
+already has 8 sessions and `-EUSERS` if lacd has 64; `lac run` says
 `not registered: too many sessions for this user` or `not registered: too
 many sessions`, and then starts the game unregistered, or with `--require`
 exits with status 125.
@@ -41,8 +41,8 @@ exits with status 125.
 The limit per user keeps one user from stopping other users' games from
 registering. It does not keep a process from blocking games of its own
 user, for example a cheat that the player runs, by starting 8 sessions that
-stay alive; such a process could as well kill the game. Nor does it stop four
-users acting together from taking all 32.
+stay alive; such a process could as well kill the game. Nor does it stop eight
+users acting together from taking all 64.
 
 So a refusal is not something a server can tell apart from a cheat at work,
 and a game that is refused has no reports to send. **A server must treat a
@@ -258,7 +258,7 @@ lower-case hex digits. The reasons, and what `lac_client` returns for each:
 | Reason | Returned | Means |
 |---|---|---|
 | `not registered` | `-EPERM` | The asking process is in no session |
-| `too many sessions` | `-EUSERS` | lacd already has as many as it allows (32); see [How many sessions there can be](#how-many-sessions-there-can-be) |
+| `too many sessions` | `-EUSERS` | lacd already has as many as it allows (64); see [How many sessions there can be](#how-many-sessions-there-can-be) |
 | `too many sessions for this user` | `-EDQUOT` | The user the asking process runs as already has as many as one user may (8) |
 | `bad request`, `no such record` | `-EINVAL` | The request was malformed or asked past the end |
 | `busy` | `-EBUSY` | The TPM was asked less than a second ago, or is still busy with another request |
