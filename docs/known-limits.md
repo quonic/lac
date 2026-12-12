@@ -81,6 +81,20 @@
   Heartbeats are in every report; `lac-verify --state` notices them stop
   (`--require heartbeat`), and a receiver that keeps no state has to look
   itself.
+- Root can change the kernel side's maps and programs, and with them what it
+  reports: put its own process in `lac_config` as lacd's, for one, so that
+  what it does passes for lacd's and is not reported. Getting a descriptor
+  for one of LAC's maps, programs or links, and reading or changing a map
+  through one, is reported as a `bpf_access` event, by a kernel side that
+  has not been changed yet; using a program or link through a descriptor
+  that another process got for it is not. The checks lacd runs on itself
+  notice a hook that no longer fires or is no longer attached, not an entry
+  of a map that was changed. Root can also change the kernel side's memory
+  without a descriptor, from a module or an eBPF program of its own; loading
+  one is reported (`module_load`, `bpf_prog`), what it does is not. So
+  lacd's records alone cannot rule out a root that tampered with the kernel
+  side; whether root on the machine could have is for the receiver to judge
+  from the boot state an attestation shows and from the lockdown mode.
 - The lists are compared at each heartbeat, and again a second after one
   finds something new. A disagreement is reported up to one interval and a
   second after it starts, 11 seconds by default, and one that lasts less

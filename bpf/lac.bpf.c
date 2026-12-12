@@ -307,6 +307,46 @@ struct {
 	__type(value, __u64); /* the process's start time */
 } perf_seen SEC(".maps");
 
+/*
+ * lac's own maps, programs and links, which lacd lists here once it has
+ * loaded them. They are known by their ids: their names are no help, since
+ * another copy of lac, or anything else, can give its own the same ones.
+ */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 256);
+	__type(key, struct lac_own_object);
+	__type(value, __u8);
+} own_objects SEC(".maps");
+
+/* Which process has already been reported for which access to which object. */
+struct bpf_access_key {
+	__u32 tgid;
+	__u32 object;
+	__u32 id;
+	__u32 access;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 4096);
+	__type(key, struct bpf_access_key);
+	__type(value, __u64); /* the process's start time */
+} bpf_access_seen SEC(".maps");
+
+/*
+ * The module lac_dump_modules wrote last, for each reading of the iterator
+ * that is under way, by the reading's session id, which the kernel never
+ * hands out twice. A map rather than a global, so that readings at the same
+ * time do not get in each other's way.
+ */
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 4096);
+	__type(key, __u64);
+	__type(value, struct lac_module_record);
+} module_readings SEC(".maps");
+
 /* Indexed by enum lac_counter. */
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
@@ -1553,6 +1593,156 @@ int BPF_PROG(lac_bpf_prog_load, struct bpf_prog *prog, union bpf_attr *attr)
 	return 0;
 }
 
+/*
+ * Reports the calling process for an access to one of lac's own objects,
+ * once per process, object and access. lacd itself and objects that are not
+ * lac's are left out.
+ */
+static __always_inline void bpf_access_event(__u32 object, __u32 id, __u32 access,
+					     __u32 writable)
+{
+	struct lac_own_object own = { .kind = object, .id = id };
+	struct bpf_access_key key = {};
+	struct path_event_space *space;
+	struct lac_bpf_access_event *ev;
+	__u64 start_ns;
+
+	if (!bpf_map_lookup_elem(&own_objects, &own))
+		return;
+	key.tgid = bpf_get_current_pid_tgid() >> 32;
+	if (is_lacd(key.tgid))
+		return;
+	key.object = object;
+	key.id = id;
+	key.access = access;
+	start_ns = bpf_get_current_task_btf()->group_leader->start_boottime;
+	if (reported_before(&bpf_access_seen, &key, start_ns))
+		return;
+
+	ev = reserve_path_event(LAC_EVENT_BPF_ACCESS, sizeof(*ev), &space);
+	if (!ev)
+		return;
+	fill_actor(&ev->actor, (char *)(ev + 1));
+	ev->object = object;
+	ev->id = id;
+	ev->access = access;
+	ev->writable = writable;
+	if (submit_path_event(ev, sizeof(*ev), ev->actor.exe_path_len, space))
+		mark_reported(&bpf_access_seen, &key, &start_ns);
+}
+
+/*
+ * A descriptor being made for a map: asked for by the map's id, taken from
+ * where the map was pinned, or for a map just created. Every way of reading
+ * or changing a map from user space starts with one.
+ */
+SEC("lsm/bpf_map")
+int BPF_PROG(lac_bpf_map, struct bpf_map *map, fmode_t fmode, int ret)
+{
+	bpf_access_event(LAC_BPF_MAP, map->id, LAC_BPF_OPEN, (fmode & FMODE_WRITE) != 0);
+	return ret;
+}
+
+/* The same for a program: asked for by its id, or taken from where it was pinned. */
+SEC("lsm/bpf_prog")
+int BPF_PROG(lac_bpf_prog, struct bpf_prog *prog, int ret)
+{
+	bpf_access_event(LAC_BPF_PROG, prog->aux->id, LAC_BPF_OPEN, 0);
+	return ret;
+}
+
+/* What the kernel names the files of map descriptors. */
+#define BPF_MAP_FILE_NAME "bpf-map"
+
+/*
+ * The id of the map that the calling process's descriptor `fd` is for, or 0
+ * if it is not a map's. A descriptor for a map is an anonymous file of that
+ * name, which, as for a perf event, only the kernel can make.
+ */
+static __always_inline __u32 map_id_of_fd(__u32 fd)
+{
+	struct task_struct *task = bpf_get_current_task_btf();
+	char name[sizeof(BPF_MAP_FILE_NAME)] = {};
+	struct file *file = NULL;
+	struct dentry *dentry;
+	struct fdtable *fdt;
+	struct bpf_map *map;
+	struct file **fds;
+	int i;
+
+	fdt = BPF_CORE_READ(task, files, fdt);
+	if (!fdt || fd >= BPF_CORE_READ(fdt, max_fds))
+		return 0;
+	fds = BPF_CORE_READ(fdt, fd);
+	if (bpf_probe_read_kernel(&file, sizeof(file), &fds[fd]) || !file)
+		return 0;
+	if (BPF_CORE_READ(file, f_inode, i_sb, s_magic) != ANON_INODE_FS_MAGIC)
+		return 0;
+	dentry = BPF_CORE_READ(file, f_path.dentry);
+	if (!dentry || BPF_CORE_READ(dentry, d_name.len) != sizeof(BPF_MAP_FILE_NAME) - 1)
+		return 0;
+	if (bpf_probe_read_kernel(name, sizeof(BPF_MAP_FILE_NAME) - 1,
+				  BPF_CORE_READ(dentry, d_name.name)))
+		return 0;
+	for (i = 0; i < sizeof(BPF_MAP_FILE_NAME) - 1; i++)
+		if (name[i] != BPF_MAP_FILE_NAME[i])
+			return 0;
+	map = BPF_CORE_READ(file, private_data);
+	return BPF_CORE_READ(map, id);
+}
+
+/*
+ * Every bpf() call, before the kernel acts on it. This sees a link being
+ * asked for by its id, which no other hook does, and a map being read or
+ * changed through a descriptor, including one the process did not ask for
+ * itself but was handed or inherited.
+ *
+ * Returns 0 instead of the verdict, as lac_bpf_prog_load does, and for the
+ * same reason.
+ */
+SEC("lsm/bpf")
+int BPF_PROG(lac_bpf, int cmd, union bpf_attr *attr)
+{
+	__u32 access, fd, id;
+
+	switch (cmd) {
+	case BPF_LINK_GET_FD_BY_ID:
+		bpf_access_event(LAC_BPF_LINK, attr->link_id, LAC_BPF_OPEN, 0);
+		return 0;
+	case BPF_MAP_LOOKUP_ELEM:
+	case BPF_MAP_GET_NEXT_KEY:
+		access = LAC_BPF_READ;
+		fd = attr->map_fd;
+		break;
+	case BPF_MAP_UPDATE_ELEM:
+	case BPF_MAP_DELETE_ELEM:
+	case BPF_MAP_LOOKUP_AND_DELETE_ELEM:
+	case BPF_MAP_FREEZE:
+		access = LAC_BPF_WRITE;
+		fd = attr->map_fd;
+		break;
+	case BPF_MAP_LOOKUP_BATCH:
+		access = LAC_BPF_READ;
+		fd = attr->batch.map_fd;
+		break;
+	case BPF_MAP_LOOKUP_AND_DELETE_BATCH:
+	case BPF_MAP_UPDATE_BATCH:
+	case BPF_MAP_DELETE_BATCH:
+		access = LAC_BPF_WRITE;
+		fd = attr->batch.map_fd;
+		break;
+	default:
+		return 0;
+	}
+	/* lacd uses its maps all the time; no need to look at the descriptor. */
+	if (is_lacd(bpf_get_current_pid_tgid() >> 32))
+		return 0;
+	id = map_id_of_fd(fd);
+	if (id)
+		bpf_access_event(LAC_BPF_MAP, id, access, 0);
+	return 0;
+}
+
 /* The kernel's number for a lockdown reason on the running kernel. */
 #define LOCKDOWN(reason) bpf_core_enum_value(enum lockdown_reason, reason)
 
@@ -1791,9 +1981,6 @@ int lac_dump_bpf_progs(struct bpf_iter__bpf_prog *ctx)
 	return 0;
 }
 
-/* The module whose symbols lac_dump_modules went through last. */
-static char last_module[LAC_MODULE_NAME_LEN];
-
 /*
  * Writes one lac_module_record for each loaded module that has symbols, which
  * every module has. The kernel's symbol table goes through the same list of
@@ -1803,27 +1990,45 @@ SEC("iter/ksym")
 int lac_dump_modules(struct bpf_iter__ksym *ctx)
 {
 	struct seq_file *seq = ctx->meta->seq;
+	__u64 reading = ctx->meta->session_id;
 	struct kallsym_iter *iter = ctx->ksym;
 	struct lac_module_record record = {};
+	struct lac_module_record *last;
 	bool same = true;
 	int i;
 
 	if (ctx->meta->seq_num == 0)
-		__builtin_memset(last_module, 0, sizeof(last_module));
+		bpf_map_update_elem(&module_readings, &reading, &record, BPF_ANY);
+	if (!iter)
+		return 0;
 	/*
 	 * The kernel's own symbols have no module name. After the modules'
 	 * come those of eBPF programs, ftrace and kprobes, under names such as
-	 * "bpf" that are not modules.
+	 * "bpf" that are not modules; past the modules, which is also where
+	 * the iterator's last call is, the reading has no use for its entry.
 	 */
-	if (!iter || (iter->pos_mod_end && iter->pos >= iter->pos_mod_end))
+	if (iter->pos_mod_end && iter->pos >= iter->pos_mod_end) {
+		bpf_map_delete_elem(&module_readings, &reading);
 		return 0;
+	}
 	__builtin_memcpy(record.name, iter->module_name, sizeof(record.name));
 	if (!record.name[0])
 		return 0;
 
+	/*
+	 * If the entry was pushed out of the map, this module may be written
+	 * twice, which lacd does not mind, but none is left out.
+	 */
+	last = bpf_map_lookup_elem(&module_readings, &reading);
+	if (!last) {
+		bpf_map_update_elem(&module_readings, &reading, &record, BPF_ANY);
+		bpf_seq_write(seq, &record, sizeof(record));
+		return 0;
+	}
+
 	/* A module's symbols come one after the other. */
 	for (i = 0; i < LAC_MODULE_NAME_LEN; i++) {
-		if (record.name[i] != last_module[i]) {
+		if (record.name[i] != last->name[i]) {
 			same = false;
 			break;
 		}
@@ -1832,7 +2037,7 @@ int lac_dump_modules(struct bpf_iter__ksym *ctx)
 	}
 	if (same)
 		return 0;
-	__builtin_memcpy(last_module, record.name, sizeof(last_module));
+	__builtin_memcpy(last->name, record.name, sizeof(last->name));
 	bpf_seq_write(seq, &record, sizeof(record));
 	return 0;
 }

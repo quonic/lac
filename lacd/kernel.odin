@@ -33,6 +33,7 @@ Event_Kind :: enum u32 {
 	Mapped_File_Write = 10,
 	Connect_Out       = 11,
 	Uprobe            = 12,
+	Bpf_Access        = 13,
 }
 
 Event_Header :: struct {
@@ -219,6 +220,36 @@ Module_Free_Event :: struct {
 	name:         [MODULE_NAME_LEN]u8,
 }
 
+// enum lac_bpf_object
+Bpf_Object_Kind :: enum u32 {
+	Map  = 1,
+	Prog = 2,
+	Link = 3,
+}
+
+// struct lac_own_object: one of lac's own eBPF objects, as lacd lists them
+// for the kernel side in the `own_objects` map.
+Own_Object :: struct {
+	kind: Bpf_Object_Kind,
+	id:   u32,
+}
+
+// enum lac_bpf_access
+Bpf_Access :: enum u32 {
+	Open  = 1,
+	Read  = 2,
+	Write = 3,
+}
+
+Bpf_Access_Event :: struct {
+	using header: Event_Header,
+	actor:        Actor,
+	object:       Bpf_Object_Kind,
+	id:           u32,
+	access:       Bpf_Access,
+	writable:     u32,
+}
+
 FILE_SESSIONS :: 8
 
 File_Change :: enum u32 {
@@ -311,6 +342,8 @@ Vma_Record :: struct {
 #assert(size_of(Uprobe_Event) == 136)
 #assert(size_of(Module_Free_Event) == 160)
 #assert(size_of(Mapped_File_Write_Event) == 216)
+#assert(size_of(Own_Object) == 8)
+#assert(size_of(Bpf_Access_Event) == 120)
 #assert(size_of(Listed_Task) == 24)
 #assert(size_of(Open_Perf_Record) == 112)
 #assert(size_of(Listed_Prog) == 40)

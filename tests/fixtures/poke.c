@@ -55,6 +55,17 @@
  *
  *   poke mapwrite <file>
  *
+ * Using lacd's own eBPF objects, as root can. "modlist" reads lacd's list of
+ * modules, which it finds among all the eBPF programs, with <readers>
+ * processes at once, <passes> times each, and fails if a pass lists a
+ * module twice or lists another number of modules than /proc/modules has.
+ * "mapread" asks for the map with that id and has a child process, which
+ * never asked for it, look up an entry through the descriptor it inherits;
+ * it prints the child's id as "reader=<pid>".
+ *
+ *   poke modlist <readers> <passes>
+ *   poke mapread <map id>
+ *
  * It can also stand in for a process trying to keep games from registering:
  *
  *   poke idle <socket>   hold 200 connections to lacd open without sending
@@ -279,6 +290,178 @@ static int do_uprobe_multi(const char *path, unsigned long offset)
 	return 0;
 }
 
+/* A descriptor for lacd's program that lists the modules, or -1. */
+static int find_module_lister(void)
+{
+	struct bpf_prog_info info;
+	union bpf_attr attr;
+	__u32 id = 0;
+	int fd;
+
+	for (;;) {
+		memset(&attr, 0, sizeof(attr));
+		attr.start_id = id;
+		if (syscall(SYS_bpf, BPF_PROG_GET_NEXT_ID, &attr, sizeof(attr)) < 0)
+			return -1;
+		id = attr.next_id;
+		memset(&attr, 0, sizeof(attr));
+		attr.prog_id = id;
+		fd = syscall(SYS_bpf, BPF_PROG_GET_FD_BY_ID, &attr, sizeof(attr));
+		if (fd < 0)
+			continue;
+		memset(&info, 0, sizeof(info));
+		memset(&attr, 0, sizeof(attr));
+		attr.info.bpf_fd = fd;
+		attr.info.info_len = sizeof(info);
+		attr.info.info = (uintptr_t)&info;
+		/* The kernel keeps 15 bytes of a program's name. */
+		if (syscall(SYS_bpf, BPF_OBJ_GET_INFO_BY_FD, &attr, sizeof(attr)) == 0 &&
+		    !strcmp(info.name, "lac_dump_module"))
+			return fd;
+		close(fd);
+	}
+}
+
+/* Lines in /proc/modules. */
+static int count_modules(void)
+{
+	char line[512];
+	FILE *modules;
+	int n = 0;
+
+	modules = fopen("/proc/modules", "r");
+	if (!modules) {
+		perror("/proc/modules");
+		exit(1);
+	}
+	while (fgets(line, sizeof(line), modules))
+		n++;
+	fclose(modules);
+	return n;
+}
+
+#define MODULE_NAME_LEN 56
+#define MAX_MODULES 1024
+
+/* Reads the list <passes> times through its own link; 0 if every pass was right. */
+static int read_module_list(int prog, int passes, int expected)
+{
+	static char names[MAX_MODULES][MODULE_NAME_LEN];
+	char buf[4096];
+	union bpf_attr attr;
+	int link, iter, n, i, j, pass, bad = 0;
+	size_t have;
+	ssize_t got;
+
+	memset(&attr, 0, sizeof(attr));
+	attr.link_create.prog_fd = prog;
+	attr.link_create.attach_type = BPF_TRACE_ITER;
+	link = syscall(SYS_bpf, BPF_LINK_CREATE, &attr, sizeof(attr));
+	if (link < 0) {
+		perror("poke: iterator link");
+		return 1;
+	}
+	for (pass = 0; pass < passes; pass++) {
+		memset(&attr, 0, sizeof(attr));
+		attr.iter_create.link_fd = link;
+		iter = syscall(SYS_bpf, BPF_ITER_CREATE, &attr, sizeof(attr));
+		if (iter < 0) {
+			perror("poke: iterator");
+			return 1;
+		}
+		n = 0;
+		have = 0;
+		while ((got = read(iter, buf + have, sizeof(buf) - have)) > 0) {
+			have += got;
+			for (i = 0; i + MODULE_NAME_LEN <= have; i += MODULE_NAME_LEN) {
+				if (n < MAX_MODULES)
+					memcpy(names[n], buf + i, MODULE_NAME_LEN);
+				n++;
+			}
+			memmove(buf, buf + i, have - i);
+			have -= i;
+		}
+		close(iter);
+		if (got < 0) {
+			perror("poke: read iterator");
+			return 1;
+		}
+		if (n != expected) {
+			fprintf(stderr, "poke: pass %d listed %d modules, /proc/modules has %d\n",
+				pass, n, expected);
+			bad = 1;
+		}
+		for (i = 0; i < n && i < MAX_MODULES; i++)
+			for (j = i + 1; j < n && j < MAX_MODULES; j++)
+				if (!strncmp(names[i], names[j], MODULE_NAME_LEN)) {
+					fprintf(stderr, "poke: pass %d listed %.*s twice\n",
+						pass, MODULE_NAME_LEN, names[i]);
+					bad = 1;
+				}
+	}
+	close(link);
+	return bad;
+}
+
+static int do_modlist(int readers, int passes)
+{
+	int prog, expected, i, status, bad = 0;
+	pid_t pid;
+
+	prog = find_module_lister();
+	if (prog < 0) {
+		fprintf(stderr, "poke: lacd's lac_dump_modules is not loaded\n");
+		return 1;
+	}
+	expected = count_modules();
+	for (i = 0; i < readers; i++) {
+		pid = fork();
+		if (pid < 0) {
+			perror("fork");
+			return 1;
+		}
+		if (pid == 0)
+			_exit(read_module_list(prog, passes, expected));
+	}
+	while (wait(&status) > 0)
+		if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+			bad = 1;
+	return bad;
+}
+
+static int do_mapread(unsigned int id)
+{
+	static char key[4096], value[65536];
+	union bpf_attr attr;
+	int fd, status;
+	pid_t child;
+
+	memset(&attr, 0, sizeof(attr));
+	attr.map_id = id;
+	fd = syscall(SYS_bpf, BPF_MAP_GET_FD_BY_ID, &attr, sizeof(attr));
+	if (fd < 0) {
+		perror("poke: map by id");
+		return 1;
+	}
+	child = fork();
+	if (child < 0) {
+		perror("fork");
+		return 1;
+	}
+	/* Whether the entry is there does not matter: the kernel asks first. */
+	if (child == 0) {
+		memset(&attr, 0, sizeof(attr));
+		attr.map_fd = fd;
+		attr.key = (uintptr_t)key;
+		attr.value = (uintptr_t)value;
+		syscall(SYS_bpf, BPF_MAP_LOOKUP_ELEM, &attr, sizeof(attr));
+		_exit(0);
+	}
+	waitpid(child, &status, 0);
+	printf("reader=%d\n", child);
+	return 0;
+}
+
 static int do_initmod(const char *module, const char *decoy)
 {
 	struct stat st;
@@ -470,6 +653,10 @@ int main(int argc, char **argv)
 		return do_initmod(argv[2], argc == 4 ? argv[3] : NULL);
 	if (argc == 3 && !strcmp(argv[1], "finitmod"))
 		return do_finitmod(argv[2]);
+	if (argc == 4 && !strcmp(argv[1], "modlist"))
+		return do_modlist(atoi(argv[2]), atoi(argv[3]));
+	if (argc == 3 && !strcmp(argv[1], "mapread"))
+		return do_mapread(strtoul(argv[2], NULL, 0));
 	linger = argc == 4 && !strcmp(argv[3], "linger");
 	if ((argc != 3 && !linger) || (pid = atoi(argv[2])) <= 0) {
 		fprintf(stderr, "usage: poke vmread|procmem|ptrace|perf|watch <pid> [linger]\n"
@@ -479,6 +666,8 @@ int main(int argc, char **argv)
 				"       poke mapwrite <file>\n"
 				"       poke initmod <module> [<decoy>]\n"
 				"       poke finitmod <module>\n"
+				"       poke modlist <readers> <passes>\n"
+				"       poke mapread <map id>\n"
 				"       poke connect <socket>\n"
 				"       poke send <socket>\n"
 				"       poke idle <socket>\n"

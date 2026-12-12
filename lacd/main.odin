@@ -96,6 +96,10 @@ Daemon :: struct {
 	module_iterator:   ^Bpf_Program,
 	perf_iterator:     ^Bpf_Program,
 	own_programs:      map[u32]struct{},
+	// lac's own maps, programs and links, as the kernel side has them in
+	// own_objects, with their names; see add_own_object.
+	own_objects_fd:    c.int,
+	own_names:         map[Own_Object]cstring,
 	// Modules seen being loaded, or loaded at startup, and not removed since.
 	loaded_modules:    map[string]struct{},
 	// existing_module records not printed yet, and how many there are.
@@ -212,13 +216,22 @@ main :: proc() {
 		die_code("write config", rc)
 	}
 
+	// Once the hooks are attached, a process other than lacd that asks for
+	// one of these, or for one of the programs and links below, is reported.
+	d.own_objects_fd = find_map(obj, "own_objects")
+	for m := bpf_object__next_map(obj, nil); m != nil; m = bpf_object__next_map(obj, m) {
+		add_own_object(&d, .Map, map_id(m), bpf_map__name(m))
+	}
+
 	// The links stay open until the process exits; the kernel detaches then.
 	// The iterators are attached per use.
 	for prog := bpf_object__next_program(obj, nil); prog != nil; prog = bpf_object__next_program(obj, prog) {
 		if !bpf_program__autoload(prog) {
 			continue
 		}
-		d.own_programs[program_id(prog)] = {}
+		id := program_id(prog)
+		d.own_programs[id] = {}
+		add_own_object(&d, .Prog, id, bpf_program__name(prog))
 		if prog == d.vma_iterator || prog == d.task_iterator || prog == d.prog_iterator || prog == d.module_iterator ||
 		   prog == d.perf_iterator {
 			continue

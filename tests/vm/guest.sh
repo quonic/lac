@@ -1684,6 +1684,115 @@ gap=$(grep '"type":"heartbeat"' "$events" | tail -n +"$beats_before" | sed 's/.*
 check "heartbeats keep their interval meanwhile (longest gap: $gap ms)" [ "$gap" -lt 1300 ]
 rm -f "$work/large"
 
+# --- lac's own eBPF objects ---
+
+# Everything above was lacd at work, using its own maps and programs, and
+# none of it is anything to report.
+check "lacd's own use of its maps and programs is not reported" eval '! seen "\"kind\":\"bpf_access\""'
+
+bpf_access() { # bpf_access <object> <id> <name> <access> <actor pid>
+	echo "\"kind\":\"bpf_access\",\"object\":\"$1\",\"id\":$2,\"name\":\"$3\",\"access\":\"$4\",\"writable\":[a-z]*,\"actor_tgid\":$5,"
+}
+# The ids of lacd's maps and links, from its descriptors, which root can read
+# without asking the kernel for the objects themselves.
+own_ids() { cat /proc/"$lacd"/fdinfo/* 2>/dev/null | sed -n "s/^$1:[[:space:]]*//p" | sort -un; }
+
+# Root asking for lacd's maps by id, as "bpftool map show" does for each.
+config_id=
+for id in $(own_ids map_id); do
+	bpftool map show id "$id" >"$work/bpftool.out" 2>&1 &
+	shower=$!
+	wait "$shower"
+	if grep -q ' name lac_config ' "$work/bpftool.out"; then
+		config_id=$id config_shower=$shower
+	elif grep -q ' name counters ' "$work/bpftool.out"; then
+		counters_id=$id
+	fi
+done
+if [ -n "$config_id" ] && [ -n "${counters_id:-}" ]; then
+	check "a process asking for one of lacd's maps by its id is reported, and the map named" \
+		wait_for "$(bpf_access map "$config_id" lac_config open "$config_shower")"
+
+	bpftool map dump id "$counters_id" >/dev/null &
+	dumper=$!
+	wait "$dumper"
+	check "reading a map's entries is reported" wait_for "$(bpf_access map "$counters_id" counters read "$dumper")"
+	check "once for each process, though it read every entry" \
+		[ "$(count "$(bpf_access map "$counters_id" counters read "$dumper")")" -eq 1 ]
+
+	# What lac_config already holds, written over it: what root would do
+	# to pass for lacd, without changing anything here.
+	uprobe_type=$(cat /sys/bus/event_source/devices/uprobe/type 2>/dev/null || echo 0)
+	le32() { echo "$(($1 & 255)) $(($1 >> 8 & 255)) $(($1 >> 16 & 255)) $(($1 >> 24 & 255))"; }
+	# shellcheck disable=SC2046
+	bpftool map update id "$config_id" key 0 0 0 0 value $(le32 "$lacd") $(le32 "$uprobe_type") &
+	writer=$!
+	wait "$writer" || not_ok "fixture: bpftool map update"
+	check "changing a map is reported" wait_for "$(bpf_access map "$config_id" lac_config write "$writer")"
+	check "and so is the descriptor that can change it" \
+		wait_for "\"kind\":\"bpf_access\",\"object\":\"map\",\"id\":$config_id,\"name\":\"lac_config\",\"access\":\"open\",\"writable\":true,\"actor_tgid\":$writer,"
+
+	reader=$("$build/poke" mapread "$config_id" | sed -n 's/^reader=//p')
+	check "a process reading a map through a descriptor it inherited is reported" \
+		wait_for "$(bpf_access map "$config_id" lac_config read "${reader:-none}")"
+	check "though it never asked for one" eval '! seen "$(bpf_access map "$config_id" lac_config open "${reader:-none}")"'
+	# bpftool loads a program of its own, and so gets an actor record anyway;
+	# this process does nothing else lac reports.
+	check "it is named and hashed" \
+		wait_for "\"type\":\"actor\",\"tgid\":${reader:-none},.*\"exe\":\"[^\"]*/poke\",\"sha256\":\"$(sha256 "$build/poke")\""
+
+	# A map pinned where any root process can take it, and taken from
+	# there; and next to it a map of root's own, which is nobody's business.
+	bpffs=$work/bpffs
+	mkdir -p "$bpffs" && mount -t bpf bpf "$bpffs" || not_ok "fixture: mount bpffs"
+	bpftool map pin id "$config_id" "$bpffs/config" || not_ok "fixture: bpftool map pin"
+	bpftool map dump pinned "$bpffs/config" >/dev/null &
+	pinned=$!
+	wait "$pinned"
+	check "taking one of lacd's maps from where it was pinned is reported" \
+		wait_for "$(bpf_access map "$config_id" lac_config open "$pinned")"
+	bpftool map create "$bpffs/other" type array key 4 value 4 entries 1 name other ||
+		not_ok "fixture: bpftool map create"
+	bpftool map update pinned "$bpffs/other" key 0 0 0 0 value 1 0 0 0 &
+	other=$!
+	wait "$other"
+	other_id=$(bpftool map show pinned "$bpffs/other" | sed -n 's/^\([0-9]*\):.*/\1/p')
+	bpftool map dump id "$other_id" >/dev/null &
+	other_by_id=$!
+	wait "$other_by_id"
+	sleep 0.3
+	check "a map that is not lacd's is not reported, by id or pinned" \
+		eval '! seen "\"kind\":\"bpf_access\",.*\"actor_tgid\":\($other\|$other_by_id\),"'
+	umount "$bpffs"
+else
+	not_ok "fixture: find lacd's maps lac_config and counters (${config_id:-none}, ${counters_id:-none})"
+fi
+
+link_id=$(own_ids link_id | head -n 1)
+bpftool link show id "$link_id" >/dev/null &
+linker=$!
+wait "$linker"
+check "a process asking for one of lacd's links by its id is reported" \
+	wait_for "$(bpf_access link "$link_id" 'lac_[a-z_]*' open "$linker")"
+
+# Others reading lacd's list of modules while lacd does: four processes, on
+# a link each, through lacd's own program, which they find by asking for
+# each program by its id. Each of their lists must have every module once,
+# and lacd, which compares its own with the other lists meanwhile, must find
+# nothing amiss (checked below, with the rest).
+"$build/poke" modlist 4 25 2>"$work/modlist.err" &
+modlist=$!
+if wait "$modlist"; then
+	ok "readers of lacd's list of modules at the same time each get every module once"
+else
+	not_ok "readers of lacd's list of modules at the same time each get every module once"
+	head -n 5 "$work/modlist.err"
+fi
+check "asking for lacd's programs by their ids is reported" \
+	wait_for "$(bpf_access prog '[0-9]*' lac_dump_modules open "$modlist")"
+check "all of this was by the processes above, not by lacd" \
+	eval '! grep "\"kind\":\"bpf_access\"" "$events" | grep -qv "\"actor_comm\":\"\(bpftool\|poke\)\""'
+
 # Sequence numbers start at 0 and have no gaps when nothing was dropped.
 total=$(count '"type":"event"')
 last=$(grep '"type":"event"' "$events" | tail -n 1 | sed 's/.*"seq":\([0-9]*\).*/\1/')

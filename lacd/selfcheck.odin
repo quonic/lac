@@ -11,6 +11,11 @@ package main
 //
 // None of this is proof against someone who controls the kernel; it catches
 // lacd being interfered with by less than that, and plain breakage.
+//
+// lacd also lists its own maps, programs and links for the kernel side,
+// which then reports any other process that asks for one of them, or reads
+// or changes one of the maps: what root needs to do to change the kernel
+// side's state without loading code of its own.
 
 import "base:intrinsics"
 import "core:fmt"
@@ -54,12 +59,38 @@ program_id :: proc(prog: ^Bpf_Program) -> u32 {
 	return info.id
 }
 
+// The id the kernel gave a map, or 0.
+map_id :: proc(m: ^Bpf_Map) -> u32 {
+	info: Bpf_Info
+	size: u32 = size_of(info)
+	if bpf_map_get_info_by_fd(bpf_map__fd(m), &info, &size) < 0 {
+		return 0
+	}
+	return info.id
+}
+
 // Remembers a link as it was when lacd made it.
 remember_link :: proc(d: ^Daemon, prog: ^Bpf_Program, link: ^Bpf_Link) {
 	info: Bpf_Info
 	size: u32 = size_of(info)
 	bpf_link_get_info_by_fd(bpf_link__fd(link), &info, &size)
 	append(&d.attached, Attached{bpf_program__name(prog), link, info.id, info.prog_id})
+	add_own_object(d, .Link, info.id, bpf_program__name(prog))
+}
+
+// Lists one of lac's own objects for the kernel side, and keeps its name for
+// the records. lacd stops rather than run with one the kernel side would not
+// know for its own. A link is named after its program.
+add_own_object :: proc(d: ^Daemon, kind: Bpf_Object_Kind, id: u32, name: cstring) {
+	if id == 0 {
+		die(fmt.tprintf("find the id of %v %s", kind, name))
+	}
+	key := Own_Object{kind, id}
+	present: u8 = 1
+	if rc := bpf_map_update_elem(d.own_objects_fd, &key, &present, BPF_ANY); rc < 0 {
+		die_code(fmt.tprintf("list %v %s as lac's own", kind, name), rc)
+	}
+	d.own_names[key] = name
 }
 
 // One of the kernel side's counters, and whether it could be read.

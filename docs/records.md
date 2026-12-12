@@ -38,6 +38,7 @@ dropped. Their `kind` is one of:
 | `module_free` | A kernel module was removed | `name`, `actor_*` |
 | `bpf_prog` | An eBPF program was loaded | `prog_type`, `attach_type`, `name`, `actor_*` |
 | `kernel_access` | A process opened a way into kernel or physical memory, or tried to | `access`, `allowed`, `actor_*` |
+| `bpf_access` | A process other than lacd asked for one of LAC's own eBPF maps, programs or links, or read or changed one of its maps | `object`, `id`, `name`, `access`, `writable`, `actor_*` |
 | `uprobe` | A user-space probe was placed on a file | `session`, `dev`, `ino`, `offset`, `path`, `actor_*` |
 | `connect` | A process from outside a session connected to a unix socket that a process of the session listens on, or sent a datagram to a unix socket that a process of the session made | `session`, `listener_tgid`, `actor_session`, `socket_type`, `actor_*` |
 | `connect_out` | A process of a session connected to a unix socket that a process outside the session listens on | `session`, `listener_tgid`, `listener_session`, `listener_comm`, `socket_type`, `actor_*` |
@@ -75,8 +76,8 @@ game also talks to.
 
 An `actor` record follows the first attach-level `access_check` by a process,
 and its first `perf`, `uprobe`, `module_load`, `bpf_prog`, `kernel_access`,
-`connect` or `mapped_file_write` event. The listening process of a `connect_out` gets
-one too.
+`bpf_access`, `connect` or `mapped_file_write` event. The listening process
+of a `connect_out` gets one too.
 
 A file mapping shares the file's pages, so a write to a library that a game
 has mapped changes the code the game runs. A `mapped_file_write` says so,
@@ -102,7 +103,7 @@ own session and the records about the machine:
 | Records | Go to |
 |---|---|
 | `platform`, `key`, `existing_bpf_prog(s)`, `existing_module(s)`, `ready`, `kernel_state`, `heartbeat`, `mismatch` | Every game |
-| `module_load`, `module_free`, `bpf_prog`, `kernel_access` events, and `module` | Every game |
+| `module_load`, `module_free`, `bpf_prog`, `kernel_access`, `bpf_access` events, and `module` | Every game |
 | A `perf` event for a probe placed anywhere, or for an event opened on a whole CPU | Every game |
 | `access_check`, `connect`, `connect_out`, `perf` on a process, `exec_map`, `process`, `mapping`, `anon_exec` | The session they are about |
 | `mapped_file_write` | Each session that mapped the file, in a record of its own |
@@ -204,6 +205,24 @@ programs as a matter of routine.
   `/dev/mem`, show up as refused. `unsigned_module` means a module without
   a valid signature was offered to the kernel; with `allowed` true, the
   kernel accepted it.
+- **`bpf_access`.** A process other than lacd asked the kernel for one of
+  LAC's own eBPF objects, or read or changed one of its maps. Root can, and
+  so change what the kernel side reports: put its own process in
+  `lac_config` as lacd's, for one (see [known limits](known-limits.md)).
+  `object` is `map`, `prog` or `link`, `id` the kernel's number for it, and
+  `name` the name LAC gave it, which `bpftool` shows cut to 15 bytes; a link
+  has its program's. `access` is `open` for getting a descriptor for the
+  object, by its id or from where it was pinned in a BPF filesystem, with
+  `writable` true if the descriptor lets the map be changed; `read` for
+  looking up a map's entries or keys; and `write` for changing, deleting or
+  freezing them. A process that was handed a descriptor, or inherited one,
+  is reported when it reads or changes a map, without an `open`. One event
+  is sent per process, object and `access`. `bpftool prog` and `bpftool
+  map` without an id ask for every object there is, LAC's among them, and
+  so are reported once for each of LAC's; asking for objects that are not
+  LAC's is not reported. LAC's objects are known by their ids, which lacd
+  tells the kernel side once it has loaded them: another copy of LAC, or
+  anything else, can give its own the same names.
 
 ## Heartbeats
 
@@ -227,7 +246,7 @@ programs as a matter of routine.
 
 Before each heartbeat lacd does something harmless that must reach a hook,
 such as mapping a page nothing can use, and asks the kernel side whether its
-program ran. Five of the twenty-five hooks can be set off this way:
+program ran. Five of the twenty-eight hooks can be set off this way:
 `ptrace_access_check`, `mmap_file`, `file_mprotect`, `perf_event_alloc` and
 `bpf_prog_load`. The rest would need a process to be started or a module to
 be loaded, and are only covered by `links_lost`.
