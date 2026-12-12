@@ -4,7 +4,7 @@
 
 - Linux 6.12 or later, built with BTF and with the BPF LSM active (`bpf` in
   `/sys/kernel/security/lsm`).
-- To build: `clang`, `llvm-objdump`, `bpftool`, `libbpf-devel`, `odin`, a C compiler, and the
+- To build: `clang`, `llvm-objdump`, `bpftool`, `libbpf-devel`, `nasm`, `odin`, a C compiler, and the
   development files for libelf, zlib and zstd. The Odin release LAC is built
   with is `dev-2026-12`; Odin makes no promise that its language or library
   stay the same from one release to the next, so another may not work.
