@@ -46,11 +46,17 @@ package main
 //
 // --save writes what it fetched and what the checks made of it to a new
 // directory, to bring back to wherever lac is being worked on. Those files
-// identify the machine.
+// identify the machine. Where the EK certificate does not chain to a root
+// lac knows, it also writes "authorities": the certificates of its chain the
+// machine had, without the EK certificate, and a README.txt saying what is
+// missing and where the certificate says it is, for asking that the missing
+// authority be added to ekroots/ (docs/building.md).
 
 import "core:crypto"
 import "core:crypto/ecdsa"
+import "core:bytes"
 import "core:crypto/hash"
+import "core:crypto/x509"
 import "core:encoding/pem"
 import "core:fmt"
 import "core:os"
@@ -398,6 +404,24 @@ check_endorsement :: proc(t: ^tpm.Tpm, result: evidence.Attestation) {
 	if !check(ek.verified, "the EK certificate chains to a TPM maker's root lac knows") {
 		note("problem: %s", ek.problem)
 		note("issued by: %s", ek.issuer)
+		if ek.problem != "key does not match" && ek.problem != "certificate not readable" {
+			leaf := checked_certificate(ek, result, extra)
+			for url in evidence.ca_issuers(leaf) {
+				note("its issuer's certificate is at: %s", url)
+			}
+			authorities := make([dynamic]Authority)
+			for certificate in e.chain {
+				append(&authorities, Authority{certificate, "the TPM"})
+			}
+			for certificate in result.ek_chain_supplied {
+				append(&authorities, Authority{certificate, "kept by the machine (lac-ek-fetch)"})
+			}
+			for certificate in extra.receiver_chain {
+				append(&authorities, Authority{certificate, "given with --ek-chain"})
+			}
+			hand_off(ek, leaf, authorities[:])
+			note("with --save, \"authorities\" holds what to send to have the missing authority added; see docs/building.md")
+		}
 	} else {
 		note("root: %s", ek.root)
 		if ek.issuer_matched_by == "key_id" {
@@ -408,6 +432,105 @@ check_endorsement :: proc(t: ^tpm.Tpm, result: evidence.Attestation) {
 		}
 	}
 	note("TPM maker %s, model %s, version %s", ek.manufacturer, ek.model, ek.version)
+}
+
+// The EK certificate the check was of, found among those it could have
+// been by its name (`ek.certificate`); nil if none.
+checked_certificate :: proc(ek: evidence.Ek_Check, result: evidence.Attestation, extra: evidence.Ek_Extra) -> []u8 {
+	candidates := make([dynamic][]u8, context.temp_allocator)
+	for key in result.ek {
+		if key.certificate != nil {
+			append(&candidates, key.certificate)
+		}
+	}
+	append(&candidates, ..result.ek_supplied)
+	if extra.receiver != nil {
+		append(&candidates, extra.receiver)
+	}
+	for certificate in candidates {
+		if evidence.certificate_name(certificate, context.temp_allocator) == ek.certificate {
+			return certificate
+		}
+	}
+	return nil
+}
+
+// A certificate of an EK's chain, and where it came from.
+Authority :: struct {
+	der:  []u8,
+	from: string,
+}
+
+// Saves, as "authorities", what a maintainer needs to add a missing
+// authority to ekroots/: the certificates of the chain the machine had and a
+// README.txt about them. The EK certificate stays out: it is this TPM's own.
+hand_off :: proc(ek: evidence.Ek_Check, leaf: []u8, authorities: []Authority) {
+	b := strings.builder_make()
+	strings.write_string(&b, "lac could not chain this TPM's EK certificate to a TPM maker's root it knows.\n\n")
+	fmt.sbprintfln(&b, "TPM maker:          %s, model %s, version %s", ek.manufacturer, ek.model, ek.version)
+	fmt.sbprintfln(&b, "Problem:            %s", ek.problem)
+	fmt.sbprintfln(&b, "Issuer:             %s", ek.issuer)
+	if certificate, err := x509.parse(leaf, context.temp_allocator); err == .None && len(certificate.authority_key_id) > 0 {
+		fmt.sbprintfln(&b, "Issuer's key ID:    %s", evidence.to_hex(certificate.authority_key_id))
+	}
+	for url in evidence.ca_issuers(leaf) {
+		fmt.sbprintfln(&b, "Issuer's certificate is at: %s", url)
+	}
+	if ek.roots_as_of != "" {
+		fmt.sbprintfln(&b, "lac's roots as of:  %s", ek.roots_as_of)
+	}
+
+	seen := make(map[string]bool)
+	listed := 0
+	for authority in authorities {
+		name := evidence.certificate_name(authority.der)
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		certificate, err := x509.parse(authority.der, context.temp_allocator)
+		if err != .None {
+			continue
+		}
+		if listed == 0 {
+			strings.write_string(&b, "\nCertificates of the chain this machine had, in this directory by SHA-256:\n")
+		}
+		listed += 1
+		file := fmt.aprintf("%s.der", name[len("x509:"):])
+		saved[fmt.aprintf("authorities/%s", file)] = string(authority.der)
+		fmt.sbprintfln(&b, "\n  %s", file)
+		fmt.sbprintfln(&b, "    subject: %s", dn(certificate.raw_subject))
+		fmt.sbprintfln(&b, "    issuer:  %s", dn(certificate.raw_issuer))
+		if bytes.equal(certificate.raw_subject, certificate.raw_issuer) {
+			strings.write_string(&b, "    (a root: it issued itself)\n")
+		}
+		fmt.sbprintfln(&b, "    from:    %s", authority.from)
+		for url in evidence.ca_issuers(authority.der) {
+			fmt.sbprintfln(&b, "    its issuer's certificate is at: %s", url)
+		}
+	}
+	if listed == 0 {
+		strings.write_string(&b, "\nThe machine had no certificates of the chain above the EK certificate.\n")
+	}
+	strings.write_string(&b, `
+The EK certificate itself is not here: it identifies this TPM. The
+certificates above it are the maker's authorities, most of which the maker
+shares among many TPMs; some makers give each TPM an authority of its own
+(AMD Pluton TPMs do), which identifies it as well, so look before sharing.
+
+To have the missing authority added to lac, open an issue with this file and
+the certificates. Nothing here is trusted as it is: whoever adds it fetches
+it from the maker and compares, as docs/building.md says.
+`)
+	saved["authorities/README.txt"] = strings.to_string(b)
+}
+
+dn :: proc(raw: []u8) -> string {
+	attributes, err := x509.parse_dn(raw, context.temp_allocator)
+	if err != .None {
+		return "?"
+	}
+	return x509.dn_string(attributes)
 }
 
 // The kernel reads the same registers; register 10 is left out, as the
@@ -575,6 +698,9 @@ save :: proc(directory: string) {
 	slice.sort(names[:])
 	for name in names {
 		path := strings.concatenate({directory, "/", name})
+		if slash := strings.last_index_byte(path, '/'); slash > len(directory) {
+			os.make_directory_all(path[:slash], {.Read_User, .Write_User, .Execute_User})
+		}
 		if err := os.write_entire_file(path, saved[name], {.Read_User, .Write_User}); err != nil {
 			fmt.eprintfln("lac-hwcheck: cannot write %s: %v", path, err)
 			failed = true

@@ -187,14 +187,12 @@ people you would tell that to.
 
 If the only check that fails is that the EK certificate chains to a TPM
 maker's root LAC knows, the `# issued by:` line names the authority that is
-missing from `ekroots/`. `--ek-roots-add <directory>` checks against the
-certificates in a directory as well as the built-in ones, and
-`--ek-roots <directory>` against them instead, as
+missing from `ekroots/`, and `# its issuer's certificate is at:` where the
+EK certificate says that authority's certificate is. `--ek-roots-add
+<directory>` checks against the certificates in a directory as well as the
+built-in ones, and `--ek-roots <directory>` against them instead, as
 [lac-verify's options](verifying.md#the-tpms-maker) do. Put the missing
-authority there, and the root above it too with `--ek-roots`. An EK
-certificate names where its issuer's certificate is kept (`CA Issuers` in
-`openssl x509 -in ek.der -noout -ext authorityInfoAccess`). If the authority
-belongs in `ekroots/`, add it to `tools/update-ek-roots`.
+authority there, and the root above it too with `--ek-roots`.
 
 Firmware TPMs (AMD's and Intel's, built into the processor) often hold no
 certificate for their EK; their makers hand it out online. lac-hwcheck
@@ -216,6 +214,37 @@ TPM, the certificates this fetches chain to the AMD roots built in.
 
 A real game under Proton needs a desktop with Steam, and is tried by hand
 with the installed service, following [real-game.md](real-game.md).
+
+### Adding a missing authority
+
+A missing intermediate needs nothing from anyone: lac-ek-fetch, or the
+receiver with `--ek-chain`, fetches it, and it counts as soon as it chains
+to a root LAC has. A missing root is different: no machine can prove a root
+is a TPM maker's, so a person decides, once, for everyone. With `--save`,
+lac-hwcheck writes what that takes to `authorities/` in the directory: the
+certificates of the chain the machine had (from the TPM, from
+`/var/lib/lac/ek` or from `--ek-chain`), named by their SHA-256, and a
+`README.txt` that says what is missing, the TPM's maker and model, and
+where each certificate says its issuer's is. The EK certificate is left
+out, since it identifies the TPM; some makers give each TPM an authority of
+its own (AMD Pluton TPMs do), which identifies it as well, and the README
+says to look before sharing. The machine's owner opens an issue with those
+files.
+
+Whoever adds the authority trusts none of them as they are:
+
+1. Fetch the root (or intermediate) from the maker: the `CA Issuers`
+   address over https where the maker serves it so, its published list of
+   authorities, or Microsoft's `TrustedTpm.cab`. Compare its SHA-256 with
+   the one sent, and check that its key signs the certificate below it.
+2. Add it to `EXTRA_ROOTS` or `EXTRA_INTERMEDIATES` in
+   `tools/update-ek-roots`, with the maker's name, its SHA-256 and the
+   address; the script fetches it again each time and stops if it changed.
+3. Run `tools/update-ek-roots`, check `git diff ekroots/MANIFEST`, and
+   commit, as [below](#refreshing-the-ek-roots).
+
+Receivers have it once they build lac-verify again; until then they add it
+with `--ek-roots-add`.
 
 ## Refreshing the EK roots
 

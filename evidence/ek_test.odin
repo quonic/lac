@@ -288,6 +288,22 @@ a_supplied_chain_certificate_is_not_matched_by_key_identifier :: proc(t: ^testin
 	testing.expect_value(t, check.issuer_matched_by, "key_id")
 }
 
+// AMD names its RSA and its ECC authority alike ("PRG-RN"). Where only the
+// one of the wrong kind is there, the issuer is unknown: its key did not
+// sign the certificate, which is not a signature lac cannot check.
+@(test)
+an_issuer_named_alike_with_a_key_of_another_kind_is_not_the_issuer :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	rsa, issuer := SWTPM_EK_RSA, SWTPM_ISSUER
+	issuer_store: Trust_Store
+	trust_store_add_file(&issuer_store, issuer)
+	ecc_authority, _ := x509.parse(PLUTON[.Device_CA])
+	testing.expect_value(t, check_signature(issuer_store.intermediates[0], &ecc_authority, false), x509.Error.Signature_Invalid)
+	leaf, _ := x509.parse(rsa)
+	testing.expect_value(t, check_signature(&leaf, &ecc_authority, true), x509.Error.Signature_Invalid)
+	testing.expect_value(t, check_signature(&leaf, issuer_store.intermediates[0], false), x509.Error.None)
+}
+
 @(test)
 certificates_one_after_another_are_split :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
