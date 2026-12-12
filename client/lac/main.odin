@@ -9,6 +9,7 @@ package main
 //   lac report <after> <nonce>
 //   lac attest <nonce>
 //   lac eventlog [firmware|systemd|ima]
+//   lac certificates [chain|supplied|supplied_chain]
 //   lac activate <challenge>
 //
 // "run" registers and then turns into the command, after waiting a few
@@ -24,7 +25,9 @@ package main
 // are for a process of the session to run; under Wine, the game itself can.
 // "eventlog" prints every piece of the named event log that
 // lac_event_log_of() returns, one per line, or of every log lacd hands out
-// if none is named; "activate" prints what lac_activate() returns.
+// if none is named; "certificates" does the same for the lists of
+// certificates lac_certificates() returns, every list if none is named;
+// "activate" prints what lac_activate() returns.
 //
 // lacd is looked for at $LAC_SOCKET, or at /run/lac/lacd.sock.
 //
@@ -91,6 +94,18 @@ main :: proc() {
 			linux.exit(0)
 		}
 		usage()
+	case "certificates":
+		switch {
+		case len(args) == 2:
+			for list in CERTIFICATE_LISTS {
+				fetch_certificates_or_exit(list)
+			}
+			linux.exit(0)
+		case len(args) == 3 && is_certificate_list(string(args[2])):
+			fetch_certificates_or_exit(string(args[2]))
+			linux.exit(0)
+		}
+		usage()
 	case "activate":
 		if len(args) != 3 {
 			usage()
@@ -106,6 +121,7 @@ usage :: proc() -> ! {
 	complain("       lac report <after> <nonce>\n")
 	complain("       lac attest <nonce>\n")
 	complain("       lac eventlog [firmware|systemd|ima]\n")
+	complain("       lac certificates [chain|supplied|supplied_chain]\n")
 	complain("       lac activate <challenge>\n")
 	linux.exit(2)
 }
@@ -250,6 +266,48 @@ fetch_event_log :: proc(log: string) -> (problem: string) {
 		size, has_size := number_field(reply, `"size":`)
 		hex_length := string_field_length(reply, `"data":"`)
 		if !has_size || hex_length <= 0 || hex_length % 2 != 0 {
+			return "lacd gave no usable answer"
+		}
+		print_reply(reply)
+		offset += hex_length / 2
+		if offset >= size {
+			return ""
+		}
+	}
+}
+
+CERTIFICATE_LISTS := [?]string{"chain", "supplied", "supplied_chain"}
+
+is_certificate_list :: proc(name: string) -> bool {
+	for list in CERTIFICATE_LISTS {
+		if name == list {
+			return true
+		}
+	}
+	return false
+}
+
+fetch_certificates_or_exit :: proc(list: string) {
+	if problem := fetch_certificates(list); problem != "" {
+		complain("lac: ", list, " certificates: ", problem, "\n")
+		linux.exit(1)
+	}
+}
+
+// Prints every piece of one list of certificates, in order, each as lacd
+// sent it. A list with nothing in it is one piece.
+fetch_certificates :: proc(list: string) -> (problem: string) {
+	offset := 0
+	for {
+		digits: [20]u8
+		reply: string
+		reply, problem = transact(2, "certificates ", list, " ", format_decimal(digits[:], offset))
+		if problem != "" {
+			return
+		}
+		size, has_size := number_field(reply, `"size":`)
+		hex_length := string_field_length(reply, `"data":"`)
+		if !has_size || hex_length < 0 || hex_length % 2 != 0 || (hex_length == 0 && size > offset) {
 			return "lacd gave no usable answer"
 		}
 		print_reply(reply)

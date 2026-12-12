@@ -94,9 +94,11 @@ Tpm_Job :: struct {
 Tpm_Reply :: struct {
 	slot:  int,
 	reply: string, // the caller frees it
-	// What the worker read of systemd's and IMA's logs, for the event loop
-	// to serve.
+	// What the worker read of systemd's and IMA's logs, and of the
+	// certificates sent apart from attestations (nil if it did not read
+	// them), for the event loop to serve.
 	logs:  Log_Updates,
+	certificates: ^Certificates,
 }
 
 tpm_start :: proc(d: ^Daemon, serve_ima: bool) {
@@ -198,8 +200,10 @@ activation_reply :: proc(d: ^Daemon, slot: int, argument: string) -> string {
 take_tpm_replies :: proc(d: ^Daemon) {
 	for result in worker_take(&d.tpm.worker) {
 		// Before the attestation is sent, so that the logs are served at
-		// least as far as it says they are.
+		// least as far as it says they are, and the certificates as they
+		// were when it was made.
 		take_log_updates(d, result.logs)
+		take_certificates(d, result.certificates)
 		if result.slot >= 0 {
 			d.tpm.busy = false
 			reply_to_client(d, result.slot, result.reply)
@@ -215,16 +219,21 @@ run_tpm_job :: proc(state: rawptr, job: ^Tpm_Job) -> Tpm_Reply {
 	defer delete(job.argument)
 	reply := ""
 	logs: Log_Updates
+	certificates: ^Certificates
 	switch job.request {
 	case .Open:
 		tpm.open(device)
 		_, logs = update_runtime_logs(t, 0)
+		certificates = read_certificates(device)
 	case .Attest:
 		reply, logs = attest(t, job)
+		// Read each time, since the machine's may be fetched while lacd
+		// runs: lacd starts before the network is up.
+		certificates = read_certificates(device)
 	case .Activate:
 		reply = activate(device, transmute([]u8)job.argument)
 	}
-	return {job.slot, strings.clone(reply), logs}
+	return {job.slot, strings.clone(reply), logs, certificates}
 }
 
 @(private = "file")
@@ -241,13 +250,10 @@ attest :: proc(t: ^Tpm, job: ^Tpm_Job) -> (reply: string, logs: Log_Updates) {
 	// After the quote, so that what is read holds all it covers.
 	states: [evidence.Measurement_Log]evidence.Log_State
 	states, logs = update_runtime_logs(t, job.firmware_log_size)
-	// Read each time, since they may be fetched while lacd runs: lacd starts
-	// before the network is up.
-	supplied, supplied_chain := tpm.read_supplied(allocator = context.temp_allocator)
 	b := strings.builder_make(context.temp_allocator)
 	evidence.write_attestation(
 		&b, job.argument, job.public_key[:], job.checkpoint, device.ak[:], quote, signature[:], values,
-		device.endorsement.keys[:], device.endorsement.chain[:], supplied, supplied_chain, job.cmdline, states,
+		device.endorsement.keys[:], job.cmdline, states,
 	)
 	return strings.to_string(b), logs
 }

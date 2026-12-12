@@ -11,6 +11,8 @@
  *   attest <nonce> <file>           store lac_attest()'s reply in <file>
  *   eventlog <offset> <file>        store lac_event_log()'s reply in <file>
  *   eventlog <log> <offset> <file>  store lac_event_log_of()'s reply in <file>
+ *   certificates <list> <offset> <file>
+ *                                   store lac_certificates()'s reply in <file>
  *   activate <challenge> <file>     store lac_activate()'s reply in <file>
  *
  * answering each with "ok <bytes>" or "failed <errno name>".
@@ -49,6 +51,7 @@ static void answer(long n, const char *file)
 int main(int argc, char **argv)
 {
 	char line[LAC_CHALLENGE_MAX + 512], nonce[128], file[256], log[16];
+	char list[16];
 	static char challenge[LAC_CHALLENGE_MAX + 2];
 	uint64_t session = 0, after, offset;
 	int err;
@@ -74,6 +77,8 @@ int main(int argc, char **argv)
 			answer(lac_event_log(argv[1], offset, reply, sizeof(reply)), file);
 		else if (sscanf(line, "eventlog %15s %" SCNu64 " %255s", log, &offset, file) == 3)
 			answer(lac_event_log_of(argv[1], log, offset, reply, sizeof(reply)), file);
+		else if (sscanf(line, "certificates %15s %" SCNu64 " %255s", list, &offset, file) == 3)
+			answer(lac_certificates(argv[1], list, offset, reply, sizeof(reply)), file);
 		else if (sscanf(line, "activate %1537s %255s", challenge, file) == 2)
 			answer(lac_activate(argv[1], challenge, reply, sizeof(reply)), file);
 		else

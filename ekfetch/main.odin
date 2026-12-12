@@ -3,8 +3,8 @@ package main
 
 // lac-ek-fetch fetches the EK certificates of a TPM that holds none, from
 // the TPM's maker, with the certificates of the chain above them, and keeps
-// them where lacd sends them along from with every attestation
-// (tpm.SUPPLIED_EK_DIRECTORY, /var/lib/lac/ek). Firmware TPMs, AMD's and
+// them where lacd reads them from at every attestation, to send apart from
+// it (tpm.SUPPLIED_EK_DIRECTORY, /var/lib/lac/ek). Firmware TPMs, AMD's and
 // Intel's, mostly hold no certificate; their makers hand it out online, at
 // an address made from the EK's public key (evidence/ek_url.odin).
 //

@@ -11,8 +11,8 @@ package main
 //   lac-verify report --nonce N [--after A] [--key K] [--chain C]
 //                     [--checkpoint L:C] [--require R,...] < report
 //   lac-verify attest --nonce N --key K [--ak A] [--event-log F]
-//                     [--ek-roots D] [--ek-roots-add D] [--ek-cert C]
-//                     [--ek-chain L] [--crl L] < attestation
+//                     [--certificates F] [--ek-roots D] [--ek-roots-add D]
+//                     [--ek-cert C] [--ek-chain L] [--crl L] < attestation
 //   lac-verify challenge --ak A --ek E
 //   lac-verify activation --answer S < reply
 //   lac-verify ek-url --ek E
@@ -23,9 +23,9 @@ package main
 //
 //   lac-verify nonce --state F
 //   lac-verify report --state F [--require R,...] < report
-//   lac-verify attest --state F [--event-log F] [--ek-roots D]
-//                     [--ek-roots-add D] [--ek-cert C] [--ek-chain L]
-//                     [--crl L] < attestation
+//   lac-verify attest --state F [--event-log F] [--certificates F]
+//                     [--ek-roots D] [--ek-roots-add D] [--ek-cert C]
+//                     [--ek-chain L] [--crl L] < attestation
 //   lac-verify challenge --state F
 //   lac-verify activation --state F < reply
 //
@@ -68,6 +68,12 @@ package main
 //
 // A valid attestation's verdict also says, as "ek", whether the TPM's
 // endorsement key has a certificate from a TPM maker; see evidence/ek.odin.
+// The attestation carries the certificates the TPM holds for its EKs.
+// --certificates names a file holding the pieces of the further
+// certificates "lac certificates" or lac_certificates() gave: those of the
+// TPM's chain, and those the machine keeps outside the TPM. If they cannot
+// be put together, the check is made without them, and "ek" says so as
+// "certificates_problem"; see evidence/certificates.odin.
 // The makers' authorities it checks against are built in (ekroots/);
 // --ek-roots names a directory of certificates to use instead, DER or PEM,
 // those that issued themselves as roots; --ek-roots-add names one to check
@@ -241,12 +247,13 @@ take_checkpoint :: proc(options: ^map[string]string) -> (last: u64, chain: strin
 // Where an attestation's event log, EK certificates and revocation lists
 // are checked from.
 Sources :: struct {
-	log_path, roots_path, added_path, cert_path, chain_path, crl_path: string,
-	has_log, has_roots, has_added, has_cert, has_chain, has_crl:       bool,
+	log_path, certificates_path, roots_path, added_path, cert_path, chain_path, crl_path: string,
+	has_log, has_certificates, has_roots, has_added, has_cert, has_chain, has_crl:       bool,
 }
 
 take_sources :: proc(options: ^map[string]string) -> (sources: Sources) {
 	sources.log_path, sources.has_log = take_option(options, "event-log")
+	sources.certificates_path, sources.has_certificates = take_option(options, "certificates")
 	sources.roots_path, sources.has_roots = take_option(options, "ek-roots")
 	sources.added_path, sources.has_added = take_option(options, "ek-roots-add")
 	sources.cert_path, sources.has_cert = take_option(options, "ek-cert")
@@ -280,9 +287,15 @@ check_boot_and_ek :: proc(result: evidence.Attestation, sources: Sources) -> (bo
 			os.exit(2)
 		}
 	}
-	extra := evidence.Ek_Extra {
-		supplied       = result.ek_supplied,
-		supplied_chain = result.ek_chain_supplied,
+	extra: evidence.Ek_Extra
+	chain: [][]u8
+	certificates_problem: string
+	if sources.has_certificates {
+		lists: [evidence.Certificate_List][][]u8
+		lists, certificates_problem = read_certificates(sources.certificates_path)
+		chain = lists[.Chain]
+		extra.supplied = lists[.Supplied]
+		extra.supplied_chain = lists[.Supplied_Chain]
 	}
 	if sources.has_cert {
 		extra.receiver = read_certificate(sources.cert_path)
@@ -294,10 +307,27 @@ check_boot_and_ek :: proc(result: evidence.Attestation, sources: Sources) -> (bo
 			os.exit(2)
 		}
 	}
-	ek = evidence.check_ek(result.ek, result.ek_chain, extra, &store)
+	ek = evidence.check_ek(result.ek, chain, extra, &store)
 	if !sources.has_roots {
 		ek.roots_as_of = ekroots.as_of()
 	}
+	ek.certificates_problem = certificates_problem
+	return
+}
+
+// The lists of certificates in the file at `path`, put together from the
+// pieces lacd sent; none if they cannot be, and why.
+read_certificates :: proc(path: string) -> (lists: [evidence.Certificate_List][][]u8, problem: string) {
+	text, err := os.read_entire_file(path, context.allocator)
+	if err != nil {
+		fmt.eprintfln("lac-verify: cannot read %s", path)
+		os.exit(2)
+	}
+	// In hex, with the rest of each piece.
+	if len(text) > 3 * len(evidence.Certificate_List) * evidence.MAX_CERTIFICATE_LIST {
+		return {}, "too large"
+	}
+	lists, _, problem = evidence.assemble_certificates(string(text))
 	return
 }
 
@@ -546,10 +576,11 @@ usage :: proc() -> ! {
 	fmt.eprintln("                         [--checkpoint <last>:<chain>] [--require iommu] < report")
 	fmt.eprintln("       lac-verify report --state <file> [--require iommu,heartbeat] < report")
 	fmt.eprintln("       lac-verify attest --nonce <nonce> --key <key> [--ak <tpm key>] [--event-log <file>]")
+	fmt.eprintln("                         [--certificates <file>] [--ek-roots <directory>] [--ek-roots-add <directory>]")
+	fmt.eprintln("                         [--ek-cert <file>] [--ek-chain <file or directory>] [--crl <file or directory>]")
+	fmt.eprintln("                         < attestation")
+	fmt.eprintln("       lac-verify attest --state <file> [--event-log <file>] [--certificates <file>]")
 	fmt.eprintln("                         [--ek-roots <directory>] [--ek-roots-add <directory>] [--ek-cert <file>]")
-	fmt.eprintln("                         [--ek-chain <file or directory>] [--crl <file or directory>] < attestation")
-	fmt.eprintln("       lac-verify attest --state <file> [--event-log <file>] [--ek-roots <directory>]")
-	fmt.eprintln("                         [--ek-roots-add <directory>] [--ek-cert <file>]")
 	fmt.eprintln("                         [--ek-chain <file or directory>] [--crl <file or directory>] < attestation")
 	fmt.eprintln("       lac-verify challenge --ak <tpm key> --ek <endorsement key>")
 	fmt.eprintln("       lac-verify challenge --state <file>")

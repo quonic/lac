@@ -74,12 +74,15 @@ then Wine, Wine's server, and the game, so all of them are in the session.
   the last Wine process of a prefix exits, so one left over from the last
   launch is gone by then. If it stays, `lac run` says so and starts the
   command; the game's connection to it is reported as `connect_out`.
-- `lac report <after> <nonce>`, `lac attest <nonce>`, `lac eventlog` and
-  `lac activate <challenge>` print exactly what `lac_report()`,
-  `lac_attest()`, `lac_event_log_of()` and `lac_activate()` return
-  (`lac eventlog` every piece of every event log lacd hands out, one per
-  line, or of one with `lac eventlog firmware|systemd|ima`), for a process
-  of the session to run and pass on. Wine starts Linux programs as well as Windows
+- `lac report <after> <nonce>`, `lac attest <nonce>`, `lac eventlog`,
+  `lac certificates` and `lac activate <challenge>` print exactly what
+  `lac_report()`, `lac_attest()`, `lac_event_log_of()`,
+  `lac_certificates()` and `lac_activate()` return (`lac eventlog` every
+  piece of every event log lacd hands out, one per line, or of one with
+  `lac eventlog firmware|systemd|ima`; `lac certificates` every piece of
+  every list of certificates, or of one with
+  `lac certificates chain|supplied|supplied_chain`), for a process of the
+  session to run and pass on. Wine starts Linux programs as well as Windows
   ones, so a game under Wine can run `lac` itself.
 - `lac` is one file with no libraries to find, so that it runs inside a
   container, where the libraries are other ones. The Steam Linux Runtime
@@ -193,8 +196,9 @@ tried with the Steam Flatpak itself.
 
 ## Fetching evidence
 
-Each call takes a buffer the size of `LAC_REPLY_MAX` and returns text for the
-game to pass on unchanged. The receiver supplies the nonce or challenge.
+Each call takes a buffer the size of `LAC_REPLY_MAX`, which holds any reply
+lacd sends, and returns text for the game to pass on unchanged. The receiver
+supplies the nonce or challenge.
 
 | Call | Gives | Details |
 |---|---|---|
@@ -203,9 +207,14 @@ game to pass on unchanged. The receiver supplies the nonce or challenge.
 | `lac_activate(NULL, challenge, reply, size)` | Proof the signing TPM is the one its maker certified | [Activation](verifying.md#activation) |
 | `lac_event_log(NULL, offset, reply, size)` | A piece of the firmware's TPM event log, to learn what the machine booted | [The event log](verifying.md#the-event-log) |
 | `lac_event_log_of(NULL, log, offset, reply, size)` | The same for `log`: `"firmware"`, or `"systemd"` or `"ima"`, the logs of what was measured after boot | [The event log](verifying.md#the-event-log) |
+| `lac_certificates(NULL, list, offset, reply, size)` | A piece of a list of certificates the TPM's EK is checked against that is not in the attestation: `"chain"` (the TPM's), `"supplied"` or `"supplied_chain"` (the machine's) | [Certificates sent apart](verifying.md#certificates-sent-apart) |
 
 Only reports are needed; the rest are for a receiver that wants to know the
-machine's TPM and boot.
+machine's TPM and boot. A receiver that checks the TPM's EK certificate
+wants the certificates too: fetch every piece of each of the three lists
+right after the attestation, as with the event logs, and pass them all on.
+`lac certificates` does that and prints them, one per line; an empty list
+is one piece.
 
 ## On the wire
 
@@ -219,6 +228,7 @@ and so is the reply:
 | `report <after> <nonce>` | The records, statement and signature, one per line |
 | `attest <nonce>` | An attestation record on one line |
 | `eventlog [<log>] <offset>` | A piece of an event log on one line: `firmware` (if not named), `systemd` or `ima` |
+| `certificates <list> <offset>` | A piece of a list of certificates on one line: `chain`, `supplied` or `supplied_chain` |
 | `activate <challenge>` | The TPM's answer to the challenge, on one line |
 
 Any of them can be answered with `error <reason>` instead. A nonce is 1 to 64

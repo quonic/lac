@@ -77,6 +77,8 @@ Daemon :: struct {
 	reports:   Reports,
 	tpm:       Tpm,
 	event_log: Event_Log,
+	// Sent apart from attestations; nil until the TPM worker read them.
+	certificates: ^Certificates,
 
 	// For lacd's checks on itself; see selfcheck.odin.
 	attached:           [dynamic]Attached,
@@ -504,7 +506,8 @@ MAX_REQUEST :: 16 + 2 * MAX_CHALLENGE
 // is identified without trusting anything it says and without a pid race.
 answer :: proc(d: ^Daemon, sock: linux.Fd, slot: int, request: string) -> string {
 	verb, _, arguments := strings.partition(request, " ")
-	if verb != "register" && verb != "report" && verb != "attest" && verb != "eventlog" && verb != "activate" {
+	if verb != "register" && verb != "report" && verb != "attest" && verb != "eventlog" && verb != "certificates" &&
+	   verb != "activate" {
 		return "error unknown request"
 	}
 
@@ -528,6 +531,8 @@ answer :: proc(d: ^Daemon, sock: linux.Fd, slot: int, request: string) -> string
 		return report_reply(d, record.session, arguments)
 	case "eventlog":
 		return event_log_reply(d, arguments)
+	case "certificates":
+		return certificates_reply(d, arguments)
 	case "activate":
 		return activation_reply(d, slot, arguments)
 	}

@@ -251,6 +251,11 @@ Ek_Check :: struct {
 	// The date of the bundled authorities (ekroots.as_of), where they were
 	// checked against; set by the caller, which knows.
 	roots_as_of:       string,
+	// Why the certificates the machine sent apart from the attestation
+	// (certificates.odin) were not used, if they were given and could not
+	// be put together; set by the caller. The check is then made without
+	// them.
+	certificates_problem: string,
 	// "sha1" if the chain verified only by accepting a signature made with
 	// SHA-1, which is broken for collisions, or a revocation list signed so
 	// was relied on; "" if nothing weak was.
@@ -274,7 +279,8 @@ Ek_Check :: struct {
 Ek_Extra :: struct {
 	// EK certificates and further certificates of their chain the machine
 	// keeps outside the TPM (lac-ek-fetch fetches them from the TPM's
-	// maker), which lacd sends along in the attestation.
+	// maker), which lacd sends apart from the attestation
+	// (certificates.odin).
 	supplied:       [][]u8,
 	supplied_chain: [][]u8,
 	// An EK certificate the receiver fetched itself (--ek-cert), nil if
@@ -286,7 +292,8 @@ Ek_Extra :: struct {
 
 // Checks the EKs a TPM gave: that one of them has a certificate, that it is
 // for that key, and that it chains to a root in `store`. `chain` holds
-// further certificates the TPM gave, and `extra` those from elsewhere, each
+// further certificates the TPM gave (its chain indices, which lacd sends
+// apart from the attestation), and `extra` those from elsewhere, each
 // matched to whichever key it is for. The verdict's `certificate_from` says
 // where the certificate checked came from.
 //
@@ -604,6 +611,7 @@ write_ek_check :: proc(b: ^strings.Builder, check: Ek_Check) {
 		{"issuer_matched_by", check.issuer_matched_by},
 		{"root", check.root},
 		{"roots_as_of", check.roots_as_of},
+		{"certificates_problem", check.certificates_problem},
 		{"weak", check.weak},
 		{"revocation", check.revocation},
 		{"not_before", check.not_before},

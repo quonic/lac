@@ -39,7 +39,7 @@ EK_CHAIN_NV_FIRST :: 0x01c00100
 EK_CHAIN_NV_LAST :: 0x01c001ff
 
 // No certificate is this large; more is not read.
-MAX_NV_SIZE :: 8192
+MAX_NV_SIZE :: evidence.MAX_CERTIFICATE_SIZE
 
 // Of an EK: cannot leave this TPM, was made by it, is used through a
 // policy, decrypts only what the TPM itself made. The high range adds use
@@ -86,6 +86,9 @@ EK_TEMPLATES := [?]Ek_Template {
 	{name = "L-2", nv_index = 0x01c0000a, type = TPM_ALG_ECC, curve = TPM_ECC_NIST_P256, persistent = 0x81010002},
 	{name = "H-3", nv_index = 0x01c00016, type = TPM_ALG_ECC, curve = TPM_ECC_NIST_P384, high = true},
 }
+
+// An attestation has room for no more; see evidence.MAX_EKS.
+#assert(len(EK_TEMPLATES) <= evidence.MAX_EKS)
 
 // What the TPM has to say about its endorsement key.
 Endorsement :: struct {
@@ -170,6 +173,12 @@ create_ek :: proc(t: ^Tpm, template: Ek_Template) -> (handle: u32, public: []u8,
 	public = take_sized(&r)
 	if !r.ok || len(public) == 0 {
 		return 0, nil, false, auth_refused(r.code)
+	}
+	// Larger than any of the templates makes; no room for it in an
+	// attestation.
+	if len(public) > evidence.MAX_EK_PUBLIC {
+		flush(t, handle)
+		return 0, nil, false, false
 	}
 	return handle, clone_bytes(public), true, false
 }
