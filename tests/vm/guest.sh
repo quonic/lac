@@ -903,8 +903,17 @@ if [ -e /dev/tpmrm0 ]; then
 			eval 'attested_ek --crl "$crl/lists" &&
 				grep -q "\"ek\":{\"verified\":false,\"problem\":\"revoked\",.*\"revocation\":\"revoked\"" "$work/verdict"'
 		grep -o '"ek":{[^}]*}' "$work/verdict" | cut -c1-300
-		check "lac-verify refuses a revocation list it cannot read" \
-			eval '! attested_ek --crl "$crl/ek.pem" 2>/dev/null'
+		attested_ek --crl "$crl/ek.pem" 2>"$work/crl.err"
+		status=$?
+		check "lac-verify refuses a revocation list it cannot read, with status 2 ($status), naming the file" \
+			eval '[ $status -eq 2 ] && [ ! -s "$work/verdict" ] &&
+				grep -qx "lac-verify: not a revocation list lac-verify can read: $crl/ek.pem" "$work/crl.err"'
+		cp "$crl/ek.pem" "$crl/lists/unreadable.crl"
+		attested_ek --crl "$crl/lists" 2>"$work/crl.err"
+		status=$?
+		check "or one in a directory of them, next to one it can ($status)" \
+			eval '[ $status -eq 2 ] && grep -qx "lac-verify: not a revocation list lac-verify can read: $crl/lists/unreadable.crl" "$work/crl.err"'
+		rm "$crl/lists/unreadable.crl"
 		# The same authority added to the bundled roots, not replacing them.
 		check "an authority added to the bundled roots verifies the EK certificate, and the bundle is still used" \
 			eval 'attested --nonce "$nonce" --key "$key" --ek-roots-add "$crl/roots" --ek-cert "$crl/ek.der" <"$work/attestation" &&

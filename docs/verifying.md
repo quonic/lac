@@ -341,6 +341,34 @@ certificate, the answer is `unknown`, not `good` (and not `revoked`, since a
 delta CRL can list a certificate to take it off the list). How fresh the answer is depends on how fresh the CRLs
 are, which is the receiver's to keep.
 
+Every file given with `--crl`, and every file in a directory given with
+it, must be readable as revocation lists: DER lists one after another with
+nothing after the last, or PEM with at least one `X509 CRL` block, each list
+strict DER. An empty file is not, nor is a list cut short or a certificate.
+If one file is not readable, lac-verify checks nothing and gives no verdict,
+whatever the attestation: it prints, on standard error only,
+
+```
+lac-verify: not a revocation list lac-verify can read: <file>
+```
+
+or `lac-verify: cannot read <file>` for a file it cannot open, and exits
+with status 2. With [`--state`](#keeping-state) the state is not changed,
+so the nonce is not used up and the same reply can be checked again. This
+is on purpose: a verdict made without a list the receiver gave would say
+less than it asked for without saying so.
+
+So one list that cannot be read, from one maker, stops the checks of every
+attestation, whatever its TPM's maker, until the receiver acts: it takes
+that file out of `--crl`, or fetches it again from the address in the
+issuer's certificate and replaces it, and checks the attestation again.
+Makers do publish certificates that are not strict DER, so this can happen
+to a list fetched unchanged. A receiver that fetches lists by itself can
+check a new one before it replaces the old one, by running lac-verify with
+it on an attestation it has already checked and looking for status 2.
+While a list is left out, revocation is `unknown` for the certificates its
+issuer issued, never `good`.
+
 The roots are those of the TPM makers in the collection Microsoft publishes
 for Windows (`TrustedTpm.cab`), plus AMD roots and intermediates the
 collection leaves out, built into lac-verify from
