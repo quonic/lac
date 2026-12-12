@@ -167,6 +167,26 @@ trust_store_add_file :: proc(store: ^Trust_Store, data: []u8) {
 	}
 }
 
+// The certificates in a file: DER one after another, or PEM.
+certificates_in_file :: proc(data: []u8, allocator := context.allocator) -> [][]u8 {
+	if !bytes.has_prefix(data, transmute([]u8)string("-----BEGIN")) {
+		return split_certificates(data, allocator)
+	}
+	list := make([dynamic][]u8, allocator)
+	rest := data
+	for len(rest) > 0 {
+		block, remaining, err := pem.decode(rest, allocator)
+		if err != nil || block == nil {
+			break
+		}
+		if block.label == "CERTIFICATE" {
+			append(&list, ..split_certificates(block.data[:], allocator))
+		}
+		rest = remaining
+	}
+	return list[:]
+}
+
 // Parses a certificate for checking an EK's chain. A critical extension
 // naming certificate policies is not taken as a reason to refuse it: lac
 // asks for no particular policy, so there is nothing in it to obey, and
@@ -211,8 +231,11 @@ Ek_Check :: struct {
 	verified:          bool,
 	problem:           string,
 	template:          string,
-	// "x509:<SHA-256>" of the certificate checked.
+	// "x509:<SHA-256>" of the certificate checked, and where it came from:
+	// "tpm", "supplied" (kept by the machine outside the TPM) or "receiver"
+	// (--ek-cert).
 	certificate:       string,
+	certificate_from:  string,
 	// From the certificate: the TPM's maker, model and firmware version, as
 	// the maker wrote them, and who issued it.
 	manufacturer:      string,
@@ -243,10 +266,29 @@ Ek_Check :: struct {
 	public:            string,
 }
 
+// Certificates for the EKs from elsewhere than the TPM. Nothing about where
+// one came from makes it count for more: an EK certificate counts only if it
+// is for one of the keys and chains to a root in the store, and a further
+// certificate only as a link of such a chain, found by name, never as a
+// root (those that issued themselves are left out).
+Ek_Extra :: struct {
+	// EK certificates and further certificates of their chain the machine
+	// keeps outside the TPM (lac-ek-fetch fetches them from the TPM's
+	// maker), which lacd sends along in the attestation.
+	supplied:       [][]u8,
+	supplied_chain: [][]u8,
+	// An EK certificate the receiver fetched itself (--ek-cert), nil if
+	// none; if given, it is the only one tried. And further certificates of
+	// the chain the receiver fetched (--ek-chain).
+	receiver:       []u8,
+	receiver_chain: [][]u8,
+}
+
 // Checks the EKs a TPM gave: that one of them has a certificate, that it is
 // for that key, and that it chains to a root in `store`. `chain` holds
-// further certificates the TPM gave, and `extra` one the receiver fetched
-// itself (nil if none), which is matched to whichever key it is for.
+// further certificates the TPM gave, and `extra` those from elsewhere, each
+// matched to whichever key it is for. The verdict's `certificate_from` says
+// where the certificate checked came from.
 //
 // verify_ek_chain says how the chain is checked: the EK certificate as of
 // its own start of validity, each authority above it as of then or `now`,
@@ -257,7 +299,7 @@ Ek_Check :: struct {
 check_ek :: proc(
 	keys: []Ek,
 	chain: [][]u8,
-	extra: []u8,
+	extra: Ek_Extra,
 	store: ^Trust_Store,
 	allocator := context.allocator,
 	now := time.Time{},
@@ -277,13 +319,25 @@ check_ek :: proc(
 	Candidate :: struct {
 		key:         Ek,
 		certificate: []u8,
+		from:        string,
 	}
 	candidates := make([dynamic]Candidate, context.temp_allocator)
-	for key in keys {
-		if extra != nil {
-			append(&candidates, Candidate{key, extra})
-		} else if key.certificate != nil {
-			append(&candidates, Candidate{key, key.certificate})
+	if extra.receiver != nil {
+		for key in keys {
+			append(&candidates, Candidate{key, extra.receiver, "receiver"})
+		}
+	} else {
+		// The TPM's own first, so that where both are there, the verdict
+		// says the TPM's.
+		for key in keys {
+			if key.certificate != nil {
+				append(&candidates, Candidate{key, key.certificate, "tpm"})
+			}
+		}
+		for certificate in extra.supplied {
+			for key in keys {
+				append(&candidates, Candidate{key, certificate, "supplied"})
+			}
 		}
 	}
 	if len(candidates) == 0 {
@@ -301,10 +355,22 @@ check_ek :: proc(
 			append(&held, certificate)
 		}
 	}
+	// Those from elsewhere are links found by name, as the bundled
+	// intermediates are.
+	intermediates := make([dynamic]^x509.Certificate, context.temp_allocator)
+	append(&intermediates, ..store.intermediates[:])
+	for list in ([][][]u8{extra.supplied_chain, extra.receiver_chain}) {
+		for der in list {
+			if certificate, ok := parse_certificate(der); ok && !bytes.equal(certificate.raw_subject, certificate.raw_issuer) {
+				append(&intermediates, certificate)
+			}
+		}
+	}
 
 	first: Ek_Check
 	for candidate, i in candidates {
-		result := check_one(candidate.key, candidate.certificate, store, held[:], now)
+		result := check_one(candidate.key, candidate.certificate, store, intermediates[:], held[:], now)
+		result.certificate_from = candidate.from
 		if result.verified {
 			return result
 		}
@@ -320,7 +386,15 @@ check_ek :: proc(
 }
 
 @(private = "file")
-check_one :: proc(key: Ek, der: []u8, store: ^Trust_Store, held: []^x509.Certificate, now: time.Time) -> (check: Ek_Check) {
+check_one :: proc(
+	key: Ek,
+	der: []u8,
+	store: ^Trust_Store,
+	intermediates, held: []^x509.Certificate,
+	now: time.Time,
+) -> (
+	check: Ek_Check,
+) {
 	check.template = key.template
 	check.public = strings.clone(to_hex(key.public))
 	check.certificate = certificate_name(der)
@@ -348,7 +422,7 @@ check_one :: proc(key: Ek, der: []u8, store: ^Trust_Store, held: []^x509.Certifi
 	verified, weak, matched_by, err := verify_ek_chain(
 		leaf,
 		store.roots[:],
-		store.intermediates[:],
+		intermediates,
 		held,
 		now,
 		context.temp_allocator,
@@ -386,6 +460,17 @@ chain_problem :: proc(err: x509.Error) -> string {
 		return "unhandled critical extension"
 	}
 	return strings.to_lower(fmt.tprint(err))
+}
+
+// Whether the DER certificate `der` is for the key whose public area (a
+// TPMT_PUBLIC) is `public`; false if either cannot be read.
+certificate_is_for_key :: proc(public: []u8, der: []u8) -> bool {
+	p, parsed := parse_tpm_public(public)
+	if !parsed {
+		return false
+	}
+	certificate, err := x509.parse(der, context.temp_allocator)
+	return err == .None && same_key(p, &certificate)
 }
 
 // Whether the certificate is for the key whose public area is `public`.
@@ -511,6 +596,7 @@ write_ek_check :: proc(b: ^strings.Builder, check: Ek_Check) {
 		{"problem", check.problem},
 		{"template", check.template},
 		{"certificate", check.certificate},
+		{"certificate_from", check.certificate_from},
 		{"manufacturer", check.manufacturer},
 		{"model", check.model},
 		{"version", check.version},

@@ -12,9 +12,11 @@ package main
 //                     [--checkpoint L:C] [--require R,...] < report
 //   lac-verify attest --nonce N --key K [--ak A] [--event-log F]
 //                     [--ek-roots D] [--ek-roots-add D] [--ek-cert C]
-//                     [--crl L] < attestation
+//                     [--ek-chain L] [--crl L] < attestation
 //   lac-verify challenge --ak A --ek E
 //   lac-verify activation --answer S < reply
+//   lac-verify ek-url --ek E
+//   lac-verify ek-url --cert C
 //
 // With --state F, lac-verify keeps that in the file F instead, one per game
 // being followed, and hands out the nonces itself:
@@ -22,8 +24,8 @@ package main
 //   lac-verify nonce --state F
 //   lac-verify report --state F [--require R,...] < report
 //   lac-verify attest --state F [--event-log F] [--ek-roots D]
-//                     [--ek-roots-add D] [--ek-cert C] [--crl L]
-//                     < attestation
+//                     [--ek-roots-add D] [--ek-cert C] [--ek-chain L]
+//                     [--crl L] < attestation
 //   lac-verify challenge --state F
 //   lac-verify activation --state F < reply
 //
@@ -72,7 +74,12 @@ package main
 // against as well, for an authority newer than the built-in ones. The
 // verdict's "roots_as_of" says how old the built-in ones are, where they
 // were used. --ek-cert names a file with the EK
-// certificate, for a TPM that does not hold its own. --crl names a file of
+// certificate, for a TPM that does not hold its own, and --ek-chain a file
+// or directory of further certificates of its chain the receiver fetched:
+// these count only as links between the EK certificate and a root, never as
+// roots, so they can come from anywhere. The machine can send both along
+// itself (lac-ek-fetch), and "ek-url" prints where the makers that hand
+// them out online have them; see ek_url.odin. --crl names a file of
 // certificate revocation lists, or a directory of them, DER or PEM, from the
 // makers' authorities; without it, whether the certificate was revoked is
 // "unknown". Either way, the attestation stays valid if the check fails.
@@ -85,9 +92,16 @@ package main
 // which has lacd answer it ("lac activate" or lac_activate()); the answer
 // is kept, and "activation" checks lacd's reply against it. See
 // evidence/credential.odin.
+//
+// "ek-url --ek" prints where AMD and Intel, which hand out their firmware
+// TPMs' EK certificates online, would have the certificate for an EK, from
+// the "ek" "public" of a verdict: {"amd":"<url>","intel":"<url>"}. The
+// receiver fetches them itself (the other maker's address finds nothing)
+// and passes what it got with --ek-cert. "ek-url --cert" prints where a
+// certificate says its issuer's certificate is, {"issuers":["<url>",...]},
+// to fetch for --ek-chain. See evidence/ek_url.odin.
 
 import "core:crypto"
-import "core:encoding/pem"
 import "core:fmt"
 import "core:os"
 import "core:strings"
@@ -104,7 +118,7 @@ main :: proc() {
 		usage()
 	}
 	switch args[0] {
-	case "nonce", "report", "attest", "challenge", "activation":
+	case "nonce", "report", "attest", "challenge", "activation", "ek-url":
 	case:
 		usage()
 	}
@@ -125,6 +139,8 @@ main :: proc() {
 		make_challenge(&options)
 	case "activation":
 		check_activation(&options)
+	case "ek-url":
+		print_ek_urls(&options)
 	}
 	nonce, has_nonce := take_option(&options, "nonce")
 	if !has_nonce {
@@ -225,8 +241,8 @@ take_checkpoint :: proc(options: ^map[string]string) -> (last: u64, chain: strin
 // Where an attestation's event log, EK certificates and revocation lists
 // are checked from.
 Sources :: struct {
-	log_path, roots_path, added_path, cert_path, crl_path: string,
-	has_log, has_roots, has_added, has_cert, has_crl:      bool,
+	log_path, roots_path, added_path, cert_path, chain_path, crl_path: string,
+	has_log, has_roots, has_added, has_cert, has_chain, has_crl:       bool,
 }
 
 take_sources :: proc(options: ^map[string]string) -> (sources: Sources) {
@@ -234,6 +250,7 @@ take_sources :: proc(options: ^map[string]string) -> (sources: Sources) {
 	sources.roots_path, sources.has_roots = take_option(options, "ek-roots")
 	sources.added_path, sources.has_added = take_option(options, "ek-roots-add")
 	sources.cert_path, sources.has_cert = take_option(options, "ek-cert")
+	sources.chain_path, sources.has_chain = take_option(options, "ek-chain")
 	sources.crl_path, sources.has_crl = take_option(options, "crl")
 	return
 }
@@ -263,9 +280,19 @@ check_boot_and_ek :: proc(result: evidence.Attestation, sources: Sources) -> (bo
 			os.exit(2)
 		}
 	}
-	extra: []u8
+	extra := evidence.Ek_Extra {
+		supplied       = result.ek_supplied,
+		supplied_chain = result.ek_chain_supplied,
+	}
 	if sources.has_cert {
-		extra = read_certificate(sources.cert_path)
+		extra.receiver = read_certificate(sources.cert_path)
+	}
+	if sources.has_chain {
+		problem: string
+		if extra.receiver_chain, problem = ekroots.read_chain(sources.chain_path); problem != "" {
+			fmt.eprintfln("lac-verify: %s", problem)
+			os.exit(2)
+		}
 	}
 	ek = evidence.check_ek(result.ek, result.ek_chain, extra, &store)
 	if !sources.has_roots {
@@ -359,17 +386,53 @@ read_boot :: proc(path: string, result: evidence.Attestation) -> evidence.Boot {
 	)
 }
 
-// A certificate from a file, DER or PEM.
+// A certificate from a file: DER, PEM, or as Intel's address answers it
+// (evidence.certificate_from_response). Anything else is passed on as it
+// is, for the check to find it not readable.
 read_certificate :: proc(path: string) -> []u8 {
 	data, err := os.read_entire_file(path, context.allocator)
 	if err != nil {
 		fmt.eprintfln("lac-verify: cannot read %s", path)
 		os.exit(2)
 	}
-	if block, _, pem_err := pem.decode(data); pem_err == nil && block != nil {
-		return block.data[:]
+	if certificate := evidence.certificate_from_response(data); certificate != nil {
+		return certificate
 	}
 	return data
+}
+
+// Prints where the makers would have the certificate for the EK --ek gives,
+// or where the certificate in the file --cert names says its issuer's is.
+print_ek_urls :: proc(options: ^map[string]string) -> ! {
+	ek_text, has_ek := take_option(options, "ek")
+	cert_path, has_cert := take_option(options, "cert")
+	if has_ek == has_cert || len(options^) != 0 {
+		usage()
+	}
+	if has_cert {
+		b := strings.builder_make()
+		strings.write_string(&b, `{"issuers":[`)
+		for url, i in evidence.ca_issuers(read_certificate(cert_path)) {
+			fmt.sbprintf(&b, `%s"%s"`, "," if i > 0 else "", url)
+		}
+		strings.write_string(&b, "]}")
+		fmt.println(strings.to_string(b))
+		os.exit(0)
+	}
+	public := make([]u8, len(ek_text) / 2)
+	amd, intel: string
+	ok := evidence.from_hex(ek_text, public)
+	if ok {
+		amd, intel, ok = evidence.ek_certificate_urls(public)
+	}
+	if !ok {
+		fmt.println(`{"valid":false,"problem":"malformed endorsement key"}`)
+		os.exit(1)
+	}
+	b := strings.builder_make()
+	evidence.write_ek_urls(&b, amd, intel)
+	fmt.println(strings.to_string(b))
+	os.exit(0)
 }
 
 // `boot` is nil if no event log was given. `facts` is added to the verdict.
@@ -484,14 +547,16 @@ usage :: proc() -> ! {
 	fmt.eprintln("       lac-verify report --state <file> [--require iommu,heartbeat] < report")
 	fmt.eprintln("       lac-verify attest --nonce <nonce> --key <key> [--ak <tpm key>] [--event-log <file>]")
 	fmt.eprintln("                         [--ek-roots <directory>] [--ek-roots-add <directory>] [--ek-cert <file>]")
-	fmt.eprintln("                         [--crl <file or directory>] < attestation")
+	fmt.eprintln("                         [--ek-chain <file or directory>] [--crl <file or directory>] < attestation")
 	fmt.eprintln("       lac-verify attest --state <file> [--event-log <file>] [--ek-roots <directory>]")
 	fmt.eprintln("                         [--ek-roots-add <directory>] [--ek-cert <file>]")
-	fmt.eprintln("                         [--crl <file or directory>] < attestation")
+	fmt.eprintln("                         [--ek-chain <file or directory>] [--crl <file or directory>] < attestation")
 	fmt.eprintln("       lac-verify challenge --ak <tpm key> --ek <endorsement key>")
 	fmt.eprintln("       lac-verify challenge --state <file>")
 	fmt.eprintln("       lac-verify activation --answer <answer> < reply")
 	fmt.eprintln("       lac-verify activation --state <file> < reply")
 	fmt.eprintln("       lac-verify nonce --state <file>")
+	fmt.eprintln("       lac-verify ek-url --ek <endorsement key>")
+	fmt.eprintln("       lac-verify ek-url --cert <file>")
 	os.exit(2)
 }

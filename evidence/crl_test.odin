@@ -99,7 +99,7 @@ run :: proc(t: ^testing.T, c: Case, now := NOW, loc := #caller_location) -> Ek_C
 	}
 	certificate := FILES[c.ek]
 	keys := []Ek{{template = "L-1", public = public_for(certificate), certificate = certificate}}
-	check := check_ek(keys, nil, nil, &store, context.temp_allocator, now)
+	check := check_ek(keys, nil, {}, &store, context.temp_allocator, now)
 	testing.expectf(t, check.verified == c.verified, "%v %v: verified %v, %q", c.ek, c.crls, check.verified, check.problem, loc = loc)
 	testing.expectf(t, check.revocation == c.revocation, "%v %v: revocation %q", c.ek, c.crls, check.revocation, loc = loc)
 	testing.expectf(t, check.weak == c.weak, "%v %v: weak %q", c.ek, c.crls, check.weak, loc = loc)
@@ -179,7 +179,7 @@ a_crl_that_cannot_be_trusted_is_ignored :: proc(t: ^testing.T) {
 	testing.expect(t, trust_store_add_crls(&store, bad))
 	certificate := FILES[.EK_Signed_RSA]
 	keys := []Ek{{template = "L-1", public = public_for(certificate), certificate = certificate}}
-	check := check_ek(keys, nil, nil, &store, context.temp_allocator, NOW)
+	check := check_ek(keys, nil, {}, &store, context.temp_allocator, NOW)
 	testing.expect(t, check.verified)
 	testing.expect_value(t, check.revocation, "unknown")
 

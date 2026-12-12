@@ -27,8 +27,9 @@ import "core:strings"
 
 // Version 2 adds the TPM's endorsement keys and their certificates; version
 // 3 the checkpoint; version 4 the kernel command line; version 5 the size
-// of each event log.
-ATTESTATION_VERSION :: 5
+// of each event log; version 6 the EK certificates, and further
+// certificates of their chain, the machine keeps outside the TPM.
+ATTESTATION_VERSION :: 6
 
 PCR_COUNT :: 24
 
@@ -188,9 +189,13 @@ Attestation :: struct {
 	pcrs:             []string,
 	pcr_values:       []Digest,
 	// The TPM's endorsement keys and further certificates of their chain,
-	// as sent along; nothing vouches for these. See ek.odin.
+	// and the EK certificates and certificates of their chain the machine
+	// keeps outside the TPM, as sent along; nothing vouches for these. See
+	// ek.odin.
 	ek:               []Ek,
 	ek_chain:         [][]u8,
+	ek_supplied:      [][]u8,
+	ek_chain_supplied: [][]u8,
 	// The kernel command line as the machine says it is, which nothing
 	// vouches for; see read_boot.
 	cmdline:          string,
@@ -223,6 +228,8 @@ Attestation_Record :: struct {
 	pcrs:      []string,
 	ek:        []Ek_Record,
 	ek_chain:  []string,
+	ek_supplied: []string,
+	ek_chain_supplied: []string,
 	cmdline:   string,
 	logs:      map[string]Log_State,
 }
@@ -245,6 +252,8 @@ write_attestation :: proc(
 	pcrs: []Digest,
 	ek: []Ek,
 	ek_chain: [][]u8,
+	ek_supplied: [][]u8,
+	ek_chain_supplied: [][]u8,
 	cmdline: []u8,
 	logs: [Measurement_Log]Log_State,
 ) {
@@ -272,9 +281,15 @@ write_attestation :: proc(
 			fmt.sbprintf(b, `"%s"}}`, to_hex(key.certificate))
 		}
 	}
-	strings.write_string(b, `],"ek_chain":[`)
-	for certificate, i in ek_chain {
-		fmt.sbprintf(b, `%s"%s"`, "," if i > 0 else "", to_hex(certificate))
+	lists := [?]struct {
+		name:         string,
+		certificates: [][]u8,
+	}{{"ek_chain", ek_chain}, {"ek_supplied", ek_supplied}, {"ek_chain_supplied", ek_chain_supplied}}
+	for list in lists {
+		fmt.sbprintf(b, `],"%s":[`, list.name)
+		for certificate, i in list.certificates {
+			fmt.sbprintf(b, `%s"%s"`, "," if i > 0 else "", to_hex(certificate))
+		}
 	}
 	// In hex, since it can be any bytes.
 	fmt.sbprintf(b, `],"cmdline":"%s","logs":{{`, to_hex(cmdline))
@@ -395,12 +410,21 @@ verify_attestation :: proc(
 			}
 		}
 	}
-	chain := make([][]u8, len(record.ek_chain), allocator)
-	for certificate, i in record.ek_chain {
-		chain[i] = make([]u8, len(certificate) / 2, allocator)
-		if !from_hex(certificate, chain[i]) {
-			return {problem = "malformed"}
+	certificates :: proc(hex: []string, allocator := context.allocator) -> (list: [][]u8, ok: bool) {
+		list = make([][]u8, len(hex), allocator)
+		for certificate, i in hex {
+			list[i] = make([]u8, len(certificate) / 2, allocator)
+			if !from_hex(certificate, list[i]) {
+				return nil, false
+			}
 		}
+		return list, true
+	}
+	chain, chain_ok := certificates(record.ek_chain, allocator)
+	supplied, supplied_ok := certificates(record.ek_supplied, allocator)
+	chain_supplied, chain_supplied_ok := certificates(record.ek_chain_supplied, allocator)
+	if !chain_ok || !supplied_ok || !chain_supplied_ok {
+		return {problem = "malformed"}
 	}
 	cmdline := make([]u8, len(record.cmdline) / 2, allocator)
 	if !from_hex(record.cmdline, cmdline) {
@@ -417,6 +441,8 @@ verify_attestation :: proc(
 	}
 	result.ek = keys
 	result.ek_chain = chain
+	result.ek_supplied = supplied
+	result.ek_chain_supplied = chain_supplied
 	result.cmdline = string(cmdline)
 	return
 }

@@ -100,22 +100,53 @@ add_directory :: proc(store: ^evidence.Trust_Store, directory: string) -> (probl
 	return
 }
 
+// The certificates in the file at `path`, or in the files of the directory
+// at `path`, DER or PEM: further certificates of an EK's chain, which count
+// only as links (evidence.Ek_Extra).
+read_chain :: proc(path: string) -> (certificates: [][]u8, problem: string) {
+	files: []string
+	files, problem = files_at(path)
+	if problem != "" {
+		return
+	}
+	list := make([dynamic][]u8)
+	for file in files {
+		data, err := os.read_entire_file(file, context.allocator)
+		if err != nil {
+			return nil, strings.concatenate({"cannot read ", file})
+		}
+		append(&list, ..evidence.certificates_in_file(data))
+	}
+	return list[:], ""
+}
+
+// The file at `path`, or the regular files of the directory at `path`.
+@(private = "file")
+files_at :: proc(path: string) -> (files: []string, problem: string) {
+	if !os.is_directory(path) {
+		single := make([]string, 1)
+		single[0] = path
+		return single, ""
+	}
+	entries, err := os.read_all_directory_by_path(path, context.allocator)
+	if err != nil {
+		return nil, strings.concatenate({"cannot read ", path})
+	}
+	list := make([dynamic]string)
+	for entry in entries {
+		if entry.type == .Regular {
+			append(&list, entry.fullpath)
+		}
+	}
+	return list[:], ""
+}
+
 // Adds to `store` the revocation lists in the file at `path`, or in the
 // files of the directory at `path`, DER or PEM.
 add_crls :: proc(store: ^evidence.Trust_Store, path: string) -> (problem: string) {
-	files := []string{path}
-	if os.is_directory(path) {
-		entries, err := os.read_all_directory_by_path(path, context.allocator)
-		if err != nil {
-			return strings.concatenate({"cannot read ", path})
-		}
-		list := make([dynamic]string)
-		for entry in entries {
-			if entry.type == .Regular {
-				append(&list, entry.fullpath)
-			}
-		}
-		files = list[:]
+	files: []string
+	if files, problem = files_at(path); problem != "" {
+		return
 	}
 	for file in files {
 		data, err := os.read_entire_file(file, context.allocator)

@@ -1,0 +1,17 @@
+#!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# Makes a certificate whose authority information access extension names
+# where its issuer's certificate is ("CA Issuers") at an http address, an
+# https one and an ldap one (which is of no use to lac), and an OCSP
+# responder (not CA Issuers at all). Nothing here comes from a real TPM;
+# the key is thrown away.
+set -euo pipefail
+cd "$(dirname "$0")"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$work/key.pem" \
+	-subj "/CN=LAC test authority information access" -days 9000 \
+	-addext "authorityInfoAccess=OCSP;URI:http://ocsp.example.test/,caIssuers;URI:http://pki.example.test/issuer.crt,caIssuers;URI:ldap://ldap.example.test/cn=issuer,caIssuers;URI:https://pki.example.test/aia/ABCDEF0123456789" \
+	-outform DER -out aia.der 2>/dev/null

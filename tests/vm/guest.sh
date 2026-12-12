@@ -762,7 +762,7 @@ if [ -e /dev/tpmrm0 ]; then
 		grep -q "\"$register\":\"$kernel\"" "$work/verdict" || same=0
 	done
 	check "the attested register values are the ones the kernel shows" [ "$same" -eq 1 ]
-	check "an attestation is of version 5" grep -q '"type":"attestation","version":5,' "$work/attestation"
+	check "an attestation is of version 6" grep -q '"type":"attestation","version":6,' "$work/attestation"
 	check "an attestation carries the kernel command line" \
 		[ "$(field cmdline "$work/attestation")" = "$(head -c -1 /proc/cmdline | od -An -v -tx1 | tr -d ' \n')" ]
 
@@ -898,6 +898,52 @@ if [ -e /dev/tpmrm0 ]; then
 		check "without the authority, the EK certificate's issuer is unknown" \
 			eval 'attested --nonce "$nonce" --key "$key" --ek-cert "$crl/ek.der" <"$work/attestation" &&
 				grep -q "\"ek\":{\"verified\":false,\"problem\":\"unknown issuer\"" "$work/verdict"'
+
+		# --- EK certificates the machine keeps outside the TPM ---
+		# Where lac-ek-fetch puts what a firmware TPM's maker hands out,
+		# lacd reads at each attestation. The guest's files are an overlay
+		# that is thrown away.
+		supplied=/var/lib/lac/ek
+		mkdir -p "$supplied/chain"
+		cp "$crl/ek.der" "$supplied/L-1.der"
+		sleep 1
+		snonce=$(new_nonce)
+		ask attest "$snonce" "$work/supplied.attestation" || not_ok "fixture: attest ($asked)"
+		check "lacd sends along an EK certificate the machine keeps" \
+			grep -q "\"ek_supplied\":\[\"$(xxd -p "$crl/ek.der" | tr -d '\n')\"\]" "$work/supplied.attestation"
+		check "it is checked as the TPM's own are, and the verdict says where it came from" \
+			eval 'attested --nonce "$snonce" --key "$key" --ek-roots "$crl/roots" <"$work/supplied.attestation" &&
+				grep -q "\"ek\":{\"verified\":true,.*\"certificate_from\":\"supplied\"" "$work/verdict"'
+		grep -o '"ek":{[^}]*}' "$work/verdict" | cut -c1-300
+		check "without its authority, it is not verified" \
+			eval 'attested --nonce "$snonce" --key "$key" <"$work/supplied.attestation" &&
+				grep -q "\"ek\":{\"verified\":false," "$work/verdict"'
+		if [ -n "$ek_roots" ]; then
+			# swtpm's own EK certificate, with only its root known: the
+			# issuer between them comes from the machine, or from the
+			# receiver, and counts as a link.
+			mkdir -p "$work/root-only"
+			cp "$ek_roots/swtpm-localca-rootca-cert.pem" "$work/root-only/"
+			rm -f "$supplied/L-1.der"
+			cp "$ek_roots/issuercert.pem" "$work/issuer.pem"
+			openssl x509 -in "$work/issuer.pem" -outform DER -out "$supplied/chain/issuer.der" 2>/dev/null ||
+				not_ok "fixture: openssl x509"
+			sleep 1
+			snonce=$(new_nonce)
+			ask attest "$snonce" "$work/supplied.attestation" || not_ok "fixture: attest ($asked)"
+			check "the issuer the machine keeps links the TPM's EK certificate to its root" \
+				eval 'attested --nonce "$snonce" --key "$key" --ek-roots "$work/root-only" <"$work/supplied.attestation" &&
+					grep -q "\"ek\":{\"verified\":true,.*\"certificate_from\":\"tpm\"" "$work/verdict"'
+			check "so does one the receiver fetched (--ek-chain)" \
+				eval 'attested --nonce "$nonce" --key "$key" --ek-roots "$work/root-only" --ek-chain "$work/issuer.pem" <"$work/attestation" &&
+					grep -q "\"ek\":{\"verified\":true," "$work/verdict"'
+			mkdir -p "$work/whole-chain"
+			cp "$ek_roots/swtpm-localca-rootca-cert.pem" "$work/issuer.pem" "$work/whole-chain/"
+			check "a root among them is not trusted" \
+				eval 'attested --nonce "$nonce" --key "$key" --ek-roots "$crl/roots" --ek-chain "$work/whole-chain" <"$work/attestation" &&
+					grep -q "\"ek\":{\"verified\":false,\"problem\":\"unknown issuer\"" "$work/verdict"'
+		fi
+		rm -rf "$supplied"
 	else
 		echo "skipped - revocation of the EK certificate (install tpm2-tools)"
 	fi

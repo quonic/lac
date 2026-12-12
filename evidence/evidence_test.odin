@@ -298,7 +298,7 @@ make_quote :: proc(nonce: string, quoted_values, sent_values: []Digest, bitmap: 
 
 	b := strings.builder_make(context.temp_allocator)
 	write_attestation(
-		&b, nonce, key[:], CHECKPOINT, ak[:], quote[:], signature[:], sent_values, nil, nil,
+		&b, nonce, key[:], CHECKPOINT, ak[:], quote[:], signature[:], sent_values, nil, nil, nil, nil,
 		transmute([]u8)string(CMDLINE), LOGS,
 	)
 	q.record = strings.to_string(b)
@@ -358,19 +358,19 @@ a_quote_of_a_register_past_23_is_refused :: proc(t: ^testing.T) {
 	}
 }
 
-// Version 4 had the checkpoint and the kernel command line but not the
-// logs' sizes, 3 only the checkpoint, and 2 neither; lac-verify takes only
-// the version lacd writes.
+// Version 5 had all but the certificates the machine keeps outside the TPM,
+// 4 not the logs' sizes either, 3 only the checkpoint, and 2 neither;
+// lac-verify takes only the version lacd writes.
 @(test)
 an_attestation_of_an_earlier_version_is_refused :: proc(t: ^testing.T) {
 	values := some_registers()
 	q := make_quote(NONCE, values, values)
-	testing.expect(t, strings.contains(q.record, `"version":5,`))
+	testing.expect(t, strings.contains(q.record, `"version":6,`))
 	testing.expect(t, strings.contains(q.record, `"session":2,"last":4,`))
 	testing.expect(t, strings.contains(q.record, `"cmdline":"`))
 	testing.expect(t, strings.contains(q.record, `"logs":{"firmware":{"size":1234}`))
-	for version in ([]string{`"version":4,`, `"version":3,`, `"version":2,`}) {
-		older, _ := strings.replace(q.record, `"version":5,`, version, 1, context.temp_allocator)
+	for version in ([]string{`"version":5,`, `"version":4,`, `"version":3,`, `"version":2,`}) {
+		older, _ := strings.replace(q.record, `"version":6,`, version, 1, context.temp_allocator)
 		testing.expect_value(
 			t,
 			verify_attestation(older, {nonce = NONCE, key = q.key}, context.temp_allocator).problem,

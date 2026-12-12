@@ -139,10 +139,11 @@ it is (`/proc/cmdline`), which nothing vouches for, and how large each event
 log was when the quote was made; see [the event log](#the-event-log) for
 where they are used.
 
-lacd asks the TPM at most once a second. The attestation record is version 5
-(version 4 had no sizes of the logs, 3 no command line either, and 2 no
-checkpoint either); lac-verify takes only that version and answers others
-with `unsupported version`.
+lacd asks the TPM at most once a second. The attestation record is version 6
+(version 5 had no EK certificates kept outside the TPM, 4 no sizes of the
+logs either, 3 no command line either, and 2 no checkpoint either);
+lac-verify takes only that version and answers others with `unsupported
+version`.
 
 ### The checkpoint
 
@@ -194,11 +195,11 @@ and chains to a TPM maker's root:
 
 ```sh
 lac-verify attest … [--ek-roots <directory>] [--ek-roots-add <directory>] [--ek-cert <file>]
-                   [--crl <file or directory>] < attestation
+                   [--ek-chain <file or directory>] [--crl <file or directory>] < attestation
 ```
 
 ```json
-"ek":{"verified":true,"template":"L-1","certificate":"x509:9f2c…","manufacturer":"id:49465800","model":"…","version":"…",
+"ek":{"verified":true,"template":"L-1","certificate":"x509:9f2c…","certificate_from":"tpm","manufacturer":"id:49465800","model":"…","version":"…",
       "issuer":"CN=Infineon OPTIGA(TM) RSA Manufacturing CA …","issuer_matched_by":"name","root":"CN=Infineon OPTIGA(TM) RSA Root CA,…","roots_as_of":"2026-11-17",
       "revocation":"good","not_before":"…","not_after":"…","public":"0001000b…"}
 ```
@@ -209,6 +210,7 @@ lac-verify attest … [--ek-roots <directory>] [--ek-roots-add <directory>] [--e
 | `problem` | Why not: `no endorsement key`, `no certificate`, `certificate not readable`, `malformed endorsement key`, `key does not match`, `unknown issuer`, `unsupported signature algorithm`, `bad signature`, `unhandled critical extension`, `revoked` |
 | `template` | Which TCG template the key was made from: `L-1` (RSA 2048), `L-2` (ECC P-256), `H-3` (ECC P-384) |
 | `certificate` | `x509:` and the SHA-256 of the certificate |
+| `certificate_from` | Where it came from: `tpm`, `supplied` (kept by the machine outside the TPM; see [below](#certificates-from-elsewhere)) or `receiver` (`--ek-cert`) |
 | `manufacturer`, `model`, `version` | What the certificate says the TPM is, as the TCG's attributes write it |
 | `issuer`, `root` | The authority that issued the certificate, and the root it chains to |
 | `issuer_matched_by` | Where the chain verified, how the certificate's issuer was found: `name`, or `key_id` for a certificate the TPM holds (see below) |
@@ -224,8 +226,9 @@ valid; whether to accept a TPM without a verified EK is for the receiver to
 decide.
 
 The chain is made of the built-in authorities (and those of `--ek-roots-add`
-or `--ek-roots`) and the certificates of its chain the TPM holds, which lacd
-reads along with the EK certificates. Its dates are checked like this:
+or `--ek-roots`), the certificates of its chain the TPM holds, which lacd
+reads along with the EK certificates, and those from the machine or the
+receiver ([below](#certificates-from-elsewhere)). Its dates are checked like this:
 
 - The EK certificate is checked as of its own `not_before`. It is a maker's
   statement about a key it made, which does not stop being true when an
@@ -305,7 +308,78 @@ ones it has are. A TPM whose authority is newer than them fails with
 the built-in ones, and `--ek-roots` against those in a directory instead.
 Both read DER or PEM, and take those that issued themselves as roots. Some
 firmware TPMs keep no certificate; their makers hand it out online, and
-`--ek-cert` passes one in. lac-verify fetches nothing itself.
+the machine or the receiver can fetch it; see below. lac-verify fetches
+nothing itself.
+
+### Certificates from elsewhere
+
+An EK certificate proves itself: only the maker's authority can have signed
+it, so it does not matter who fetched it or how. What lac-verify checks
+does not depend on the machine telling the truth: that the certificate
+chains to a root lac-verify was given, that it is for the EK in the
+attestation (`key does not match` otherwise), and, with
+[activation](#activation), that the TPM that signed the quote holds that
+EK. A certificate for another TPM fails the second check, or, sent with
+that TPM's EK, the third.
+
+So the certificates can come from anywhere:
+
+- **From the TPM.** lacd reads those the TPM holds, as the TCG has makers
+  keep them, with any further certificates of their chain.
+- **From the machine.** Firmware TPMs (AMD's and Intel's, built into the
+  processor) mostly hold none. `lac-ek-fetch` fetches the EK certificate
+  from the TPM's maker, with the certificates of the chain above it, into
+  `/var/lib/lac/ek`, and lacd sends them along with every attestation
+  (`certificate_from` `supplied`); see
+  [installing.md](installing.md#ek-certificates-for-firmware-tpms).
+- **From the receiver.** `--ek-cert` passes an EK certificate the receiver
+  fetched, and `--ek-chain` further certificates of its chain, in a file or
+  directory, DER or PEM. With `--ek-cert`, it is the only EK certificate
+  tried. `lac-verify ek-url` says where the makers have them; see
+  [below](#fetching-an-ek-certificate).
+
+The certificates of the chain from the machine or from `--ek-chain` count
+only as links between the EK certificate and a root, found by name: one
+that issued itself is left out, and none is ever a root. Only a root makes
+a chain trusted, and roots come from the bundle, `--ek-roots-add` or
+`--ek-roots`, which the receiver chooses. Nor can any of them be the EK
+certificate's issuer by key identifier, as a certificate the TPM holds can
+(above).
+
+### Fetching an EK certificate
+
+AMD and Intel hand out their firmware TPMs' EK certificates online, at an
+address made from the EK's public key, as tpm2-tools'
+`tpm2_getekcertificate` makes it. A receiver that would rather not depend on
+the machine to fetch it does so itself:
+
+```sh
+lac-verify ek-url --ek <ek public>
+```
+
+```json
+{"amd":"https://ftpm.amd.com/pki/aia/a9f1…","intel":"https://ekop.intel.com/ekcertservice/aowZ…%3D"}
+```
+
+with `public` from the verdict's `ek`. The attestation does not say who made
+the TPM; the other maker's address finds nothing, so the receiver tries
+both. What comes back, DER, PEM or Intel's JSON, is passed with `--ek-cert`
+as it is. If the certificate's issuer is not among the roots and
+intermediates lac-verify has, the certificate says where to fetch it:
+
+```sh
+lac-verify ek-url --cert <file>
+```
+
+```json
+{"issuers":["http://ftpm.amd.com/pki/aia/CC5A…"]}
+```
+
+and those go to `--ek-chain`, a certificate at a time up to a root
+lac-verify knows. lac-verify still fetches nothing: the receiver chooses
+whether and when to ask the maker, and can keep what it fetched by the EK
+(the certificate does not change). Asking tells the maker which TPM is
+being asked about, and from where.
 
 A verified EK says that a TPM maker made a TPM with this key. That the TPM
 that signed the quote is that TPM takes one more round trip.

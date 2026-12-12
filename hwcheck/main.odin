@@ -8,6 +8,7 @@ package main
 //
 //   lac-hwcheck [--save <directory>] [--ek-roots <directory>]
 //               [--ek-roots-add <directory>] [--ek-cert <file>]
+//               [--ek-chain <file or directory>] [--ek-supplied <directory>]
 //               [--endorsement-auth <file>]
 //
 // It loads no eBPF and needs no lacd, so it does nothing a machine you care
@@ -30,6 +31,13 @@ package main
 // --ek-cert names a file with the EK certificate, DER or PEM, for a TPM that
 // does not hold its own: firmware TPMs, whose makers hand the certificate out
 // online instead. tpm2_getekcertificate from tpm2-tools fetches it.
+// --ek-chain names a file or directory of further certificates of its chain,
+// which count only as links, never as roots, as lac-verify's option does.
+//
+// The EK certificates the machine keeps outside the TPM, which lac-ek-fetch
+// fetches and lacd sends along, are read from /var/lib/lac/ek as lacd reads
+// them, or from the directory --ek-supplied names (with its "chain"
+// directory), and checked as a receiver checks them.
 //
 // --endorsement-auth names a file with the endorsement hierarchy's password,
 // for a machine whose owner set one, as lacd is given it (one newline at the
@@ -61,6 +69,8 @@ saved: map[string]string
 roots_directory := ""
 added_roots_directory := ""
 certificate_file := ""
+chain_path := ""
+supplied_directory := tpm.SUPPLIED_EK_DIRECTORY
 endorsement_auth_file := ""
 
 ok :: proc(description: string) {
@@ -99,11 +109,16 @@ main :: proc() {
 			added_roots_directory = args[1]
 		case len(args) >= 2 && args[0] == "--ek-cert":
 			certificate_file = args[1]
+		case len(args) >= 2 && args[0] == "--ek-chain":
+			chain_path = args[1]
+		case len(args) >= 2 && args[0] == "--ek-supplied":
+			supplied_directory = args[1]
 		case len(args) >= 2 && args[0] == "--endorsement-auth":
 			endorsement_auth_file = args[1]
 		case:
 			fmt.eprintln("usage: lac-hwcheck [--save <directory>] [--ek-roots <directory>]")
 			fmt.eprintln("                   [--ek-roots-add <directory>] [--ek-cert <file>]")
+			fmt.eprintln("                   [--ek-chain <file or directory>] [--ek-supplied <directory>]")
 			fmt.eprintln("                   [--endorsement-auth <file>]")
 			os.exit(2)
 		}
@@ -187,10 +202,11 @@ check_tpm :: proc() {
 	if ima_log.too_large {
 		logs[.Ima] = {problem = "too large"}
 	}
+	supplied, supplied_chain := tpm.read_supplied(supplied_directory)
 	b := strings.builder_make()
 	evidence.write_attestation(
 		&b, nonce, key[:], checkpoint, t.ak[:], quote, signature[:], values,
-		t.endorsement.keys[:], t.endorsement.chain[:], tpm.read_kernel_cmdline(), logs,
+		t.endorsement.keys[:], t.endorsement.chain[:], supplied, supplied_chain, tpm.read_kernel_cmdline(), logs,
 	)
 	attestation := strings.to_string(b)
 	saved["attestation.json"] = attestation
@@ -309,20 +325,42 @@ check_endorsement :: proc(t: ^tpm.Tpm, result: evidence.Attestation) {
 	for certificate, i in e.chain {
 		saved[fmt.aprintf("ek-chain-%d.der", i)] = string(certificate)
 	}
-	extra: []u8
+	if len(result.ek_supplied) > 0 || len(result.ek_chain_supplied) > 0 {
+		note(
+			"EK certificates kept outside the TPM, in %s: %d, and %d of their chain",
+			supplied_directory, len(result.ek_supplied), len(result.ek_chain_supplied),
+		)
+	}
+	for certificate, i in result.ek_supplied {
+		saved[fmt.aprintf("ek-supplied-%d.der", i)] = string(certificate)
+	}
+	for certificate, i in result.ek_chain_supplied {
+		saved[fmt.aprintf("ek-chain-supplied-%d.der", i)] = string(certificate)
+	}
+	extra := evidence.Ek_Extra {
+		supplied       = result.ek_supplied,
+		supplied_chain = result.ek_chain_supplied,
+	}
+	if chain_path != "" {
+		problem: string
+		if extra.receiver_chain, problem = ekroots.read_chain(chain_path); !check(problem == "", fmt.aprintf("the certificates given can be read from %s", chain_path)) {
+			return
+		}
+		note("further certificates of the EK's chain given: %d", len(extra.receiver_chain))
+	}
 	if certificate_file != "" {
 		data, err := os.read_entire_file(certificate_file, context.allocator)
 		if !check(err == nil, fmt.aprintf("the EK certificate given can be read from %s", certificate_file)) {
 			return
 		}
-		extra = data
+		extra.receiver = data
 		if block, _, pem_err := pem.decode(data); pem_err == nil && block != nil {
-			extra = block.data[:]
+			extra.receiver = block.data[:]
 		}
 		note("EK certificate given: %s", certificate_file)
-	} else if !check(with_certificate > 0, "the TPM holds a certificate for its EK") {
-		note("some makers, of firmware TPMs most of all, hand it out online instead; give it with --ek-cert")
-		note("tpm2-tools fetches it: sudo tpm2_createek -G rsa -u ek.pub -c ek.ctx && sudo tpm2_getekcertificate -u ek.pub -o ek.der")
+	} else if !check(with_certificate > 0 || len(extra.supplied) > 0, "the TPM, or the machine, holds a certificate for its EK") {
+		note("some makers, of firmware TPMs most of all, hand it out online instead")
+		note("lac-ek-fetch fetches it to %s, where lacd sends it along from; or give it with --ek-cert", tpm.SUPPLIED_EK_DIRECTORY)
 		return
 	}
 
@@ -352,6 +390,9 @@ check_endorsement :: proc(t: ^tpm.Tpm, result: evidence.Attestation) {
 	strings.write_byte(&b, '}')
 	saved["ek.json"] = strings.to_string(b)
 
+	if ek.certificate_from != "" {
+		note("EK certificate checked: %s (from: %s)", ek.certificate, ek.certificate_from)
+	}
 	check(ek.problem != "certificate not readable", "the EK certificate can be read")
 	check(ek.problem != "key does not match", "the EK certificate is for the key the TPM makes")
 	if !check(ek.verified, "the EK certificate chains to a TPM maker's root lac knows") {

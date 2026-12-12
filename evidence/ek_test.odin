@@ -87,7 +87,7 @@ an_rsa_ek_certificate_verifies :: proc(t: ^testing.T) {
 	store := swtpm_store()
 	certificate := SWTPM_EK_RSA
 	keys := []Ek{{template = "L-1", nv_index = 0x01c00002, public = public_for(certificate), certificate = certificate}}
-	check := check_ek(keys, nil, nil, &store, context.temp_allocator)
+	check := check_ek(keys, nil, {}, &store, context.temp_allocator)
 	testing.expect_value(t, check.problem, "")
 	testing.expect(t, check.verified)
 	testing.expect_value(t, check.template, "L-1")
@@ -108,7 +108,7 @@ an_ecc_ek_certificate_verifies :: proc(t: ^testing.T) {
 		{template = "L-1", nv_index = 0x01c00002, public = public_for(rsa)},
 		{template = "H-3", nv_index = 0x01c00016, public = public_for(ecc), certificate = ecc},
 	}
-	check := check_ek(keys, nil, nil, &store, context.temp_allocator)
+	check := check_ek(keys, nil, {}, &store, context.temp_allocator)
 	testing.expect(t, check.verified)
 	testing.expect_value(t, check.template, "H-3")
 }
@@ -122,7 +122,7 @@ an_unknown_issuer_is_not_verified :: proc(t: ^testing.T) {
 	trust_store_add_file(&store, root)
 	certificate := SWTPM_EK_RSA
 	keys := []Ek{{template = "L-1", public = public_for(certificate), certificate = certificate}}
-	check := check_ek(keys, nil, nil, &store, context.temp_allocator)
+	check := check_ek(keys, nil, {}, &store, context.temp_allocator)
 	testing.expect(t, !check.verified)
 	testing.expect_value(t, check.problem, "unknown issuer")
 	// What it found is still said, so that the missing issuer can be named.
@@ -133,7 +133,7 @@ an_unknown_issuer_is_not_verified :: proc(t: ^testing.T) {
 	issuer := SWTPM_ISSUER
 	chain_store: Trust_Store
 	trust_store_add_file(&chain_store, issuer)
-	check = check_ek(keys, chain_store_der(&chain_store), nil, &store, context.temp_allocator)
+	check = check_ek(keys, chain_store_der(&chain_store), {}, &store, context.temp_allocator)
 	testing.expect_value(t, check.problem, "")
 	testing.expect(t, check.verified)
 }
@@ -156,7 +156,7 @@ a_certificate_for_another_key_does_not_match :: proc(t: ^testing.T) {
 	store := swtpm_store()
 	rsa, ecc := SWTPM_EK_RSA, SWTPM_EK_ECC
 	keys := []Ek{{template = "L-1", public = public_for(rsa), certificate = ecc}}
-	check := check_ek(keys, nil, nil, &store, context.temp_allocator)
+	check := check_ek(keys, nil, {}, &store, context.temp_allocator)
 	testing.expect(t, !check.verified)
 	testing.expect_value(t, check.problem, "key does not match")
 
@@ -166,7 +166,7 @@ a_certificate_for_another_key_does_not_match :: proc(t: ^testing.T) {
 	copy(changed, public)
 	changed[len(changed) - 1] ~= 1
 	keys = []Ek{{template = "L-1", public = changed, certificate = rsa}}
-	check = check_ek(keys, nil, nil, &store, context.temp_allocator)
+	check = check_ek(keys, nil, {}, &store, context.temp_allocator)
 	testing.expect_value(t, check.problem, "key does not match")
 }
 
@@ -176,16 +176,16 @@ what_cannot_be_read_fails :: proc(t: ^testing.T) {
 	store := swtpm_store()
 	rsa := SWTPM_EK_RSA
 	garbage := transmute([]u8)string("not a certificate")
-	check := check_ek([]Ek{{template = "L-1", public = public_for(rsa), certificate = garbage}}, nil, nil, &store, context.temp_allocator)
+	check := check_ek([]Ek{{template = "L-1", public = public_for(rsa), certificate = garbage}}, nil, {}, &store, context.temp_allocator)
 	testing.expect_value(t, check.problem, "certificate not readable")
 
 	// A certificate cut short.
-	check = check_ek([]Ek{{template = "L-1", public = public_for(rsa), certificate = rsa[:len(rsa) - 1]}}, nil, nil, &store, context.temp_allocator)
+	check = check_ek([]Ek{{template = "L-1", public = public_for(rsa), certificate = rsa[:len(rsa) - 1]}}, nil, {}, &store, context.temp_allocator)
 	testing.expect_value(t, check.problem, "certificate not readable")
 
-	check = check_ek(nil, nil, nil, &store, context.temp_allocator)
+	check = check_ek(nil, nil, {}, &store, context.temp_allocator)
 	testing.expect_value(t, check.problem, "no endorsement key")
-	check = check_ek([]Ek{{template = "L-1", public = public_for(rsa)}}, nil, nil, &store, context.temp_allocator)
+	check = check_ek([]Ek{{template = "L-1", public = public_for(rsa)}}, nil, {}, &store, context.temp_allocator)
 	testing.expect_value(t, check.problem, "no certificate")
 	testing.expect(t, check.public != "")
 }
@@ -199,10 +199,93 @@ a_certificate_fetched_elsewhere_is_matched_to_its_key :: proc(t: ^testing.T) {
 		{template = "L-1", public = public_for(rsa)},
 		{template = "H-3", public = public_for(ecc)},
 	}
-	check := check_ek(keys, nil, ecc, &store, context.temp_allocator)
+	check := check_ek(keys, nil, {receiver = ecc}, &store, context.temp_allocator)
 	testing.expect_value(t, check.problem, "")
 	testing.expect(t, check.verified)
 	testing.expect_value(t, check.template, "H-3")
+}
+
+@(test)
+a_certificate_the_machine_supplies_is_checked_like_the_tpms :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	store := swtpm_store()
+	rsa, ecc := SWTPM_EK_RSA, SWTPM_EK_ECC
+	keys := []Ek {
+		{template = "L-1", public = public_for(rsa)},
+		{template = "H-3", public = public_for(ecc)},
+	}
+	// Matched to whichever key it is for, in whatever order.
+	check := check_ek(keys, nil, {supplied = {ecc, rsa}}, &store, context.temp_allocator)
+	testing.expect_value(t, check.problem, "")
+	testing.expect(t, check.verified)
+	testing.expect_value(t, check.certificate_from, "supplied")
+	b := strings.builder_make(context.temp_allocator)
+	write_ek_check(&b, check)
+	testing.expect(t, strings.contains(strings.to_string(b), `"certificate_from":"supplied",`))
+
+	// The TPM's own is checked first.
+	held := []Ek{{template = "L-1", public = public_for(rsa), certificate = rsa}, keys[1]}
+	check = check_ek(held, nil, {supplied = {ecc}}, &store, context.temp_allocator)
+	testing.expect(t, check.verified)
+	testing.expect_value(t, check.certificate_from, "tpm")
+	testing.expect_value(t, check.template, "L-1")
+
+	// One for another TPM's key counts for nothing.
+	check = check_ek(keys[:1], nil, {supplied = {ecc}}, &store, context.temp_allocator)
+	testing.expect(t, !check.verified)
+	testing.expect_value(t, check.problem, "key does not match")
+
+	// The receiver's, if given, is the only one tried.
+	check = check_ek(keys[:1], nil, {supplied = {rsa}, receiver = ecc}, &store, context.temp_allocator)
+	testing.expect_value(t, check.problem, "key does not match")
+	testing.expect_value(t, check.certificate_from, "receiver")
+}
+
+@(test)
+chain_certificates_from_elsewhere_are_links_and_never_roots :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	root, issuer, rsa := SWTPM_ROOT, SWTPM_ISSUER, SWTPM_EK_RSA
+	issuer_store, root_store: Trust_Store
+	trust_store_add_file(&issuer_store, issuer)
+	trust_store_add_file(&root_store, root)
+	issuer_der := chain_store_der(&issuer_store)
+	root_der := chain_store_der(&root_store)
+	keys := []Ek{{template = "L-1", public = public_for(rsa)}}
+
+	// Only the root is known; the machine supplies the issuer, or the
+	// receiver fetched it.
+	check := check_ek(keys, nil, {supplied = {rsa}, supplied_chain = issuer_der}, &root_store, context.temp_allocator)
+	testing.expect_value(t, check.problem, "")
+	testing.expect(t, check.verified)
+	testing.expect_value(t, check.issuer_matched_by, "name")
+	check = check_ek(keys, nil, {receiver = rsa, receiver_chain = issuer_der}, &root_store, context.temp_allocator)
+	testing.expect(t, check.verified)
+
+	// A root among them is not trusted.
+	empty: Trust_Store
+	both := [][]u8{root_der[0], issuer_der[0]}
+	check = check_ek(keys, nil, {supplied = {rsa}, supplied_chain = both}, &empty, context.temp_allocator)
+	testing.expect_value(t, check.problem, "unknown issuer")
+	check = check_ek(keys, nil, {receiver = rsa, receiver_chain = both}, &empty, context.temp_allocator)
+	testing.expect_value(t, check.problem, "unknown issuer")
+}
+
+// Only a certificate the TPM holds may be the EK certificate's issuer by key
+// identifier; one the machine keeps elsewhere is found by name or not at all.
+@(test)
+a_supplied_chain_certificate_is_not_matched_by_key_identifier :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	store: Trust_Store
+	trust_store_add(&store, PLUTON[.Root], true)
+	trust_store_add(&store, PLUTON[.ICA], false)
+	ek := PLUTON[.EK]
+	keys := []Ek{{template = "L-1", nv_index = 0x01c00002, public = public_for(ek), certificate = ek}}
+	supplied := [][]u8{PLUTON[.SVN07], PLUTON[.Device_CA]}
+	check := check_ek(keys, nil, {supplied_chain = supplied}, &store, context.temp_allocator, PLUTON_NOW)
+	testing.expect_value(t, check.problem, "unknown issuer")
+	check = check_ek(keys, supplied, {}, &store, context.temp_allocator, PLUTON_NOW)
+	testing.expect(t, check.verified)
+	testing.expect_value(t, check.issuer_matched_by, "key_id")
 }
 
 @(test)
@@ -229,15 +312,15 @@ the_ek_check_is_written_for_a_verdict :: proc(t: ^testing.T) {
 	certificate := SWTPM_EK_RSA
 	keys := []Ek{{template = "L-1", public = public_for(certificate), certificate = certificate}}
 	b := strings.builder_make(context.temp_allocator)
-	write_ek_check(&b, check_ek(keys, nil, nil, &store, context.temp_allocator))
+	write_ek_check(&b, check_ek(keys, nil, {}, &store, context.temp_allocator))
 	verdict := strings.to_string(b)
 	testing.expect(t, strings.has_prefix(verdict, `"ek":{"verified":true,"template":"L-1","certificate":"x509:`))
-	testing.expect(t, strings.contains(verdict, `"manufacturer":"id:00001014","model":"swtpm","version":"id:20240125"`))
+	testing.expect(t, strings.contains(verdict, `"certificate_from":"tpm","manufacturer":"id:00001014","model":"swtpm","version":"id:20240125"`))
 	testing.expect(t, !strings.contains(verdict, `"problem"`))
 	testing.expect(t, !strings.contains(verdict, `"roots_as_of"`))
 
 	// The caller says how old the bundled roots are.
-	check := check_ek(keys, nil, nil, &store, context.temp_allocator)
+	check := check_ek(keys, nil, {}, &store, context.temp_allocator)
 	check.roots_as_of = "2026-11-17"
 	strings.builder_reset(&b)
 	write_ek_check(&b, check)
@@ -312,7 +395,7 @@ chain_store :: proc(roots: []Chain_File, intermediates: [][]u8) -> (store: Trust
 check_chain_ek :: proc(ek: Chain_File, store: ^Trust_Store) -> Ek_Check {
 	certificate := CHAINS[ek]
 	keys := []Ek{{template = "L-1", public = public_for(certificate), certificate = certificate}}
-	return check_ek(keys, nil, nil, store, context.temp_allocator)
+	return check_ek(keys, nil, {}, store, context.temp_allocator)
 }
 
 // The signature of a certificate with its last byte changed.
@@ -439,7 +522,7 @@ a_chain_x509_checks_is_not_weak :: proc(t: ^testing.T) {
 	store := swtpm_store()
 	certificate := SWTPM_EK_RSA
 	keys := []Ek{{template = "L-1", public = public_for(certificate), certificate = certificate}}
-	check := check_ek(keys, nil, nil, &store, context.temp_allocator)
+	check := check_ek(keys, nil, {}, &store, context.temp_allocator)
 	testing.expect(t, check.verified)
 	testing.expect_value(t, check.weak, "")
 }
@@ -535,7 +618,7 @@ check_pluton :: proc(
 	}
 	ek := PLUTON[.EK]
 	keys := []Ek{{template = "L-1", nv_index = 0x01c00002, public = public_for(ek), certificate = nil if fetched else ek}}
-	return check_ek(keys, chain[:], ek if fetched else nil, &store, context.temp_allocator, now)
+	return check_ek(keys, chain[:], {receiver = ek if fetched else nil}, &store, context.temp_allocator, now)
 }
 
 @(test)
@@ -574,7 +657,7 @@ an_issuer_found_by_name_says_so :: proc(t: ^testing.T) {
 	store := swtpm_store()
 	certificate := SWTPM_EK_RSA
 	keys := []Ek{{template = "L-1", public = public_for(certificate), certificate = certificate}}
-	check := check_ek(keys, nil, nil, &store, context.temp_allocator)
+	check := check_ek(keys, nil, {}, &store, context.temp_allocator)
 	testing.expect(t, check.verified)
 	testing.expect_value(t, check.issuer_matched_by, "name")
 	b := strings.builder_make(context.temp_allocator)
