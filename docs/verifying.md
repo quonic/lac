@@ -249,7 +249,7 @@ lac-verify attest … [--ek-roots <directory>] [--ek-roots-add <directory>] [--e
 ```json
 "ek":{"verified":true,"template":"L-1","certificate":"x509:9f2c…","certificate_from":"tpm","manufacturer":"id:49465800","model":"…","version":"…",
       "issuer":"CN=Infineon OPTIGA(TM) RSA Manufacturing CA …","issuer_matched_by":"name","root":"CN=Infineon OPTIGA(TM) RSA Root CA,…","roots_as_of":"2026-11-17",
-      "revocation":"good","not_before":"…","not_after":"…","public":"0001000b…"}
+      "revocation":"good","not_before":"…","not_after":"…","public":"0001000b…","id":"spki:5c1e…"}
 ```
 
 | Field | Meaning |
@@ -257,7 +257,7 @@ lac-verify attest … [--ek-roots <directory>] [--ek-roots-add <directory>] [--e
 | `verified` | The certificate is for the TPM's EK, chains to a known root, and is not revoked |
 | `problem` | Why not: `no endorsement key`, `no certificate`, `certificate not readable`, `malformed endorsement key`, `key does not match`, `unknown issuer`, `unsupported signature algorithm`, `bad signature`, `unhandled critical extension`, `revoked` |
 | `template` | Which TCG template the key was made from: `L-1` (RSA 2048), `L-2` (ECC P-256), `H-3` (ECC P-384) |
-| `certificate` | `x509:` and the SHA-256 of the certificate |
+| `certificate` | `x509:` and the SHA-256 of the certificate; it names the file, not the TPM ([below](#remembering-a-tpm)) |
 | `certificate_from` | Where it came from: `tpm`, `supplied` (kept by the machine outside the TPM; see [below](#certificates-from-elsewhere)) or `receiver` (`--ek-cert`) |
 | `manufacturer`, `model`, `version` | What the certificate says the TPM is, as the TCG's attributes write it |
 | `issuer`, `root` | The authority that issued the certificate, and the root it chains to |
@@ -267,6 +267,7 @@ lac-verify attest … [--ek-roots <directory>] [--ek-roots-add <directory>] [--e
 | `revocation` | Where the chain verified: `revoked`, `good` or `unknown`; see below |
 | `not_before`, `not_after` | The certificate's validity |
 | `public` | The EK's public area, as the TPM gives it |
+| `id` | `spki:` and the SHA-256 of the EK's public key; what to remember or ban the TPM by ([below](#remembering-a-tpm)) |
 
 What could be read is said even when the check fails, so that `issuer` names
 an authority missing from the roots. A failed check leaves the attestation
@@ -358,6 +359,39 @@ Both read DER or PEM, and take those that issued themselves as roots. Some
 firmware TPMs keep no certificate; their makers hand it out online, and
 the machine or the receiver can fetch it; see below. lac-verify fetches
 nothing itself.
+
+### Remembering a TPM
+
+A receiver that remembers a TPM, to ban it say, does so by `ek.id`: `spki:`
+and the SHA-256 of the EK's public key as a DER SubjectPublicKeyInfo. It is
+made from the key alone, so it is the same whether the certificate came from
+the TPM, the machine or the receiver, or there was none, and it is what
+openssl makes from the certificate:
+
+```sh
+openssl x509 -in ek.der -inform DER -noout -pubkey | openssl pkey -pubin -outform DER | sha256sum
+```
+
+It names a TPM only where `verified` is true. Otherwise the key can be one a
+program made up, and a new one costs nothing.
+
+`ek.certificate` names the certificate that was checked, not the TPM, and is
+not for this. The machine sends the certificate, and where it is signed with
+ECDSA, as many makers' are, anyone holding it can replace the `s` of its
+signature with n − s (n being the order of the curve) without the maker's
+key: a different file, with a different name, that verifies against the
+same authority just the same. A TPM can also have more than one certificate
+for the same key, one it holds and one its maker hands out, say. Nor is
+`public` itself the name: what it says besides the key, such as the key's
+attributes and policy, is not checked against the certificate, so the
+machine can change it.
+
+A TPM has an EK for each template (`L-1`, `L-2`, `H-3`), each with its own
+`id`, and the verdict names the one whose certificate it checked. The
+machine sends its EKs unsigned and can leave some out, so that another one
+is checked. A receiver that bans a TPM bans every `id` it has seen from it;
+until it has seen them all, the TPM can come back once for each EK it has a
+certificate for.
 
 ### Certificates from elsewhere
 
@@ -567,8 +601,8 @@ With a state:
   been checked first, and the TPM key from the first attestation. The verdict
   adds `"activated"`, whether this TPM key has answered a challenge made with
   this state, and, after the first, `"previous"`: the `reset_count`,
-  `restart_count` and EK `certificate` and `verified` of the attestation
-  before. `--event-log`, `--ek-roots`, `--ek-roots-add`, `--ek-cert`,
+  `restart_count` and EK `certificate`, `id` and `verified` of the
+  attestation before. `--event-log`, `--ek-roots`, `--ek-roots-add`, `--ek-cert`,
   `--ek-chain`, `--crl` and `--require` are taken as without a state.
 - The attestation's verdict also says what became of its checkpoint, as
   `"checkpoint"`. `"agreed"`: it is of the last record the state has, and

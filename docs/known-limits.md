@@ -103,8 +103,14 @@
   quote, not that the machine was not tampered with: what the registers say
   about the boot is still for the receiver to judge, and some TPMs have had
   flaws that let their keys be taken out of them.
-- The EK certificate identifies the machine's TPM, and so the machine, to
-  every receiver of an attestation, the same way every time.
+- The EK identifies the machine's TPM, and so the machine, to every
+  receiver of an attestation, the same way every time: the verdict's
+  `ek.id`, made from the EK's key. The EK certificate's name
+  (`ek.certificate`) does not: the machine can make another file of an
+  ECDSA-signed certificate that verifies just the same (`s` replaced by
+  n − s), so it is no name to ban by. A TPM has an EK for each template,
+  each with its own `id`, and the machine chooses which it sends
+  ([verifying.md](verifying.md#remembering-a-tpm)).
 - A firmware TPM whose maker hands its EK certificate out online is checked
   only once that certificate is fetched, by the machine (`lac-ek-fetch`) or
   by the receiver (`lac-verify ek-url`); whoever fetches it tells the maker

@@ -893,6 +893,10 @@ if [ -e /dev/tpmrm0 ]; then
 		check "without revocation lists, the EK certificate verifies, its revocation unknown" \
 			eval 'attested_ek && grep -q "\"ek\":{\"verified\":true,.*\"revocation\":\"unknown\"" "$work/verdict"'
 		grep -o '"ek":{[^}]*}' "$work/verdict" | cut -c1-300
+		ek_id=$(sed -n 's/.*"id":"spki:\([0-9a-f]*\)".*/\1/p' "$work/verdict")
+		spki=$(openssl x509 -in "$crl/ek.der" -inform DER -noout -pubkey | openssl pkey -pubin -outform DER | sha256sum | cut -d" " -f1)
+		check "the EK's id is the SHA-256 of its public key, as openssl makes it from the certificate" \
+			eval '[ -n "$ek_id" ] && [ "$ek_id" = "$spki" ]'
 		check "with a list from its authority that does not revoke it, it is good" \
 			eval 'attested_ek --crl "$crl/none.crl" && grep -q "\"ek\":{\"verified\":true,.*\"revocation\":\"good\"" "$work/verdict"'
 		check "with one that revokes it, it is not verified, and the attestation stays valid" \
@@ -926,6 +930,8 @@ if [ -e /dev/tpmrm0 ]; then
 		check "it is checked as the TPM's own are, and the verdict says where it came from" \
 			eval 'attested --nonce "$snonce" --key "$key" --ek-roots "$crl/roots" <"$work/supplied.attestation" &&
 				grep -q "\"ek\":{\"verified\":true,.*\"certificate_from\":\"supplied\"" "$work/verdict"'
+		check "and the EK's id is the same as with the certificate from the receiver" \
+			grep -q "\"id\":\"spki:$ek_id\"" "$work/verdict"
 		grep -o '"ek":{[^}]*}' "$work/verdict" | cut -c1-300
 		check "without its authority, it is not verified" \
 			eval 'attested --nonce "$snonce" --key "$key" <"$work/supplied.attestation" &&

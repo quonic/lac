@@ -50,10 +50,12 @@ State :: struct {
 	reset_count:    u32,
 	restart_count:  u32,
 	// "x509:<SHA-256>" of the EK certificate checked, whether it verified,
-	// and the EK's public area, for challenges.
+	// the EK's public area, for challenges, and its name (ek_id). A state
+	// written before the name was kept has none until the next attestation.
 	ek_certificate: string,
 	ek_verified:    bool,
 	ek_public:      string,
+	ek_id:          string,
 	// The TPM key a challenge was answered for, "" if none was.
 	activated:      string,
 	nonces:         [dynamic]State_Nonce,
@@ -347,6 +349,7 @@ Previous_Attestation :: struct {
 	reset_count:    u32,
 	restart_count:  u32,
 	ek_certificate: string,
+	ek_id:          string,
 	ek_verified:    bool,
 }
 
@@ -406,7 +409,7 @@ check_attestation :: proc(
 		state.checkpoint_chain = result.chain
 	}
 	if state.ak != "" {
-		result.previous = Previous_Attestation{state.reset_count, state.restart_count, state.ek_certificate, state.ek_verified}
+		result.previous = Previous_Attestation{state.reset_count, state.restart_count, state.ek_certificate, state.ek_id, state.ek_verified}
 	}
 	result.activated = state.activated != "" && state.activated == result.ak
 	state.ak = result.ak
@@ -420,6 +423,7 @@ state_record_ek :: proc(state: ^State, ek: Ek_Check) {
 	state.ek_certificate = ek.certificate
 	state.ek_verified = ek.verified
 	state.ek_public = ek.public
+	state.ek_id = ek.id
 }
 
 write_attestation_facts :: proc(b: ^strings.Builder, result: State_Attestation) {
@@ -427,8 +431,8 @@ write_attestation_facts :: proc(b: ^strings.Builder, result: State_Attestation) 
 	if previous, ok := result.previous.?; ok {
 		fmt.sbprintf(
 			b,
-			`,"previous":{{"reset_count":%d,"restart_count":%d,"certificate":"%s","verified":%v}}`,
-			previous.reset_count, previous.restart_count, previous.ek_certificate, previous.ek_verified,
+			`,"previous":{{"reset_count":%d,"restart_count":%d,"certificate":"%s","id":"%s","verified":%v}}`,
+			previous.reset_count, previous.restart_count, previous.ek_certificate, previous.ek_id, previous.ek_verified,
 		)
 	}
 	fmt.sbprintf(b, `,"checkpoint":"%s"`, result.checkpoint)

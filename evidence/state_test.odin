@@ -387,6 +387,35 @@ an_attestation_needs_the_state_s_key_and_a_nonce_it_handed_out :: proc(t: ^testi
 	testing.expect_value(t, check_attestation(&state, other_tpm.record, "", 12, context.temp_allocator).problem, "signed by a different TPM key")
 }
 
+// The state keeps the EK's name, which a state written before it was kept
+// does not have, and the next attestation's verdict names it.
+@(test)
+the_state_keeps_the_ek_s_name :: proc(t: ^testing.T) {
+	state := new_state()
+	state_record_ek(&state, {certificate = "x509:aa", id = "spki:bb", verified = true, public = "0001"})
+	testing.expect_value(t, state.ek_id, "spki:bb")
+	kept, ok := state_parse(state_format(state, context.temp_allocator), context.temp_allocator)
+	testing.expect(t, ok)
+	testing.expect_value(t, kept.ek_id, "spki:bb")
+
+	older, older_ok := state_parse(`{"version":1,"ek_certificate":"x509:aa","ek_verified":true}`, context.temp_allocator)
+	testing.expect(t, older_ok)
+	testing.expect_value(t, older.ek_certificate, "x509:aa")
+	testing.expect_value(t, older.ek_id, "")
+
+	result := State_Attestation {
+		previous = Previous_Attestation{reset_count = 1, ek_certificate = "x509:aa", ek_id = "spki:bb", ek_verified = true},
+		checkpoint = "agreed",
+	}
+	b := strings.builder_make(context.temp_allocator)
+	write_attestation_facts(&b, result)
+	testing.expect_value(
+		t,
+		strings.to_string(b),
+		`,"activated":false,"previous":{"reset_count":1,"restart_count":0,"certificate":"x509:aa","id":"spki:bb","verified":true},"checkpoint":"agreed"`,
+	)
+}
+
 @(private = "file")
 activation_reply :: proc(secret: string) -> string {
 	bytes := make([]u8, len(secret) / 2, context.temp_allocator)
