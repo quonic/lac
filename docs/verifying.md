@@ -290,7 +290,8 @@ delta CRL can list a certificate to take it off the list). How fresh the answer 
 are, which is the receiver's to keep.
 
 The roots are those of the TPM makers in the collection Microsoft publishes
-for Windows (`TrustedTpm.cab`), plus AMD's, built into lac-verify from
+for Windows (`TrustedTpm.cab`), plus AMD roots and intermediates the
+collection leaves out, built into lac-verify from
 `ekroots/`. `tools/update-ek-roots` fetches them again; `ekroots/MANIFEST`
 lists each certificate and where it came from, the intermediates that do not
 chain to a root and why, and the certificates of the collection that are

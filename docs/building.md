@@ -187,9 +187,14 @@ people you would tell that to.
 
 If the only check that fails is that the EK certificate chains to a TPM
 maker's root LAC knows, the `# issued by:` line names the authority that is
-missing from `ekroots/`. `--ek-roots <directory>` checks against the
-certificates in a directory instead, as
-[lac-verify's option](verifying.md#the-tpms-maker) does.
+missing from `ekroots/`. `--ek-roots-add <directory>` checks against the
+certificates in a directory as well as the built-in ones, and
+`--ek-roots <directory>` against them instead, as
+[lac-verify's options](verifying.md#the-tpms-maker) do. Put the missing
+authority there, and the root above it too with `--ek-roots`. An EK
+certificate names where its issuer's certificate is kept (`CA Issuers` in
+`openssl x509 -in ek.der -noout -ext authorityInfoAccess`). If the authority
+belongs in `ekroots/`, add it to `tools/update-ek-roots`.
 
 Firmware TPMs (AMD's and Intel's, built into the processor) often hold no
 certificate for their EK; their makers hand it out online. `--ek-cert <file>`

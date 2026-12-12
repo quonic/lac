@@ -15,17 +15,18 @@
 # The source is the collection Microsoft publishes for Windows
 # (TrustedTpm.cab), which has each maker's roots and intermediates in a
 # directory of their own, plus the roots its AMD intermediates name but it
-# leaves out, from AMD's own site. Its Microsoft directory is left out: those
-# are certificates Microsoft issues for Windows to keep, which no TPM holds,
-# and lacd only hands on what the TPM holds.
+# leaves out, and AMD intermediates it lacks that firmware TPMs' EK
+# certificates are issued by, from AMD's own site. Its Microsoft directory is
+# left out: those are certificates Microsoft issues for Windows to keep,
+# which no TPM holds, and lacd only hands on what the TPM holds.
 #
 # The cab's Authenticode signature is checked with osslsigncode, against
 # Microsoft's code-signing root kept in tools/microsoft-root-ca-2011.pem,
 # where osslsigncode is installed; MANIFEST says whether it was, and the
 # tests of ekroots, which make runs, fail on a MANIFEST that says it was not.
 # With LAC_REQUIRE_SIGNATURE=1 the script stops instead if it cannot check it.
-# AMD's roots are pinned here by their SHA-256: a new one is a change to this
-# script, made after looking at it.
+# AMD's roots and intermediates are pinned here by their SHA-256: a new one
+# is a change to this script, made after looking at it.
 #
 # A certificate openssl cannot read is left out, which is the case for
 # those that are not strict DER: lac-verify does not read them either.
@@ -41,6 +42,14 @@ CAB_URL='https://go.microsoft.com/fwlink/?linkid=2097925'
 EXTRA_ROOTS=(
 	'AMD 67bd2472a546751caca5f358a78f80727531671338960a9bcfdfbe6a34d0c6a1 https://ftpm.amd.com/pki/aia/264D39A23CEB5D5B49D610044EEBD121'
 	'AMD 14aac9fd58471a612afd75d8c0955daf99f091b1863702f9e0d4113faf234f9d https://ftpm.amd.com/pki/aia/23452201D41C5AB064032BD23F158FEF'
+)
+# Intermediates that EK certificates are issued by, not in the collection,
+# each named by the "CA Issuers" address of an EK certificate it issued:
+# <maker> <SHA-256 of the certificate, DER> <URL>.
+EXTRA_INTERMEDIATES=(
+	# PRG-RN (RSA), key 52:FB:59:E2..., under the AMDTPM root 67bd2472...:
+	# Ryzen 4000 "Renoir" fTPMs; the collection's RSA PRG-RN has another key.
+	'AMD 9642d2658d94f7f4357f43945b3a4eecc6933e809cd87705835d9c3738935bdf https://ftpm.amd.com/pki/aia/CC5AB663EE845CA9654A582121F50381'
 )
 MAKERS=(AMD Atmel Infineon Intel NationZ Nuvoton QC STMicro)
 
@@ -110,15 +119,24 @@ for maker in "${MAKERS[@]}"; do
 		done < <(find "$work/cab/$maker/$kind" -type f \( -iname '*.cer' -o -iname '*.crt' -o -iname '*.der' -o -iname '*.pem' \) -print0 | sort -z)
 	done
 done
-for entry in "${EXTRA_ROOTS[@]}"; do
-	read -r maker pinned url <<<"$entry"
+# add_pinned <roots|intermediates> <maker> <SHA-256> <URL>
+add_pinned() {
+	local kind=$1 maker=$2 pinned=$3 url=$4 digest
 	curl -fsSL -o "$work/extra" "$url"
 	digest=$(openssl x509 -in "$work/extra" -inform DER -outform DER 2>/dev/null | sha256sum | cut -d' ' -f1)
 	if [ "$digest" != "$pinned" ]; then
 		echo "update-ek-roots: $url is not the certificate pinned here (SHA-256 $digest)" >&2
 		exit 1
 	fi
-	add roots "$maker" "$url" "$work/extra"
+	add "$kind" "$maker" "$url" "$work/extra"
+}
+for entry in "${EXTRA_ROOTS[@]}"; do
+	read -r maker pinned url <<<"$entry"
+	add_pinned roots "$maker" "$pinned" "$url"
+done
+for entry in "${EXTRA_INTERMEDIATES[@]}"; do
+	read -r maker pinned url <<<"$entry"
+	add_pinned intermediates "$maker" "$pinned" "$url"
 done
 
 mkdir -p "$out"
