@@ -246,9 +246,12 @@ check_report :: proc(
 	forget_expired(state, now)
 
 	if new_log {
+		// A new session of the same lacd counts drops from the same start,
+		// so those already seen are not new; a new key is a new run.
+		dropped := state.heartbeat.dropped if result.key == state.key else 0
 		state.key = ""
 		state.iommu = ""
-		state.heartbeat = {}
+		state.heartbeat = {dropped = dropped}
 	}
 	before_iommu := state.iommu
 	state.key = result.key

@@ -71,7 +71,9 @@ continue the earlier one. It asks again while `last` is below `latest`.
   receiver gets it. The clock does not count time the machine was suspended.
 - A statement of version 1, from a lacd older than `uptime_ns`, is invalid
   with `unsupported version`; lac-verify checks only the version lacd sends
-  now, so the two are updated together.
+  now, so the two are updated together. A version 2 statement without
+  `uptime_ns`, or with one that is not above 0, is invalid with
+  `malformed`.
 
 A valid report says the records are what the holder of that key recorded,
 complete and in order. It does not say who holds the key.
@@ -136,7 +138,9 @@ reply with a heartbeat that counts any drop is unmet, and since every
 heartbeat counts from lacd's start, so is every later one with a heartbeat,
 until lacd is restarted. With a state, only the reply whose heartbeats count
 more than the last one seen before it is unmet, and the first reply of a run
-of lacd if its heartbeats count any. A reply without a heartbeat says
+of lacd if its heartbeats count any. A new session of the same run (the game
+registered again) does not start the count again: drops counted before it
+began are not new. A reply without a heartbeat says
 nothing about drops and leaves it met. A drop shows at the first heartbeat
 after it, so up to one interval late, in the reply that carries that
 heartbeat; a heartbeat lost in between does not hide it.
@@ -558,7 +562,14 @@ With a state:
   heartbeat that stops while lacd still answers is unmet in the first reply
   lacd builds more than two intervals after the last one. A reply that stops
   short of `latest` does not judge the time since the last heartbeat; the
-  receiver asks again, and the reply that reaches `latest` does. A lacd that
+  receiver asks again, and the reply that reaches `latest` does. A player can
+  make records faster than the receiver fetches them, without privileges,
+  for example by opening the game's memory from another process in a loop,
+  which is reported each time; while it
+  does, no reply reaches `latest` and the time since the last heartbeat is
+  not judged. A receiver must therefore set its own bound on how long it
+  goes without a reply that reaches `latest`, and treat passing it as a
+  failure. A lacd that
   was paused or held up shows here too, as two heartbeats far apart. One that
   stopped answers nothing at all; the game then cannot fetch a report, which
   the receiver notices by itself. Without a state, the receiver can compare

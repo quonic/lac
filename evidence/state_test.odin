@@ -442,6 +442,33 @@ drops_are_counted_from_the_start_of_a_run :: proc(t: ^testing.T) {
 	testing.expect_value(t, fetch_with(&state, &restarted, 21, {.No_Drops}).unmet, Requirements{})
 }
 
+// A new session of the same lacd sees the drops counted before it began in
+// its first heartbeat; they are not new.
+@(test)
+drops_before_a_new_session_of_the_same_run_are_not_new :: proc(t: ^testing.T) {
+	r: Run
+	start_run(&r, 2)
+	beat(&r, dropped = 5)
+	state := new_state()
+	testing.expect_value(t, fetch_with(&state, &r, 10, {.No_Drops}).unmet, Requirements{.No_Drops})
+
+	again := r
+	key: [KEY_SIZE]u8
+	from_hex(r.key, key[:])
+	log_init(&again.log, key[:], 5, 1 << 20, context.temp_allocator)
+	beat(&again, dropped = 5)
+	state.last = 0
+	result := fetch_with(&state, &again, 11, {.No_Drops})
+	testing.expect_value(t, result.problem, "")
+	testing.expect_value(t, result.previous_session, 2)
+	testing.expect_value(t, result.heartbeat.dropped, 5)
+	testing.expect_value(t, result.unmet, Requirements{})
+
+	// One more drop in the new session is.
+	beat(&again, dropped = 6)
+	testing.expect_value(t, fetch_with(&state, &again, 12, {.No_Drops}).unmet, Requirements{.No_Drops})
+}
+
 // lacd's count only goes up, so a heartbeat whose count does not is not
 // one lacd sent: it neither takes the state back nor counts as recent.
 @(test)
