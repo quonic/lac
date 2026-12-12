@@ -658,6 +658,7 @@ check "and who did it" in_report "$poke_actor"
 
 # One more reply, to see that a changed one does not pass.
 nonce=$(new_nonce)
+last_beat=$(grep '"type":"heartbeat"' "$events" | tail -n 1 | sed 's/.*"uptime_ns":\([0-9]*\),.*/\1/')
 ask report "$before" "$nonce" "$work/reply" || not_ok "fixture: report"
 verify() { "$build/lac-verify" report "$@" >"$work/verdict"; }
 check "an unchanged reply verifies" verify --nonce "$nonce" --after "$before" <"$work/reply"
@@ -666,6 +667,15 @@ rejected() { # rejected <problem> <lac-verify arguments...>: reads the reply on 
 	shift
 	! verify "$@" && grep -q "\"valid\":false,\"problem\":\"$problem\"" "$work/verdict"
 }
+# The statement says when lacd built the reply, on the clock of its
+# heartbeats: after the last heartbeat lacd printed before it was asked.
+statement_uptime=$(sed -n 's/^{"type":"statement","version":2,.*,"uptime_ns":\([0-9]*\),.*/\1/p' "$work/reply")
+check "a reply's statement gives lacd's clock, after the heartbeat before it ($last_beat < $statement_uptime)" \
+	eval '[ -n "$statement_uptime" ] && [ -n "$last_beat" ] && [ "$statement_uptime" -gt "$last_beat" ]'
+check "and the verdict passes it on" [ "$(verdict uptime_ns)" = "$statement_uptime" ]
+sed '/^{"type":"statement"/s/"uptime_ns":/"uptime_ns":1/' "$work/reply" >"$work/changed"
+check "a reply whose clock was changed is rejected" \
+	rejected "bad signature" --nonce "$nonce" --after "$before" <"$work/changed"
 sed "s/\"actor_comm\":\"poke\"/\"actor_comm\":\"bash\"/" "$work/reply" >"$work/changed"
 check "a reply with a changed record is rejected" \
 	rejected "records do not match the signed chain" --nonce "$nonce" --after "$before" <"$work/changed"

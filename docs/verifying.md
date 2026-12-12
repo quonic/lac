@@ -30,7 +30,7 @@ text: the records, one per line (see [records.md](records.md)), then two
 lines from lacd:
 
 ```json
-{"type":"statement","version":1,"session":3,"after":74,"first":75,"last":80,"latest":80,"prev_chain":"172f…","chain":"bdd6…","nonce":"55fe…","key":"e104…"}
+{"type":"statement","version":2,"session":3,"after":74,"first":75,"last":80,"latest":80,"uptime_ns":845021337912,"prev_chain":"172f…","chain":"bdd6…","nonce":"55fe…","key":"e104…"}
 {"type":"signature","alg":"ed25519","sig":"48b9…"}
 ```
 
@@ -46,7 +46,7 @@ It prints a verdict, then the records if the reply is valid, and exits 0 only
 then:
 
 ```json
-{"valid":true,"session":3,"first":75,"last":80,"latest":80,"lost":0,"continuous":true,"checkpoint":false,"key":"e104…","chain":"bdd6…"}
+{"valid":true,"session":3,"first":75,"last":80,"latest":80,"lost":0,"continuous":true,"checkpoint":false,"key":"e104…","chain":"bdd6…","uptime_ns":845021337912}
 ```
 
 The receiver keeps `last`, `key` and `chain` and passes them as `--after`,
@@ -64,6 +64,14 @@ continue the earlier one. It asks again while `last` is below `latest`.
   every game has to register again.
 - `checkpoint` is true when the records reached a checkpoint from an
   attestation and agreed with it; see [below](#the-checkpoint).
+- `uptime_ns` is lacd's clock when it built the reply: nanoseconds since lacd
+  started, the clock its [heartbeats](records.md#heartbeats) give their
+  `uptime_ns` on. It is signed with the rest, so the time from the last
+  heartbeat to the reply can be told from the reply alone, whenever the
+  receiver gets it. The clock does not count time the machine was suspended.
+- A statement of version 1, from a lacd older than `uptime_ns`, is invalid
+  with `unsupported version`; lac-verify checks only the version lacd sends
+  now, so the two are updated together.
 
 A valid report says the records are what the holder of that key recorded,
 complete and in order. It does not say who holds the key.
@@ -82,7 +90,7 @@ status is 3 if there are any. The reply is still valid, and `last`, `key` and
 `chain` are still the ones to pass next time.
 
 ```json
-{"valid":true,"session":3,"first":1,"last":80,"latest":80,"lost":0,"continuous":true,"key":"e104…","chain":"bdd6…","unmet":["iommu"]}
+{"valid":true,"session":3,"first":1,"last":80,"latest":80,"lost":0,"continuous":true,"checkpoint":false,"key":"e104…","chain":"bdd6…","uptime_ns":845021337912,"unmet":["iommu"]}
 ```
 
 | Requirement | Met when |
@@ -473,7 +481,9 @@ same file take turns, and replaces it, by writing a new `<file>.tmp` and
 renaming it, only if the input was valid; the rename is on disk before the
 verdict is printed. Neither is opened through a symbolic link: a `<file>`
 that is one is refused, and a `<file>.tmp` left over is removed first. A
-file that cannot be read, locked or replaced is exit status 2.
+file that cannot be read, locked or replaced is exit status 2, and so is one
+that a lac-verify of another version wrote (`is not a lac-verify state`):
+the file says what version it is, and a new one is needed after an update.
 
 With a state:
 
@@ -505,14 +515,21 @@ With a state:
   | `interval_s` | How often lacd says it sends one |
   | `gap` | Heartbeats missing since the one seen before this reply, because their records were lost |
   | `longest_ms` | The longest time between two heartbeats seen one after the other, on lacd's clock, per heartbeat between them; `null` with fewer than two |
-  | `seconds_since` | How long ago the last one was seen, on the receiver's clock |
+  | `seconds_since` | Whole seconds from the last one to when lacd built this reply, both on lacd's clock: the reply's `uptime_ns` less the heartbeat's. `null` if none was seen, or if the reply stops short of `latest`, since a later heartbeat may be in the records not fetched yet |
 
 - `--require heartbeat`, which needs a state, is unmet if no heartbeat of
   this run of lacd has been seen, lacd did not say its interval, the last
-  one was seen more than two intervals ago, or two came more than two
-  intervals apart. A lacd that was paused or held up shows here. One that
+  one came more than two intervals before lacd built the reply, or two came
+  more than two intervals apart, all on lacd's clock. The receiver's clock
+  plays no part, so how often it asks does not change when a stall shows: a
+  heartbeat that stops while lacd still answers is unmet in the first reply
+  lacd builds more than two intervals after the last one. A reply that stops
+  short of `latest` does not judge the time since the last heartbeat; the
+  receiver asks again, and the reply that reaches `latest` does. A lacd that
+  was paused or held up shows here too, as two heartbeats far apart. One that
   stopped answers nothing at all; the game then cannot fetch a report, which
-  the receiver notices by itself.
+  the receiver notices by itself. Without a state, the receiver can compare
+  a verdict's `uptime_ns` with the last heartbeat's itself.
 - `--require iommu` remembers what the last record about the IOMMU said: a
   later reply that says nothing new is unmet if that was.
 - `attest --state` takes the report key from the state, so a report must have

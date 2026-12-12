@@ -16,7 +16,7 @@ import "core:encoding/json"
 import "core:fmt"
 import "core:strings"
 
-STATE_VERSION :: 1
+STATE_VERSION :: 2
 
 // Nonces and challenges handed out and not answered yet. Beyond these
 // limits the oldest is forgotten; past its lifetime one is refused.
@@ -66,8 +66,6 @@ State_Heartbeat :: struct {
 	uptime_ns:  i64,
 	// How often lacd says it sends one, 0 if it did not say.
 	interval_s: i64,
-	// When it was seen, on the receiver's clock (seconds since 1970).
-	seen:       i64,
 }
 
 State_Nonce :: struct {
@@ -152,8 +150,11 @@ Heartbeat_Facts :: struct {
 	// The longest time between two heartbeats seen one after the other,
 	// on lacd's clock and per heartbeat between them; -1 if fewer than two.
 	longest_ms:    i64,
-	// Seconds since the last heartbeat was seen, on the receiver's clock;
-	// -1 if none was.
+	// The time from the last heartbeat to when lacd built this reply, on
+	// lacd's clock, in milliseconds and in whole seconds; -1 if no
+	// heartbeat was seen, or if the reply stops short of lacd's newest
+	// record, which may be a later heartbeat.
+	since_ms:      i64,
 	seconds_since: i64,
 }
 
@@ -183,7 +184,8 @@ peek_statement :: proc(text: string) -> (statement: Statement, ok: bool) {
 // Checks a report against the state and, if it is valid, carries the state
 // on past it. `nonce` is the one the receiver says it sent, or "" to take
 // the one in the report, which must then be one the state handed out.
-// `now` is the receiver's clock, in seconds since 1970.
+// `now` is the receiver's clock, in seconds since 1970, which the nonces are
+// timed on; the heartbeats are timed on lacd's.
 //
 // A reply from another run of lacd, or another session of the game, is
 // followed from the start of its log: it is valid only as an answer to a
@@ -259,22 +261,26 @@ check_report :: proc(
 		result.unmet += {.Iommu}
 	}
 
-	result.heartbeat = follow_heartbeats(state, result.records, now)
+	result.heartbeat = follow_heartbeats(state, result.report)
 	facts := result.heartbeat
-	limit := HEARTBEAT_TOLERANCE * facts.interval_s
-	if facts.count == 0 || facts.interval_s <= 0 || facts.seconds_since > limit || facts.longest_ms > limit * 1000 {
+	limit_ms := HEARTBEAT_TOLERANCE * facts.interval_s * 1000
+	if facts.count == 0 || facts.interval_s <= 0 || facts.since_ms > limit_ms || facts.longest_ms > limit_ms {
 		result.unmet += {.Heartbeat}
 	}
 	result.unmet &= required
 	return
 }
 
-// Reads the heartbeat records of a valid reply into the state.
+// Reads the heartbeat records of a valid reply into the state, and measures
+// how long before the reply the last one came, on lacd's clock: the reply's
+// `uptime_ns` against the heartbeat's. That does not depend on when the
+// receiver fetches the reply, so a heartbeat that stopped shows in the
+// first reply built more than two intervals after the last one.
 @(private)
-follow_heartbeats :: proc(state: ^State, records: []string, now: i64) -> (facts: Heartbeat_Facts) {
+follow_heartbeats :: proc(state: ^State, report: Report) -> (facts: Heartbeat_Facts) {
 	facts.longest_ms = -1
 	previous := state.heartbeat
-	for record in records {
+	for record in report.records {
 		value, err := json.parse_string(record, .JSON, true, context.temp_allocator)
 		object, is_object := value.(json.Object)
 		if err != nil || !is_object {
@@ -298,12 +304,17 @@ follow_heartbeats :: proc(state: ^State, records: []string, now: i64) -> (facts:
 			facts.gap += between - 1
 			facts.longest_ms = max(facts.longest_ms, (i64(uptime) - previous.uptime_ns) / i64(between) / 1_000_000)
 		}
-		previous = {count = u64(count), uptime_ns = i64(uptime), interval_s = i64(interval), seen = now}
+		previous = {count = u64(count), uptime_ns = i64(uptime), interval_s = i64(interval)}
 	}
 	state.heartbeat = previous
 	facts.count = previous.count
 	facts.interval_s = previous.interval_s
-	facts.seconds_since = max(now - previous.seen, 0) if previous.count > 0 else -1
+	facts.since_ms = -1
+	facts.seconds_since = -1
+	if previous.count > 0 && report.last == report.latest {
+		facts.since_ms = max(report.uptime_ns - previous.uptime_ns, 0) / 1_000_000
+		facts.seconds_since = facts.since_ms / 1000
+	}
 	return
 }
 

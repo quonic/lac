@@ -216,7 +216,7 @@ programs as a matter of routine.
 | Field | Meaning |
 |---|---|
 | `count` | Goes up by one each time; a missing number means a missing record |
-| `uptime_ns` | Time since lacd started, on its clock |
+| `uptime_ns` | Nanoseconds since lacd started, on a clock that does not count time the machine was suspended; a report's statement gives its own `uptime_ns` on the same clock |
 | `interval_s` | How often lacd sends a heartbeat, in seconds (`--heartbeat`) |
 | `last_seq` | `seq` of the last event lacd printed, so events cut off the end show |
 | `dropped` | Events the kernel side could not queue, since lacd started; `null` if lacd could not read the count |

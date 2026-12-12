@@ -15,10 +15,10 @@ Requirement :: enum {
 	// passthrough. Some machines put a device in passthrough on their own,
 	// often an integrated graphics chip; they do not meet this.
 	Iommu,
-	// lacd's heartbeats keep coming: one has been seen within two of the
-	// intervals lacd states, on the receiver's clock, and none came more
-	// than two intervals after the one before it, on lacd's. Needs a
-	// receiver state; see state.odin.
+	// lacd's heartbeats keep coming: the last one came within two of the
+	// intervals lacd states before lacd built the reply, and none came
+	// more than two intervals after the one before it, both on lacd's
+	// clock. Needs a receiver state; see state.odin.
 	Heartbeat,
 }
 Requirements :: bit_set[Requirement]
