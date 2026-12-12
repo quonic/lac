@@ -69,6 +69,13 @@ verify_certificate_chain :: proc(
 // have its signed part, signature and signature algorithm filled in, so a
 // CRL can be checked with it too.
 check_signature :: proc(certificate, issuer: ^x509.Certificate, allow_sha1: bool) -> x509.Error {
+	// A key of another kind than the signature's did not make it. x509
+	// calls that unsupported, which would make a chain that finds no issuer
+	// say so too, where a maker names two authorities alike (AMD's RSA and
+	// ECC "PRG-RN" are).
+	if !key_fits_signature(issuer.public_key_algorithm, certificate.signature_algorithm) {
+		return .Signature_Invalid
+	}
 	err := x509.verify_signature(certificate, issuer)
 	if err != .Unsupported_Algorithm {
 		return err
@@ -105,6 +112,24 @@ check_signature :: proc(certificate, issuer: ^x509.Certificate, allow_sha1: bool
 		return .None
 	}
 	return .Unsupported_Algorithm
+}
+
+// Whether a key of the kind `key` can have made a signature of the kind
+// `signature`; true where either is one x509 does not know, for it to say.
+@(private = "file")
+key_fits_signature :: proc(key: x509.Public_Key_Algorithm, signature: x509.Signature_Algorithm) -> bool {
+	if key == .Unknown || signature == .Unknown {
+		return true
+	}
+	#partial switch signature {
+	case .RSA_SHA1, .RSA_SHA256, .RSA_SHA384, .RSA_SHA512, .RSA_PSS:
+		return key == .RSA
+	case .ECDSA_SHA256, .ECDSA_SHA384, .ECDSA_SHA512:
+		return key == .ECDSA_P256 || key == .ECDSA_P384 || key == .ECDSA_P521
+	case .Ed25519:
+		return key == .Ed25519
+	}
+	return true
 }
 
 @(private = "file")

@@ -22,6 +22,7 @@ TPM_CC_READ_PUBLIC :: 0x0173
 TPM_CAP_HANDLES :: 0x00000001
 TPM_CAP_TPM_PROPERTIES :: 0x00000006
 TPM_PT_NV_BUFFER_MAX :: 0x0000012c
+TPM_PT_MANUFACTURER :: 0x00000105
 TPM_ALG_RSA :: 0x0001
 TPM_ALG_AES :: 0x0006
 TPM_ALG_CFB :: 0x0043
@@ -253,6 +254,21 @@ nv_indices :: proc(t: ^Tpm, first, last: u32) -> [dynamic]u32 {
 		next = highest + 1
 	}
 	return found
+}
+
+// The TCG vendor ID of the TPM's maker (TPM_PT_MANUFACTURER): four
+// letters, as evidence.TPM_MANUFACTURER_AMD.
+manufacturer :: proc(t: ^Tpm) -> (id: u32, ok: bool) {
+	c := begin_command(TPM_ST_NO_SESSIONS, TPM_CC_GET_CAPABILITY)
+	put(&c, TPM_CAP_TPM_PROPERTIES, 4)
+	put(&c, TPM_PT_MANUFACTURER, 4)
+	put(&c, 1, 4)
+	r := transact(t, &c)
+	take(&r, 1 + 4) // more, the capability
+	count := take_number(&r, 4)
+	property := take_number(&r, 4)
+	id = u32(take_number(&r, 4))
+	return id, r.ok && count == 1 && property == TPM_PT_MANUFACTURER
 }
 
 // How much the TPM reads from NV in one command.

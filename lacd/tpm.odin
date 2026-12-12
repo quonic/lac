@@ -241,10 +241,13 @@ attest :: proc(t: ^Tpm, job: ^Tpm_Job) -> (reply: string, logs: Log_Updates) {
 	// After the quote, so that what is read holds all it covers.
 	states: [evidence.Measurement_Log]evidence.Log_State
 	states, logs = update_runtime_logs(t, job.firmware_log_size)
+	// Read each time, since they may be fetched while lacd runs: lacd starts
+	// before the network is up.
+	supplied, supplied_chain := tpm.read_supplied(allocator = context.temp_allocator)
 	b := strings.builder_make(context.temp_allocator)
 	evidence.write_attestation(
 		&b, job.argument, job.public_key[:], job.checkpoint, device.ak[:], quote, signature[:], values,
-		device.endorsement.keys[:], device.endorsement.chain[:], job.cmdline, states,
+		device.endorsement.keys[:], device.endorsement.chain[:], supplied, supplied_chain, job.cmdline, states,
 	)
 	return strings.to_string(b), logs
 }

@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+[Unit]
+Description=Fetch the TPM's EK certificates for LAC from the TPM's maker
+# Only for a TPM that holds none, as firmware TPMs mostly do: lacd sends
+# along what this keeps in /var/lib/lac/ek. Fetching tells the TPM's maker
+# which TPM asks, from this machine's address, so nothing starts this
+# unless the machine's owner does, or enables lac-ek-fetch.timer. See
+# docs/installing.md.
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/dev/tpmrm0
+
+[Service]
+Type=oneshot
+ExecStart=@BINDIR@/lac-ek-fetch
+
+# /var/lib/lac, where it writes ek/ for lacd to read.
+StateDirectory=lac
+StateDirectoryMode=0755
+
+# The TPM's endorsement hierarchy's password, if its owner set one, as lacd
+# is given it; "systemctl edit lac-ek-fetch" adds the same line as for lacd:
+#LoadCredential=endorsement-auth:/etc/lac/endorsement-auth
+#LoadCredentialEncrypted=endorsement-auth:/etc/lac/endorsement-auth.cred
+
+# It speaks to the TPM, runs curl, and writes its directory. Opening the
+# TPM's device, whichever user owns it, is the part of root's power it uses.
+CapabilityBoundingSet=CAP_DAC_OVERRIDE
+NoNewPrivileges=yes
+DevicePolicy=closed
+DeviceAllow=/dev/tpmrm0 rw
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM

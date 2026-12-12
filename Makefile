@@ -62,7 +62,7 @@ endif
 all: build $(BUILD)/lac-hwcheck fixtures check
 
 # What "make install" installs, and nothing else.
-build: $(BUILD)/lacd $(BUILD)/lac $(BUILD)/lac-verify $(BUILD)/liblac_client.a
+build: $(BUILD)/lacd $(BUILD)/lac $(BUILD)/lac-verify $(BUILD)/lac-ek-fetch $(BUILD)/liblac_client.a
 
 # The stand-ins the VM tests run.
 fixtures: $(FIXTURES)
@@ -108,6 +108,12 @@ $(BUILD)/lac: $(wildcard client/lac/*.odin)
 $(BUILD)/lac-verify: $(wildcard verify/*.odin evidence/*.odin ekroots/*)
 	@mkdir -p $(BUILD)
 	$(ODIN) build verify -out:$@ -o:speed -vet
+
+# Fetches the EK certificates of a TPM that holds none, for lacd to send;
+# see ekfetch/main.odin.
+$(BUILD)/lac-ek-fetch: $(wildcard ekfetch/*.odin evidence/*.odin tpm/*.odin)
+	@mkdir -p $(BUILD)
+	$(ODIN) build ekfetch -out:$@ -o:speed -vet
 
 # Tries the TPM checks on a real machine; see hwcheck/main.odin. Not
 # installed: it is copied to the machine to be tried along with the rest.
@@ -195,12 +201,13 @@ $(BUILD)/liblac_client.a: client/lac_client.c client/lac_client.h
 	$(AR) rcs $@ $(BUILD)/lac_client.o
 
 # The unit names lacd by where it is installed, so it is made anew each time.
-install: $(BUILD)/lacd $(BUILD)/lac $(BUILD)/lac-verify $(BUILD)/liblac_client.a
+install: $(BUILD)/lacd $(BUILD)/lac $(BUILD)/lac-verify $(BUILD)/lac-ek-fetch $(BUILD)/liblac_client.a
 	sed 's|@BINDIR@|$(BINDIR)|g' packaging/lacd.service.in > $(BUILD)/lacd.service
-	install -D -m 0755 -t $(DESTDIR)$(BINDIR) $(BUILD)/lacd $(BUILD)/lac $(BUILD)/lac-verify
+	sed 's|@BINDIR@|$(BINDIR)|g' packaging/lac-ek-fetch.service.in > $(BUILD)/lac-ek-fetch.service
+	install -D -m 0755 -t $(DESTDIR)$(BINDIR) $(BUILD)/lacd $(BUILD)/lac $(BUILD)/lac-verify $(BUILD)/lac-ek-fetch
 	install -D -m 0644 -t $(DESTDIR)$(INCLUDEDIR) client/lac_client.h
 	install -D -m 0644 -t $(DESTDIR)$(LIBDIR) $(BUILD)/liblac_client.a
-	install -D -m 0644 -t $(DESTDIR)$(UNITDIR) $(BUILD)/lacd.service
+	install -D -m 0644 -t $(DESTDIR)$(UNITDIR) $(BUILD)/lacd.service $(BUILD)/lac-ek-fetch.service packaging/lac-ek-fetch.timer
 	if [ -e $(BUILD)/lac.pp ]; then install -D -m 0644 -t $(DESTDIR)$(SELINUXDIR) $(BUILD)/lac.pp; fi
 
 # Removes the files "make install" puts there, given the same PREFIX and
@@ -208,10 +215,10 @@ install: $(BUILD)/lacd $(BUILD)/lac $(BUILD)/lac-verify $(BUILD)/liblac_client.a
 # not what is in the running system, a started lacd or a loaded SELinux
 # module. See docs/installing.md for those.
 uninstall:
-	rm -f $(DESTDIR)$(BINDIR)/lacd $(DESTDIR)$(BINDIR)/lac $(DESTDIR)$(BINDIR)/lac-verify
+	rm -f $(DESTDIR)$(BINDIR)/lacd $(DESTDIR)$(BINDIR)/lac $(DESTDIR)$(BINDIR)/lac-verify $(DESTDIR)$(BINDIR)/lac-ek-fetch
 	rm -f $(DESTDIR)$(INCLUDEDIR)/lac_client.h
 	rm -f $(DESTDIR)$(LIBDIR)/liblac_client.a
-	rm -f $(DESTDIR)$(UNITDIR)/lacd.service
+	rm -f $(DESTDIR)$(UNITDIR)/lacd.service $(DESTDIR)$(UNITDIR)/lac-ek-fetch.service $(DESTDIR)$(UNITDIR)/lac-ek-fetch.timer
 	rm -f $(DESTDIR)$(SELINUXDIR)/lac.pp
 
 # The SELinux policy module; loaded with "semodule -i". Optional: lacd runs
