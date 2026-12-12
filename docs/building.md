@@ -29,6 +29,20 @@
   `make vm-test-selinux` needs `genisoimage`, `curl` and `gpgv` as well, and
   downloads a Fedora Cloud image.
 
+### Minium Fedora Packages
+
+#### Required to build
+
+```bash
+sudo dnf install clang llvm-objdump bpftool libbpf-devel nasm
+```
+
+#### Required to test
+
+```bash
+sudo dnf install virtme-ng swtpm genisoimage curl gpgv
+```
+
 ## Building
 
 ```sh
