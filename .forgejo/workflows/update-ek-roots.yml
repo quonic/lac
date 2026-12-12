@@ -4,8 +4,12 @@
 # once a month: runs tools/update-ek-roots, with the cab's signature checked,
 # and the tests of ekroots and evidence, and if that changed anything, pushes
 # a branch and opens a pull request for the maintainer to look at and merge.
-# It never merges anything itself. docs/building.md has the same steps by
-# hand, which are to be taken before a release in any case.
+# It never merges anything itself, and it cannot push to main: main's
+# branch protection lets only the maintainer push there, so the job's token
+# can push its own branch and open a pull request, nothing more. That rule
+# is a setting on the server, not in this file; if it is ever removed, only
+# this job's script keeps the token off main. docs/building.md has the same
+# steps by hand, which are to be taken before a release in any case.
 #
 # Needs a runner with the label "docker" that can reach the network, and
 # write access to the repository for the job's token (to push the branch
