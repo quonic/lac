@@ -25,8 +25,10 @@ service. A game's [reports](verifying.md#reports) carry the same records.
 | `mismatch` | Two lists of the same thing keep disagreeing | `check`, `problem`, and `tgid` or `name` |
 
 Events come straight from the kernel side and carry a sequence number that is
-assigned before the event is queued, so a gap in `seq` means events were
-dropped. Their `kind` is one of:
+assigned before the event is queued, so a gap in `seq` in the journal means
+events were dropped. A game's report leaves out the events about other games,
+so a gap there means nothing; the heartbeats' `dropped` counts the drops (see
+[dropped events](verifying.md#dropped-events)). Their `kind` is one of:
 
 | `kind` | Meaning | Notable fields |
 |---|---|---|
@@ -219,7 +221,7 @@ programs as a matter of routine.
 | `uptime_ns` | Nanoseconds since lacd started, on a clock that does not count time the machine was suspended; a report's statement gives its own `uptime_ns` on the same clock |
 | `interval_s` | How often lacd sends a heartbeat, in seconds (`--heartbeat`) |
 | `last_seq` | `seq` of the last event lacd printed, so events cut off the end show |
-| `dropped` | Events the kernel side could not queue, since lacd started; `null` if lacd could not read the count |
+| `dropped` | Events the kernel side could not queue, since lacd started; `null` if lacd could not read the count. Above 0, monitoring was incomplete; see [dropped events](verifying.md#dropped-events) |
 | `hooks_silent` | Hooks that did not notice lacd setting them off, or whose count lacd could not read |
 | `links_lost` | Programs that are no longer attached the way lacd attached them |
 | `processes_checked`, `modules_checked` | False if lacd could not get the lists to compare |

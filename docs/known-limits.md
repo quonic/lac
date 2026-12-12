@@ -40,11 +40,15 @@
   the records naming other files wait, and if 512 files are waiting, the next
   one is not hashed (`"hash_error":"busy"`). Events and heartbeats do not
   wait. They can still be dropped when they come faster than lacd prints
-  them for long enough to fill the kernel side's 1 MiB buffer, which shows in
-  `dropped`; the tests start 40,000 processes in about two seconds without a
-  drop. What was dropped is not sent again unless it happens again; what is
-  reported only once (a process looking at a game, connecting to one, and the
-  like) is reported the next time the same thing happens.
+  them for long enough to fill the kernel side's 1 MiB buffer. That shows in
+  `dropped`, which a receiver reads as monitoring that was incomplete
+  (`lac-verify --require no-drops`); the tests start 40,000 processes in
+  about two seconds without a drop. What was dropped is not sent again
+  unless it happens again, and lacd does not look again at what it would
+  have looked at after a dropped event, such as the memory of a process
+  that mapped something; what is reported only once (a process looking at
+  a game, connecting to one, and the like) is reported the next time the
+  same thing happens.
 - A file that was mapped and unmapped again within 50 ms is hashed by the
   path it was mapped from. If it was deleted or replaced in that time, its
   `mapping` record has no hash. An `mprotect` that makes a file mapping

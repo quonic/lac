@@ -20,12 +20,19 @@ Requirement :: enum {
 	// more than two intervals after the one before it, both on lacd's
 	// clock. Needs a receiver state; see state.odin.
 	Heartbeat,
+	// lacd got every event the kernel side had for it: no heartbeat in
+	// the reply counts a drop, or says lacd could not read the count.
+	// Without a receiver state, any drop counted since lacd started is
+	// unmet; with one, only drops counted since the last heartbeat seen.
+	// A drop shows at the first heartbeat after it.
+	No_Drops,
 }
 Requirements :: bit_set[Requirement]
 
 REQUIREMENT_NAMES := [Requirement]string {
 	.Iommu     = "iommu",
 	.Heartbeat = "heartbeat",
+	.No_Drops  = "no-drops",
 }
 
 // The domain types of an IOMMU group that keep its devices to the memory
@@ -57,19 +64,52 @@ parse_requirements :: proc(text: string) -> (required: Requirements, ok: bool) {
 // lacd puts the platform record first in every log, and later changes in
 // kernel_state records. A receiver that has checked the reports before this
 // one has seen the state those left; this one shows what changed since.
+//
+// Every heartbeat restates the drops counted since lacd started, so for
+// no-drops a report without a heartbeat says nothing, and one with a drop
+// in it leaves the requirement unmet for the rest of that run of lacd.
 unmet_requirements :: proc(report: Report, required: Requirements) -> (unmet: Requirements) {
-	if .Iommu not_in required {
-		return
-	}
-	// Whether this report answers a request from the start: the records it
-	// lost and the ones it has are all there were.
-	from_start := report.first - report.lost == 1
+	if .Iommu in required {
+		// Whether this report answers a request from the start: the
+		// records it lost and the ones it has are all there were.
+		from_start := report.first - report.lost == 1
 
-	stated, any_unmet, _ := read_iommu(report)
-	if any_unmet || from_start && !stated {
-		unmet += {.Iommu}
+		stated, any_unmet, _ := read_iommu(report)
+		if any_unmet || from_start && !stated {
+			unmet += {.Iommu}
+		}
+	}
+	if .No_Drops in required {
+		for record in report.records {
+			if dropped, is_heartbeat := heartbeat_dropped(record); is_heartbeat && dropped != 0 {
+				unmet += {.No_Drops}
+			}
+		}
 	}
 	return
+}
+
+// The drops a heartbeat record counts, -1 if lacd could not read the count
+// (null), or if the record does not say. `is_heartbeat` is false for any
+// other record.
+@(private)
+heartbeat_dropped :: proc(record: string) -> (dropped: i64, is_heartbeat: bool) {
+	value, err := json.parse_string(record, .JSON, true, context.temp_allocator)
+	object, is_object := value.(json.Object)
+	if err != nil || !is_object {
+		return
+	}
+	if type, _ := object["type"].(json.String); type != "heartbeat" {
+		return
+	}
+	return dropped_of(object), true
+}
+
+// The drops a heartbeat counts, as for heartbeat_dropped.
+@(private)
+dropped_of :: proc(heartbeat: json.Object) -> i64 {
+	count, has_count := heartbeat["dropped"].(json.Integer)
+	return i64(count) if has_count && count >= 0 else -1
 }
 
 // What the records of a report say about the IOMMU: whether any says

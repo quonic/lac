@@ -97,17 +97,49 @@ status is 3 if there are any. The reply is still valid, and `last`, `key` and
 |---|---|
 | `iommu` | The machine has an IOMMU, every group of devices it has is translated (`DMA` or `DMA-FQ`), blocked or managed by a virtual machine, and none is in passthrough. |
 | `heartbeat` | lacd's heartbeats keep coming; needs [`--state`](#keeping-state), where it is described. |
+| `no-drops` | No heartbeat in the reply counts an event dropped since lacd started, or says lacd could not read the count (`"dropped":null`). With [`--state`](#keeping-state), only drops counted since the last heartbeat seen. See [dropped events](#dropped-events). |
 
 A requirement is unmet if any record in the reply says otherwise, which
 includes a `kernel_state` record from while the receiver was not asking, or if
 the reply starts at the beginning of the log and nothing in it says either
 way. A later reply that says nothing new leaves it met; the receiver has seen
-the state in the earlier ones.
+the state in the earlier ones. `no-drops` differs: a reply without a heartbeat
+leaves it met even from the beginning, since the next heartbeat counts every
+drop since lacd started.
 
 These are self-reported, like the platform record they read. They are one
 reading of the records, for receivers that want it: some machines put a
 device in passthrough on their own, often an integrated graphics chip, and a
 receiver that accepts that reads the `iommu` object itself.
+
+### Dropped events
+
+When events come faster than lacd takes them, for long enough to fill the
+kernel side's 1 MiB buffer, the kernel side drops the ones that do not fit
+and counts them. Every [heartbeat](records.md#heartbeats) gives that count,
+`dropped`, since lacd started; `null` if lacd could not read it. lacd does
+nothing else about a drop: what was dropped is not sent again, and what
+lacd only looks at after an event, such as a snapshot of a process's
+address space after it maps something, is not looked at for an event that was
+dropped. So a `dropped` above 0 means monitoring was incomplete from some
+time before that heartbeat: the records do not show everything that
+happened, and nothing says what is missing. It does not say who caused the
+drops; whatever came in that many events is in the records, as far as it
+was not dropped.
+
+A gap in `seq` means the same in the journal, which has every event. A
+report does not: it leaves out the events about other games, so its `seq`
+numbers have gaps anyway. A receiver goes by `dropped`.
+
+`--require no-drops` reads `dropped` for the receiver. Without a state, a
+reply with a heartbeat that counts any drop is unmet, and since every
+heartbeat counts from lacd's start, so is every later one with a heartbeat,
+until lacd is restarted. With a state, only the reply whose heartbeats count
+more than the last one seen before it is unmet, and the first reply of a run
+of lacd if its heartbeats count any. A reply without a heartbeat says
+nothing about drops and leaves it met. A drop shows at the first heartbeat
+after it, so up to one interval late, in the reply that carries that
+heartbeat; a heartbeat lost in between does not hide it.
 
 ## Attestation
 
@@ -467,7 +499,7 @@ sends both to the game, which asks lacd for the records after `after` with
 that nonce, and checks the reply with:
 
 ```sh
-lac-verify report --state <file> [--require iommu,heartbeat] < reply
+lac-verify report --state <file> [--require iommu,heartbeat,no-drops] < reply
 ```
 
 The file holds what the flags would otherwise carry from one call to the
@@ -506,7 +538,7 @@ With a state:
 - The verdict says what the heartbeats seen so far show:
 
   ```json
-  "heartbeat":{"count":42,"interval_s":10,"gap":0,"longest_ms":10003,"seconds_since":4}
+  "heartbeat":{"count":42,"interval_s":10,"gap":0,"longest_ms":10003,"seconds_since":4,"dropped":0}
   ```
 
   | Field | Meaning |
@@ -516,6 +548,7 @@ With a state:
   | `gap` | Heartbeats missing since the one seen before this reply, because their records were lost |
   | `longest_ms` | The longest time between two heartbeats seen one after the other, on lacd's clock, per heartbeat between them; `null` with fewer than two |
   | `seconds_since` | Whole seconds from the last one to when lacd built this reply, both on lacd's clock: the reply's `uptime_ns` less the heartbeat's. `null` if none was seen, or if the reply stops short of `latest`, since a later heartbeat may be in the records not fetched yet |
+  | `dropped` | The most events the heartbeats of this run of lacd have counted as dropped, each since lacd started; `null` if none was seen. See [dropped events](#dropped-events) |
 
 - `--require heartbeat`, which needs a state, is unmet if no heartbeat of
   this run of lacd has been seen, lacd did not say its interval, the last
@@ -532,6 +565,9 @@ With a state:
   a verdict's `uptime_ns` with the last heartbeat's itself.
 - `--require iommu` remembers what the last record about the IOMMU said: a
   later reply that says nothing new is unmet if that was.
+- `--require no-drops` remembers how many drops the heartbeats counted, and
+  is unmet only in a reply whose heartbeats count more, or one whose
+  heartbeat could not read the count; see [dropped events](#dropped-events).
 - `attest --state` takes the report key from the state, so a report must have
   been checked first, and the TPM key from the first attestation. The verdict
   adds `"activated"`, whether this TPM key has answered a challenge made with

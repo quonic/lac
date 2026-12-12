@@ -66,6 +66,8 @@ State_Heartbeat :: struct {
 	uptime_ns:  i64,
 	// How often lacd says it sends one, 0 if it did not say.
 	interval_s: i64,
+	// The most drops a heartbeat in this run of lacd has counted.
+	dropped:    i64,
 }
 
 State_Nonce :: struct {
@@ -156,6 +158,12 @@ Heartbeat_Facts :: struct {
 	// record, which may be a later heartbeat.
 	since_ms:      i64,
 	seconds_since: i64,
+	// The most drops the heartbeats of this run of lacd have counted, each
+	// since lacd started; -1 if no heartbeat was seen.
+	dropped:       i64,
+	// Whether a heartbeat in this reply counts more drops than the ones
+	// seen before it, or could not read the count.
+	new_drops:     bool,
 }
 
 State_Report :: struct {
@@ -267,6 +275,9 @@ check_report :: proc(
 	if facts.count == 0 || facts.interval_s <= 0 || facts.since_ms > limit_ms || facts.longest_ms > limit_ms {
 		result.unmet += {.Heartbeat}
 	}
+	if facts.new_drops {
+		result.unmet += {.No_Drops}
+	}
 	result.unmet &= required
 	return
 }
@@ -304,11 +315,22 @@ follow_heartbeats :: proc(state: ^State, report: Report) -> (facts: Heartbeat_Fa
 			facts.gap += between - 1
 			facts.longest_ms = max(facts.longest_ms, (i64(uptime) - previous.uptime_ns) / i64(between) / 1_000_000)
 		}
-		previous = {count = u64(count), uptime_ns = i64(uptime), interval_s = i64(interval)}
+		// The count of drops only goes up within a run, and a heartbeat
+		// counts those since lacd started, so a drop shows at the first
+		// heartbeat after it even if the ones in between are lost.
+		dropped := dropped_of(object)
+		facts.new_drops ||= dropped < 0 || dropped > previous.dropped
+		previous = {
+			count      = u64(count),
+			uptime_ns  = i64(uptime),
+			interval_s = i64(interval),
+			dropped    = max(previous.dropped, dropped),
+		}
 	}
 	state.heartbeat = previous
 	facts.count = previous.count
 	facts.interval_s = previous.interval_s
+	facts.dropped = previous.dropped if previous.count > 0 else -1
 	facts.since_ms = -1
 	facts.seconds_since = -1
 	if previous.count > 0 && report.last == report.latest {
@@ -339,9 +361,14 @@ write_state_facts :: proc(b: ^strings.Builder, result: State_Report) {
 		strings.write_string(b, "null")
 	}
 	if facts.seconds_since >= 0 {
-		fmt.sbprintf(b, `,"seconds_since":%d}}`, facts.seconds_since)
+		fmt.sbprintf(b, `,"seconds_since":%d`, facts.seconds_since)
 	} else {
-		strings.write_string(b, `,"seconds_since":null}`)
+		strings.write_string(b, `,"seconds_since":null`)
+	}
+	if facts.dropped >= 0 {
+		fmt.sbprintf(b, `,"dropped":%d}}`, facts.dropped)
+	} else {
+		strings.write_string(b, `,"dropped":null}`)
 	}
 }
 

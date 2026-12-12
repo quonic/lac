@@ -43,12 +43,19 @@ wait :: proc(r: ^Run, ms: i64) {
 	r.uptime_ns += ms * 1_000_000
 }
 
-// A heartbeat `seconds` after the last one, every second by lacd's word.
+// A heartbeat `seconds` after the last one, every second by lacd's word,
+// counting `dropped` events dropped since lacd started.
 @(private = "file")
-beat :: proc(r: ^Run, seconds: i64 = 1, skip: u64 = 0) {
+beat :: proc(r: ^Run, seconds: i64 = 1, skip: u64 = 0, dropped: i64 = 0) {
 	r.heartbeats += 1 + skip
 	r.uptime_ns += seconds * 1_000_000_000
-	add(r, fmt.tprintf(`{{"type":"heartbeat","count":%d,"uptime_ns":%d,"interval_s":1,"last_seq":null}}`, r.heartbeats, r.uptime_ns))
+	add(
+		r,
+		fmt.tprintf(
+			`{{"type":"heartbeat","count":%d,"uptime_ns":%d,"interval_s":1,"last_seq":null,"dropped":%d}}`,
+			r.heartbeats, r.uptime_ns, dropped,
+		),
+	)
 }
 
 @(private = "file")
@@ -313,7 +320,7 @@ a_stopped_heartbeat_is_unmet_in_the_first_reply_after_two_intervals :: proc(t: ^
 	testing.expect_value(t, late.unmet, Requirements{.Heartbeat})
 	b := strings.builder_make(context.temp_allocator)
 	write_state_facts(&b, late)
-	testing.expect_value(t, strings.to_string(b), `,"heartbeat":{"count":2,"interval_s":1,"gap":0,"longest_ms":null,"seconds_since":2}`)
+	testing.expect_value(t, strings.to_string(b), `,"heartbeat":{"count":2,"interval_s":1,"gap":0,"longest_ms":null,"seconds_since":2,"dropped":0}`)
 
 	// The heartbeat that comes at last says how late it was, and the one
 	// after it on time meets it again.
@@ -358,6 +365,81 @@ a_reply_that_stops_short_does_not_say_how_long_ago :: proc(t: ^testing.T) {
 		break
 	}
 	testing.expect(t, replies > 2)
+}
+
+// Each heartbeat counts the events dropped since lacd started. With a
+// state, no-drops is unmet in the reply whose heartbeats count more than
+// the ones before, and met again after.
+@(test)
+a_drop_is_unmet_in_the_reply_that_shows_it :: proc(t: ^testing.T) {
+	r: Run
+	start_run(&r)
+	beat(&r)
+	state := new_state()
+	first := fetch_with(&state, &r, 10, {.No_Drops})
+	testing.expect_value(t, first.heartbeat.dropped, 0)
+	testing.expect_value(t, first.unmet, Requirements{})
+
+	beat(&r, dropped = 3)
+	beat(&r, dropped = 3)
+	dropped := fetch_with(&state, &r, 11, {.No_Drops, .Heartbeat})
+	testing.expect_value(t, dropped.heartbeat.dropped, 3)
+	testing.expect_value(t, dropped.unmet, Requirements{.No_Drops})
+	b := strings.builder_make(context.temp_allocator)
+	write_state_facts(&b, dropped)
+	testing.expect(t, strings.has_suffix(strings.to_string(b), `,"seconds_since":0,"dropped":3}`))
+
+	// No more since: met again, with a heartbeat and without one.
+	beat(&r, dropped = 3)
+	testing.expect_value(t, fetch_with(&state, &r, 12, {.No_Drops}).unmet, Requirements{})
+	add(&r, `{"type":"test"}`)
+	quiet := fetch_with(&state, &r, 13, {.No_Drops})
+	testing.expect_value(t, quiet.heartbeat.dropped, 3)
+	testing.expect_value(t, quiet.unmet, Requirements{})
+
+	// The heartbeat that counted them was lost; the next one still shows
+	// them, since it counts from lacd's start.
+	beat(&r, skip = 1, dropped = 5)
+	skipped := fetch_with(&state, &r, 14, {.No_Drops})
+	testing.expect_value(t, skipped.heartbeat.gap, 1)
+	testing.expect_value(t, skipped.unmet, Requirements{.No_Drops})
+
+	// A count lacd could not read may hide a drop.
+	r.heartbeats += 1
+	r.uptime_ns += 1_000_000_000
+	add(&r, fmt.tprintf(`{{"type":"heartbeat","count":%d,"uptime_ns":%d,"interval_s":1,"dropped":null}}`, r.heartbeats, r.uptime_ns))
+	testing.expect_value(t, fetch_with(&state, &r, 15, {.No_Drops}).unmet, Requirements{.No_Drops})
+	beat(&r, dropped = 5)
+	testing.expect_value(t, fetch_with(&state, &r, 16, {.No_Drops}).unmet, Requirements{})
+
+	// Without asking, it is only a fact.
+	beat(&r, dropped = 9)
+	unasked := fetch_with(&state, &r, 17)
+	testing.expect_value(t, unasked.heartbeat.dropped, 9)
+	testing.expect_value(t, unasked.unmet, Requirements{})
+}
+
+// The first reply of a run of lacd shows the drops since it started; a
+// restarted lacd counts from 0 again.
+@(test)
+drops_are_counted_from_the_start_of_a_run :: proc(t: ^testing.T) {
+	old: Run
+	start_run(&old)
+	beat(&old, dropped = 2)
+	state := new_state()
+	testing.expect_value(t, fetch_with(&state, &old, 10, {.No_Drops}).unmet, Requirements{.No_Drops})
+	testing.expect_value(t, state.heartbeat.dropped, 2)
+
+	restarted: Run
+	start_run(&restarted)
+	beat(&restarted, dropped = 1)
+	state.last = 0
+	result := fetch_with(&state, &restarted, 20, {.No_Drops})
+	testing.expect_value(t, result.previous_key, old.key)
+	testing.expect_value(t, result.heartbeat.dropped, 1)
+	testing.expect_value(t, result.unmet, Requirements{.No_Drops})
+	beat(&restarted, dropped = 1)
+	testing.expect_value(t, fetch_with(&state, &restarted, 21, {.No_Drops}).unmet, Requirements{})
 }
 
 // lacd's count only goes up, so a heartbeat whose count does not is not

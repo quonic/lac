@@ -543,8 +543,8 @@ check_activation :: proc(options: ^map[string]string) -> ! {
 
 usage :: proc() -> ! {
 	fmt.eprintln("usage: lac-verify report --nonce <nonce> [--after <number>] [--key <key>] [--chain <chain>]")
-	fmt.eprintln("                         [--checkpoint <last>:<chain>] [--require iommu] < report")
-	fmt.eprintln("       lac-verify report --state <file> [--require iommu,heartbeat] < report")
+	fmt.eprintln("                         [--checkpoint <last>:<chain>] [--require iommu,no-drops] < report")
+	fmt.eprintln("       lac-verify report --state <file> [--require iommu,heartbeat,no-drops] < report")
 	fmt.eprintln("       lac-verify attest --nonce <nonce> --key <key> [--ak <tpm key>] [--event-log <file>]")
 	fmt.eprintln("                         [--ek-roots <directory>] [--ek-roots-add <directory>] [--ek-cert <file>]")
 	fmt.eprintln("                         [--ek-chain <file or directory>] [--crl <file or directory>] < attestation")
