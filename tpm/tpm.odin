@@ -223,6 +223,22 @@ open :: proc(t: ^Tpm) -> bool {
 	return true
 }
 
+// Opens the device and reads what the TPM says about its endorsement keys
+// (read_endorsement), without making the signing key: for a program that
+// needs only that, lac-ek-fetch.
+open_endorsement :: proc(t: ^Tpm) -> bool {
+	if !t.open {
+		fd, errno := linux.open(TPM_DEVICE, {.RDWR, .CLOEXEC})
+		if errno != .NONE {
+			return false
+		}
+		t.fd = fd
+		t.open = true
+	}
+	read_endorsement(t)
+	return true
+}
+
 // Closing the device also unloads the key.
 close :: proc(t: ^Tpm) {
 	if t.open {

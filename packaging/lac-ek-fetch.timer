@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+[Unit]
+Description=Fetch the TPM's EK certificates for LAC again once a month
+
+[Timer]
+# A maker issues an EK certificate once, but may certify the authorities
+# above it again; and a machine that could not reach it gets another try.
+OnCalendar=monthly
+RandomizedDelaySec=1d
+Persistent=true
+
+[Install]
+WantedBy=timers.target

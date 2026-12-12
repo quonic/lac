@@ -93,15 +93,18 @@ ek_certificate_urls :: proc(public: []u8, allocator := context.allocator) -> (am
 // answered: DER, PEM, or Intel's JSON, {"pubhash":"…","certificate":"…"}
 // with the certificate in base64url. nil if it is none of those.
 certificate_from_response :: proc(response: []u8, allocator := context.allocator) -> []u8 {
+	// DER as it is: its last byte can be one that looks like white space.
+	if len(response) > 0 && response[0] == 0x30 {
+		parts := split_certificates(response, allocator)
+		if len(parts) == 1 && len(parts[0]) == len(response) {
+			return parts[0]
+		}
+		return nil
+	}
 	data := bytes.trim_space(response)
 	switch {
 	case len(data) == 0:
 		return nil
-	case data[0] == 0x30:
-		parts := split_certificates(data, allocator)
-		if len(parts) == 1 && len(parts[0]) == len(data) {
-			return parts[0]
-		}
 	case data[0] == '{':
 		Intel_Response :: struct {
 			certificate: string,

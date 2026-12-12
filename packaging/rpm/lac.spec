@@ -50,6 +50,8 @@ BuildRequires:  systemd-rpm-macros
 
 %{?systemd_requires}
 Requires:       (%{name}-selinux = %{version}-%{release} if selinux-policy-%{selinuxtype})
+# lac-ek-fetch fetches with it, for TPMs that hold no EK certificate.
+Recommends:     curl
 
 %description
 LAC loads eBPF programs into the kernel's security hooks and reports what
@@ -100,14 +102,14 @@ make check %{lac_make}
 %make_install %{lac_make}
 
 %post
-%systemd_post lacd.service
+%systemd_post lacd.service lac-ek-fetch.service lac-ek-fetch.timer
 if [ -r /sys/kernel/security/lsm ] && ! grep -qw bpf /sys/kernel/security/lsm; then
     echo "lac: the BPF LSM is not active, and lacd will not start without it;" >&2
     echo "lac: add bpf to lsm= on the kernel command line (see %{_docdir}/%{name}/installing.md)" >&2
 fi
 
 %preun
-%systemd_preun lacd.service
+%systemd_preun lacd.service lac-ek-fetch.service lac-ek-fetch.timer
 
 %postun
 %systemd_postun_with_restart lacd.service
@@ -132,7 +134,10 @@ fi
 %{_bindir}/lacd
 %{_bindir}/lac
 %{_bindir}/lac-verify
+%{_bindir}/lac-ek-fetch
 %{_unitdir}/lacd.service
+%{_unitdir}/lac-ek-fetch.service
+%{_unitdir}/lac-ek-fetch.timer
 
 %files devel
 %license client/LICENSE

@@ -197,19 +197,22 @@ certificate names where its issuer's certificate is kept (`CA Issuers` in
 belongs in `ekroots/`, add it to `tools/update-ek-roots`.
 
 Firmware TPMs (AMD's and Intel's, built into the processor) often hold no
-certificate for their EK; their makers hand it out online. `--ek-cert <file>`
-checks one fetched that way, as lac-verify's option does. tpm2-tools fetches
-it, which tells the maker which TPM is asking:
+certificate for their EK; their makers hand it out online. lac-hwcheck
+checks those lac-ek-fetch fetched to `/var/lib/lac/ek`, as lacd sends them,
+or to the directory `--ek-supplied <directory>` names; fetching tells the
+maker which TPM is asking
+([installing.md](installing.md#ek-certificates-for-firmware-tpms)):
 
 ```sh
-sudo tpm2_createek -G rsa -u ek.pub -c ek.ctx
-sudo tpm2_getekcertificate -u ek.pub -o ek.der
-sudo build/lac-hwcheck --ek-cert ek.der
+sudo build/lac-ek-fetch --dir ek
+sudo build/lac-hwcheck --ek-supplied ek
 ```
 
-`tpm2_getekcertificate` asks the TPM who made it, so it needs the same
-access as lac-hwcheck. On an AMD processor's TPM, the certificate this
-fetches chains to the AMD roots built in.
+`--ek-cert <file>` checks one fetched otherwise, as lac-verify's option
+does, such as with tpm2-tools (`tpm2_createek -G rsa -u ek.pub -c ek.ctx`,
+then `tpm2_getekcertificate -u ek.pub -o ek.der`), and `--ek-chain <file or
+directory>` takes further certificates of its chain. On an AMD processor's
+TPM, the certificates this fetches chain to the AMD roots built in.
 
 A real game under Proton needs a desktop with Steam, and is tried by hand
 with the installed service, following [real-game.md](real-game.md).

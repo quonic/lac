@@ -105,6 +105,14 @@
   flaws that let their keys be taken out of them.
 - The EK certificate identifies the machine's TPM, and so the machine, to
   every receiver of an attestation, the same way every time.
+- A firmware TPM whose maker hands its EK certificate out online is checked
+  only once that certificate is fetched, by the machine (`lac-ek-fetch`) or
+  by the receiver (`lac-verify ek-url`); whoever fetches it tells the maker
+  which TPM it is asking about, from their address. `lac-ek-fetch` knows
+  only AMD's and Intel's addresses, and Intel's has not been tried on a real
+  machine. Clearing an AMD firmware TPM from the firmware's setup keeps its
+  EK (tried on one ASUS PN50), so a certificate fetched before still
+  applies.
 - Whether an EK certificate, or an authority above it, was revoked is
   checked only against the revocation lists the receiver passes with
   `--crl`, and is as fresh as they are; without them it is `unknown`. Delta

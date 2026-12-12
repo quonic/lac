@@ -13,7 +13,8 @@ sudo dnf install lac
 sudo systemctl enable --now lacd
 ```
 
-`lac` holds `lacd`, `lac`, `lac-verify` and the unit; `lac-devel` the
+`lac` holds `lacd`, `lac`, `lac-verify`, `lac-ek-fetch` and the units;
+`lac-devel` the
 client's header and static library; and `lac-selinux` the SELinux module,
 which is installed and loaded along with `lac` where the targeted policy is.
 The unit is not enabled by installing it, as Fedora does for every service.
@@ -41,9 +42,11 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now lacd
 ```
 
-`make install` puts `lacd`, `lac` and `lac-verify` in `/usr/local/bin`, the
-client's header and a static library for it in `/usr/local/include` and
-`/usr/local/lib`, and `lacd.service` where systemd looks for units. `PREFIX`
+`make install` puts `lacd`, `lac`, `lac-verify` and `lac-ek-fetch` in
+`/usr/local/bin`, the client's header and a static library for it in
+`/usr/local/include` and `/usr/local/lib`, and `lacd.service`,
+`lac-ek-fetch.service` and `lac-ek-fetch.timer` where systemd looks for
+units. `PREFIX`
 and `DESTDIR` work as usual; the directories can also be set one by one, see
 the top of the `Makefile`.
 
@@ -147,6 +150,51 @@ password changes or is cleared, change or remove the credential to match.
 If the owner hierarchy has a password too, lacd makes its signing key (the
 AK) under the null hierarchy, which no password locks; see
 [verifying.md](verifying.md#activation) for what that changes.
+
+## EK certificates for firmware TPMs
+
+A TPM's maker certifies its endorsement key, and that certificate is what
+tells a receiver the TPM is real ([verifying.md](verifying.md#the-tpms-maker)).
+Chips mostly hold it. Firmware TPMs, built into AMD and Intel processors,
+mostly do not: the maker hands it out online. `lac-ek-fetch` fetches it,
+with the certificates of the chain above it, into `/var/lib/lac/ek`, where
+lacd sends them along with every attestation. Once is enough; the
+certificate does not change:
+
+```sh
+sudo systemctl start lac-ek-fetch
+journalctl -u lac-ek-fetch
+```
+
+```text
+L-1: https://ftpm.amd.com/pki/aia/a9f1… -> /var/lib/lac/ek/L-1.der
+L-1: http://ftpm.amd.com/pki/aia/CC5A… -> /var/lib/lac/ek/chain/9642….der
+L-1: http://ftpm.amd.com/pki/aia/264D…: a root; not kept (a receiver takes roots only from its own list)
+L-2: …
+```
+
+`sudo systemctl enable --now lac-ek-fetch.timer` fetches them again once a
+month. Or run `sudo lac-ek-fetch` by hand, which takes `--dir <directory>`
+to write elsewhere and `--endorsement-auth <file>` where the endorsement
+hierarchy has a password; the unit takes the same credential as lacd, added
+the same way (`systemctl edit lac-ek-fetch`). It needs curl.
+
+Nothing it fetches has to be trusted, by the machine or the receiver: a
+certificate counts only if it is for the TPM's own EK and chains to a root
+the receiver chose, so the addresses being plain http does not matter. It
+keeps nothing that is not for the TPM's key or not the issuer of the
+certificate below it, and stops at a root.
+
+Fetching tells the TPM's maker which TPM is asking, and from which address,
+as `tpm2_getekcertificate` does. That is why it runs only when the
+machine's owner starts it or enables the timer. A TPM that holds its
+certificates needs none of this, and `lac-ek-fetch` says so and fetches
+nothing; it knows the addresses of AMD and Intel only. A receiver can also
+fetch the certificate itself instead
+([verifying.md](verifying.md#fetching-an-ek-certificate)).
+
+`lac-hwcheck` reads the same directory and says whether the certificate
+there verifies.
 
 ## Running it by hand
 

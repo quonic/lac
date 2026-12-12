@@ -53,6 +53,13 @@ a_certificate_is_read_from_what_an_address_answers :: proc(t: ^testing.T) {
 		testing.expect(t, string(certificate_from_response(transmute([]u8)response)) == string(rsa))
 	}
 
+	// DER is taken as it is, even where its last byte looks like white
+	// space.
+	ends_in_newline := make([dynamic]u8)
+	append(&ends_in_newline, ..rsa)
+	ends_in_newline[len(ends_in_newline) - 1] = '\n'
+	testing.expect(t, string(certificate_from_response(ends_in_newline[:])) == string(ends_in_newline[:]))
+
 	// Nothing else.
 	testing.expect(t, certificate_from_response(nil) == nil)
 	testing.expect(t, certificate_from_response(transmute([]u8)string("<html>Not Found</html>")) == nil)
