@@ -123,14 +123,24 @@ kill "$game" 2>/dev/null
 # Games of users that SELinux confines, logged in over ssh so that their
 # processes get the domain their SELinux user maps to. Every domain may
 # register.
-ssh-keygen -q -t ed25519 -N '' -f "$work/key"
+# The key they log in with. ssh-keygen runs in its own domain, ssh_keygen_t,
+# which may not use cloud-init's temporary files: in $work it makes no key,
+# and SELinux does not log why. It may write in root's ~/.ssh.
+sshdir=/root/.ssh/lac-test
+mkdir -p "$sshdir" && restorecon -R /root/.ssh
+err=$(ssh-keygen -q -t ed25519 -N '' -f "$sshdir/key" 2>&1 </dev/null)
+status=$?
+if [ ! -s "$sshdir/key" ] || [ ! -s "$sshdir/key.pub" ]; then
+	not_ok "test setup: ssh-keygen made no key in $sshdir (exit status $status: ${err:-it said nothing}; the directory is $(ls -dZ "$sshdir" 2>&1))"
+fi
 confined() { # confined <login> <SELinux user> <domain>
 	local login=$1 seuser=$2 domain=$3 pid
+	[ -s "$sshdir/key.pub" ] || return 1
 	useradd -m -Z "$seuser" "$login" || return 1
 	install -d -m 0700 -o "$login" -g "$login" "/home/$login/.ssh"
-	install -m 0600 -o "$login" -g "$login" "$work/key.pub" "/home/$login/.ssh/authorized_keys"
+	install -m 0600 -o "$login" -g "$login" "$sshdir/key.pub" "/home/$login/.ssh/authorized_keys"
 	restorecon -R "/home/$login"
-	ssh -i "$work/key" -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+	ssh -i "$sshdir/key" -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
 		"$login@localhost" 'id -Z; lac run -- sleep 3 & echo "pid=$!"; wait' >"$work/$login.out" 2>"$work/$login.err"
 	pid=$(sed -n 's/^pid=//p' "$work/$login.out")
 	echo "# $login: $(head -n 1 "$work/$login.out") $(grep -v '^Warning: Permanently' "$work/$login.err" | head -n 2)"
