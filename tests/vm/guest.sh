@@ -772,9 +772,59 @@ if [ -e /dev/tpmrm0 ]; then
 		grep -q "\"$register\":\"$kernel\"" "$work/verdict" || same=0
 	done
 	check "the attested register values are the ones the kernel shows" [ "$same" -eq 1 ]
-	check "an attestation is of version 6" grep -q '"type":"attestation","version":6,' "$work/attestation"
+	check "an attestation is of version 7" grep -q '"type":"attestation","version":7,' "$work/attestation"
 	check "an attestation carries the kernel command line" \
 		[ "$(field cmdline "$work/attestation")" = "$(head -c -1 /proc/cmdline | od -An -v -tx1 | tr -d ' \n')" ]
+
+	# The certificates sent apart from it: one piece for each list, an
+	# empty one where the machine has none.
+	LAC_SOCKET=$socket "$build/lac" run -- "$build/lac" certificates >"$work/certificates" 2>"$work/certificates.err"
+	every_list() {
+		for list in chain supplied supplied_chain; do
+			grep -q "^{\"type\":\"certificates\",\"version\":1,\"list\":\"$list\",\"offset\":0," "$1" || return 1
+		done
+	}
+	check "lac certificates prints a piece of every list ($(cat "$work/certificates.err"))" \
+		every_list "$work/certificates"
+	check "an attestation verifies with them" \
+		eval 'attested --nonce "$nonce" --key "$key" --certificates "$work/certificates" <"$work/attestation" &&
+			! grep -q certificates_problem "$work/verdict"'
+	check "and the verdict names the lists it was given" \
+		grep -q '"certificates_given":\["chain","supplied","supplied_chain"\]' "$work/verdict"
+	grep '"list":"chain"' "$work/certificates" >"$work/certificates.chain"
+	check "a list not passed on is not named, though the machine sent it empty" \
+		eval 'attested --nonce "$nonce" --key "$key" --certificates "$work/certificates.chain" <"$work/attestation" &&
+			grep -q "\"certificates_given\":\[\"chain\"\]" "$work/verdict"'
+	: >"$work/certificates.none"
+	check "an empty --certificates file names none" \
+		eval 'attested --nonce "$nonce" --key "$key" --certificates "$work/certificates.none" <"$work/attestation" &&
+			grep -q "\"certificates_given\":\[\]" "$work/verdict"'
+	check "without --certificates, the verdict does not say" \
+		eval 'attested --nonce "$nonce" --key "$key" <"$work/attestation" && ! grep -q certificates_given "$work/verdict"'
+	head -n 1 "$work/certificates" | sed 's/"sha256":"0/"sha256":"1/; t; s/"sha256":"./"sha256":"0/' >"$work/certificates.changed"
+	tail -n +2 "$work/certificates" >>"$work/certificates.changed"
+	check "certificates that do not match their digest are noticed, and the attestation stays valid" \
+		eval 'attested --nonce "$nonce" --key "$key" --certificates "$work/certificates.changed" <"$work/attestation" &&
+			grep -q "\"certificates_problem\":\"does not match its digest\"" "$work/verdict"'
+	ask certificates chain 1 "$work/certificates.bad"
+	check "lacd refuses a piece past the end of a list" [ "$asked" = "failed EINVAL" ]
+	# A list that changes between its pieces, from a stand-in for lacd:
+	# lac fetches it again, and gives up if it keeps changing.
+	changing_lac() { # changing_lac <changes>: lac certificates supplied into $work/changing.out
+		"$build/changing" "$work/changing.sock" "$1" >"$work/changing.ready" &
+		local changing=$!
+		wait_for listening "$work/changing.ready"
+		LAC_SOCKET=$work/changing.sock "$build/lac" certificates supplied >"$work/changing.out" 2>"$work/changing.err"
+		local status=$?
+		kill "$changing"
+		wait "$changing" 2>/dev/null
+		return $status
+	}
+	check "lac certificates fetches a list again that changed between its pieces" \
+		eval 'changing_lac 1 && [ "$(grep -c "\"sha256\":\"1\{64\}\"" "$work/changing.out")" = 2 ] &&
+			[ "$(wc -l <"$work/changing.out")" = 2 ]'
+	check "and gives up, saying so, if it keeps changing" \
+		eval '! changing_lac 100 && [ ! -s "$work/changing.out" ] && grep -q "changed each time" "$work/changing.err"'
 
 	check "an attestation is not valid for another key" \
 		eval '! attested --nonce "$nonce" --key "$(new_nonce)$(new_nonce)" <"$work/attestation"'
@@ -911,23 +961,31 @@ if [ -e /dev/tpmrm0 ]; then
 
 		# --- EK certificates the machine keeps outside the TPM ---
 		# Where lac-ek-fetch puts what a firmware TPM's maker hands out,
-		# lacd reads at each attestation. The guest's files are an overlay
-		# that is thrown away.
+		# lacd reads at each attestation, and sends apart from it. The
+		# guest's files are an overlay that is thrown away.
 		supplied=/var/lib/lac/ek
 		mkdir -p "$supplied/chain"
 		cp "$crl/ek.der" "$supplied/L-1.der"
-		sleep 1
-		snonce=$(new_nonce)
-		ask attest "$snonce" "$work/supplied.attestation" || not_ok "fixture: attest ($asked)"
-		check "lacd sends along an EK certificate the machine keeps" \
-			grep -q "\"ek_supplied\":\[\"$(xxd -p "$crl/ek.der" | tr -d '\n')\"\]" "$work/supplied.attestation"
+		# supplied_attest: an attestation into $work/supplied.attestation,
+		# and the certificates sent apart into $work/supplied.certificates.
+		supplied_attest() {
+			sleep 1
+			snonce=$(new_nonce)
+			ask attest "$snonce" "$work/supplied.attestation" || return 1
+			LAC_SOCKET=$socket "$build/lac" run -- "$build/lac" certificates >"$work/supplied.certificates"
+		}
+		supplied_attest || not_ok "fixture: attest ($asked)"
+		check "lacd sends apart an EK certificate the machine keeps" \
+			grep -q "\"list\":\"supplied\",.*\"data\":\"$(xxd -p "$crl/ek.der" | tr -d '\n')\"" "$work/supplied.certificates"
+		check "and not in the attestation" eval '! grep -q "$(xxd -p "$crl/ek.der" | tr -d "\n")" "$work/supplied.attestation"'
 		check "it is checked as the TPM's own are, and the verdict says where it came from" \
-			eval 'attested --nonce "$snonce" --key "$key" --ek-roots "$crl/roots" <"$work/supplied.attestation" &&
+			eval 'attested --nonce "$snonce" --key "$key" --ek-roots "$crl/roots" --certificates "$work/supplied.certificates" \
+				<"$work/supplied.attestation" &&
 				grep -q "\"ek\":{\"verified\":true,.*\"certificate_from\":\"supplied\"" "$work/verdict"'
 		grep -o '"ek":{[^}]*}' "$work/verdict" | cut -c1-300
 		check "without its authority, it is not verified" \
-			eval 'attested --nonce "$snonce" --key "$key" <"$work/supplied.attestation" &&
-				grep -q "\"ek\":{\"verified\":false," "$work/verdict"'
+			eval 'attested --nonce "$snonce" --key "$key" --certificates "$work/supplied.certificates" \
+				<"$work/supplied.attestation" && grep -q "\"ek\":{\"verified\":false," "$work/verdict"'
 		if [ -n "$ek_roots" ]; then
 			# swtpm's own EK certificate, with only its root known: the
 			# issuer between them comes from the machine, or from the
@@ -938,11 +996,10 @@ if [ -e /dev/tpmrm0 ]; then
 			cp "$ek_roots/issuercert.pem" "$work/issuer.pem"
 			openssl x509 -in "$work/issuer.pem" -outform DER -out "$supplied/chain/issuer.der" 2>/dev/null ||
 				not_ok "fixture: openssl x509"
-			sleep 1
-			snonce=$(new_nonce)
-			ask attest "$snonce" "$work/supplied.attestation" || not_ok "fixture: attest ($asked)"
+			supplied_attest || not_ok "fixture: attest ($asked)"
 			check "the issuer the machine keeps links the TPM's EK certificate to its root" \
-				eval 'attested --nonce "$snonce" --key "$key" --ek-roots "$work/root-only" <"$work/supplied.attestation" &&
+				eval 'attested --nonce "$snonce" --key "$key" --ek-roots "$work/root-only" \
+					--certificates "$work/supplied.certificates" <"$work/supplied.attestation" &&
 					grep -q "\"ek\":{\"verified\":true,.*\"certificate_from\":\"tpm\"" "$work/verdict"'
 			check "so does one the receiver fetched (--ek-chain)" \
 				eval 'attested --nonce "$nonce" --key "$key" --ek-roots "$work/root-only" --ek-chain "$work/issuer.pem" <"$work/attestation" &&
@@ -1140,6 +1197,79 @@ if [ -e /dev/tpmrm0 ]; then
 		check "lac-hwcheck fails where the EK's maker is not among the bundled ones" \
 			eval '[ $status -ne 0 ] && [ "$(grep -c "^not ok" "$work/hwcheck.out")" -eq 1 ] &&
 				grep -q "^not ok - the EK certificate chains to a TPM maker" "$work/hwcheck.out"'
+	fi
+
+	# --- More certificates than fit in one reply ---
+	# Large certificates in many of the TPM's chain indices, more than a
+	# reply can hold, as attestations carried them before version 7. A
+	# lacd started after they are there reads them; the attestation still
+	# fits in a reply, and the chain comes in pieces.
+	if command -v tpm2_nvdefine >/dev/null; then
+		big=$work/big-chain
+		mkdir -p "$big"
+		if [ -n "$ek_roots" ]; then
+			# swtpm's issuer, between the TPM's EK certificate and its root.
+			openssl x509 -in "$ek_roots/issuercert.pem" -outform DER -out "$big/00.der" 2>/dev/null ||
+				not_ok "fixture: openssl x509"
+		fi
+		openssl genrsa -out "$big/key.pem" 4096 2>/dev/null || not_ok "fixture: openssl genrsa"
+		filler=$(head -c 400 /dev/zero | tr '\0' x)
+		for i in $(seq 10 29); do
+			openssl req -new -x509 -key "$big/key.pem" -subj "/CN=LAC test chain certificate $i" -set_serial "$i" \
+				-days 3650 -addext "nsComment=$filler" -outform DER -out "$big/$i.der" 2>/dev/null ||
+				not_ok "fixture: openssl req"
+		done
+		index=$((0x01c00100)) chain_bytes=0
+		for der in "$big"/*.der; do
+			handle=$(printf '0x%08x' "$index")
+			size=$(stat -c %s "$der")
+			tpm2_nvdefine "$handle" -C o -s "$size" -a "ownerread|ownerwrite|authread|authwrite" >/dev/null 2>&1 &&
+				tpm2_nvwrite "$handle" -C o -i "$der" >/dev/null 2>&1 ||
+				not_ok "fixture: tpm2_nvdefine/nvwrite $handle ($size bytes)"
+			index=$((index + 1)) chain_bytes=$((chain_bytes + size))
+		done
+		check "the chain indices hold more than a reply can carry in hex ($chain_bytes bytes)" \
+			[ $((2 * chain_bytes)) -gt 65536 ]
+		"${as_service[@]}" "$build/lacd" --socket "$work/big.sock" >"$work/big.out" 2>&1 &
+		big_lacd=$!
+		wait_for '"type":"ready"' "$work/big.out"
+		# Asked before lacd has read the chain (it makes the TPM's keys
+		# first), lacd says it is busy rather than that the list is empty.
+		LAC_SOCKET=$work/big.sock "$build/lac" run -- "$build/lac" certificates chain >"$work/big.early" 2>&1
+		check "lacd does not send the chain as empty before it has read it ($(head -c 100 "$work/big.early"))" \
+			eval '! grep -q "\"list\":\"chain\",\"offset\":0,\"size\":0," "$work/big.early"'
+		big_key=$(sed -n 's/.*"type":"key","alg":"ed25519","key":"\([0-9a-f]*\)".*/\1/p' "$work/big.out")
+		big_nonce=$(new_nonce)
+		LAC_SOCKET=$work/big.sock "$build/lac" run -- sh -c '"$1" attest "$2" >"$3" && "$1" certificates >"$4"' \
+			sh "$build/lac" "$big_nonce" "$work/big.attestation" "$work/big.certificates" 2>"$work/big.err"
+		check "with them, lac attest gets an attestation ($(cat "$work/big.err"))" [ -s "$work/big.attestation" ]
+		check "and it fits in one reply ($(stat -c %s "$work/big.attestation") bytes)" \
+			[ -s "$work/big.attestation" -a "$(stat -c %s "$work/big.attestation")" -lt 65536 ]
+		check "lac certificates fetches the TPM's chain in more than one piece" \
+			[ "$(grep -c '"list":"chain"' "$work/big.certificates")" -gt 1 ]
+		check "the attestation verifies, with the certificates" \
+			eval 'attested --nonce "$big_nonce" --key "$big_key" --certificates "$work/big.certificates" \
+				<"$work/big.attestation" && ! grep -q certificates_problem "$work/verdict"'
+		if [ -n "$ek_roots" ]; then
+			mkdir -p "$work/big-roots"
+			cp "$ek_roots/swtpm-localca-rootca-cert.pem" "$work/big-roots/"
+			check "and the issuer among them links the TPM's EK certificate to its root" \
+				eval 'attested --nonce "$big_nonce" --key "$big_key" --ek-roots "$work/big-roots" \
+					--certificates "$work/big.certificates" <"$work/big.attestation" &&
+					grep -q "\"ek\":{\"verified\":true,.*\"certificate_from\":\"tpm\"" "$work/verdict"'
+			grep -o '"ek":{[^}]*}' "$work/verdict" | cut -c1-300
+			check "without them, it does not" \
+				eval 'attested --nonce "$big_nonce" --key "$big_key" --ek-roots "$work/big-roots" \
+					<"$work/big.attestation" && grep -q "\"ek\":{\"verified\":false," "$work/verdict"'
+		fi
+		kill "$big_lacd"
+		wait "$big_lacd" 2>/dev/null
+		for ((handle = 0x01c00100; handle < index; handle++)); do
+			tpm2_nvundefine "$(printf '0x%08x' "$handle")" -C o >/dev/null 2>&1 ||
+				not_ok "fixture: tpm2_nvundefine $(printf '0x%08x' "$handle")"
+		done
+	else
+		echo "skipped - a chain larger than a reply (install tpm2-tools)"
 	fi
 
 	# --- The TPM's hierarchies with passwords ---

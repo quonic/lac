@@ -183,11 +183,18 @@ it is (`/proc/cmdline`), which nothing vouches for, and how large each event
 log was when the quote was made; see [the event log](#the-event-log) for
 where they are used.
 
-lacd asks the TPM at most once a second. The attestation record is version 6
-(version 5 had no EK certificates kept outside the TPM, 4 no sizes of the
-logs either, 3 no command line either, and 2 no checkpoint either);
-lac-verify takes only that version and answers others with `unsupported
-version`.
+lacd asks the TPM at most once a second. The attestation record is version 7
+(version 6 carried the certificates now [sent apart](#certificates-sent-apart),
+5 had no EK certificates kept outside the TPM, 4 no sizes of the logs
+either, 3 no command line either, and 2 no checkpoint either); lac-verify
+takes only that version and answers others with `unsupported version`.
+
+An attestation always fits in `LAC_REPLY_MAX`: what in it varies in size is
+limited to three EKs, each with a public area of at most 512 bytes and a
+certificate of at most 8192, a kernel command line of at most 4096 bytes,
+and a quote of at most 512. lacd sends no command line that is longer (the
+record then has an empty one), and leaves out an EK or certificate that is
+larger.
 
 ### The checkpoint
 
@@ -233,13 +240,14 @@ A software TPM quotes as well as a chip does. What tells them apart is the
 endorsement key (EK): a key the TPM makes from a seed burned in at the
 factory, and for which the maker issued a certificate, usually kept in the
 TPM. lacd has the TPM make its EKs from the TCG's standard templates when it
-starts, reads the certificates the TPM holds, and puts both in every
-attestation. lac-verify checks that a certificate is for one of those keys
-and chains to a TPM maker's root:
+starts, reads the certificates the TPM holds for them, and puts both in every
+attestation. Further certificates, of their chain and from the machine, it
+sends [apart](#certificates-sent-apart). lac-verify checks that a
+certificate is for one of those keys and chains to a TPM maker's root:
 
 ```sh
-lac-verify attest … [--ek-roots <directory>] [--ek-roots-add <directory>] [--ek-cert <file>]
-                   [--ek-chain <file or directory>] [--crl <file or directory>] < attestation
+lac-verify attest … [--certificates <file>] [--ek-roots <directory>] [--ek-roots-add <directory>]
+                   [--ek-cert <file>] [--ek-chain <file or directory>] [--crl <file or directory>] < attestation
 ```
 
 ```json
@@ -259,6 +267,8 @@ lac-verify attest … [--ek-roots <directory>] [--ek-roots-add <directory>] [--e
 | `issuer`, `root` | The authority that issued the certificate, and the root it chains to |
 | `issuer_matched_by` | Where the chain verified, how the certificate's issuer was found: `name`, or `key_id` for a certificate the TPM holds (see below) |
 | `roots_as_of` | The date of the collection the built-in roots come from; absent with `--ek-roots` |
+| `certificates_problem` | Why the certificates given with `--certificates` were not used: `malformed`, `unsupported version`, `too large`, `pieces missing or out of order`, `pieces of different lists`, `does not match its digest`; absent if they were, or none were given |
+| `certificates_given` | Which lists the file given with `--certificates` held pieces of, such as `["chain","supplied"]`, or `[]` if it held none; absent without `--certificates`, or where `certificates_problem` is set. A list the machine has nothing in is still one piece, so a list missing here was not passed on: the machine may well have certificates in it |
 | `weak` | `sha1` if the chain verified only by accepting a signature made with SHA-1, or a revocation list signed with SHA-1 was relied on; absent otherwise |
 | `revocation` | Where the chain verified: `revoked`, `good` or `unknown`; see below |
 | `not_before`, `not_after` | The certificate's validity |
@@ -271,8 +281,8 @@ decide.
 
 The chain is made of the built-in authorities (and those of `--ek-roots-add`
 or `--ek-roots`), the certificates of its chain the TPM holds, which lacd
-reads along with the EK certificates, and those from the machine or the
-receiver ([below](#certificates-from-elsewhere)). Its dates are checked like this:
+reads along with the EK certificates and sends [apart](#certificates-sent-apart),
+and those from the machine or the receiver ([below](#certificates-from-elsewhere)). Its dates are checked like this:
 
 - The EK certificate is checked as of its own `not_before`. It is a maker's
   statement about a key it made, which does not stop being true when an
@@ -355,6 +365,59 @@ firmware TPMs keep no certificate; their makers hand it out online, and
 the machine or the receiver can fetch it; see below. lac-verify fetches
 nothing itself.
 
+### Certificates sent apart
+
+Besides the EK certificates, a TPM can hold further certificates of their
+chain, in up to 256 NV indices, and the machine can keep EK certificates and
+their chain outside the TPM ([below](#certificates-from-elsewhere)). There
+can be more of them than fit in one reply, so lacd sends them apart from the
+attestation, in three lists, each in pieces as an [event log](#the-event-log)
+is:
+
+| List | What it holds |
+|---|---|
+| `chain` | The certificates in the TPM's chain indices (`0x01c00100` to `0x01c001ff`), in index order |
+| `supplied` | EK certificates the machine keeps (`/var/lib/lac/ek`) |
+| `supplied_chain` | Further certificates of their chain the machine keeps (`/var/lib/lac/ek/chain`) |
+
+```c
+long n = lac_certificates(NULL, "chain", offset, reply, sizeof(reply));
+```
+
+```json
+{"type":"certificates","version":1,"list":"chain","offset":0,"size":4123,"sha256":"…","data":"3082…"}
+```
+
+As for the event logs, `offset` is 0 at first; each reply carries a piece of
+the list, DER certificates one after another, in hex, and says where it
+starts and how large the whole list is, and the next call starts where the
+piece ends. A list with nothing in it is one piece of `size` 0. The game
+fetches every piece of each list right after the attestation
+(`lac certificates` does, and prints them one per line) and passes them on;
+the receiver hands them, in one file, to lac-verify with `--certificates`.
+lacd reads the TPM's when it starts, and the machine's at every attestation,
+and serves what it read for the latest one. Each piece names the size and
+SHA-256 of the whole list, so a list that changed while it was fetched, or a
+piece changed or left out, is noticed: the check is then made without any of
+them, and the verdict's `ek` says why as `certificates_problem`. Otherwise
+`ek` names the lists there were pieces of as `certificates_given`, so that a
+check that fails for want of a certificate on a firmware TPM can be told
+apart: the machine has none (`supplied` is given, and empty), or the game
+did not pass them on (`supplied` is not given).
+
+If the game asks for a list before lacd has read it, just after lacd
+starts, lacd answers `busy`; the game waits a second and asks again.
+`lac certificates` fetches a list again from the start if it changes
+between two pieces (its `size` or `sha256` differ), at most three times,
+and prints it only once all its pieces are of one list; if it keeps
+changing, it says so and exits with status 1. A game that calls
+`lac_certificates()` itself does the same check.
+
+Nothing vouches for these certificates, any more than when they were in the
+attestation: the quote does not cover them. They count only as the next
+section says, so a list that is missing, changed or from another machine can
+make the check fail, never make it pass.
+
 ### Certificates from elsewhere
 
 An EK certificate proves itself: only the maker's authority can have signed
@@ -369,12 +432,13 @@ that TPM's EK, the third.
 So the certificates can come from anywhere:
 
 - **From the TPM.** lacd reads those the TPM holds, as the TCG has makers
-  keep them, with any further certificates of their chain.
+  keep them, with any further certificates of their chain, which it sends
+  [apart](#certificates-sent-apart).
 - **From the machine.** Firmware TPMs (AMD's and Intel's, built into the
   processor) mostly hold none. `lac-ek-fetch` fetches the EK certificate
   from the TPM's maker, with the certificates of the chain above it, into
-  `/var/lib/lac/ek`, and lacd sends them along with every attestation
-  (`certificate_from` `supplied`); see
+  `/var/lib/lac/ek`, and lacd sends them [apart](#certificates-sent-apart)
+  from the attestation (`certificate_from` `supplied`); see
   [installing.md](installing.md#ek-certificates-for-firmware-tpms).
 - **From the receiver.** `--ek-cert` passes an EK certificate the receiver
   fetched, and `--ek-chain` further certificates of its chain, in a file or

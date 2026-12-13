@@ -35,7 +35,8 @@ package main
 // which count only as links, never as roots, as lac-verify's option does.
 //
 // The EK certificates the machine keeps outside the TPM, which lac-ek-fetch
-// fetches and lacd sends along, are read from /var/lib/lac/ek as lacd reads
+// fetches and lacd sends apart from the attestation, with the TPM's chain,
+// are read from /var/lib/lac/ek as lacd reads
 // them, or from the directory --ek-supplied names (with its "chain"
 // directory), and checked as a receiver checks them.
 //
@@ -208,14 +209,17 @@ check_tpm :: proc() {
 	if ima_log.too_large {
 		logs[.Ima] = {problem = "too large"}
 	}
-	supplied, supplied_chain := tpm.read_supplied(supplied_directory)
 	b := strings.builder_make()
 	evidence.write_attestation(
 		&b, nonce, key[:], checkpoint, t.ak[:], quote, signature[:], values,
-		t.endorsement.keys[:], t.endorsement.chain[:], supplied, supplied_chain, tpm.read_kernel_cmdline(), logs,
+		t.endorsement.keys[:], tpm.read_kernel_cmdline(), logs,
 	)
 	attestation := strings.to_string(b)
 	saved["attestation.json"] = attestation
+	note("attestation: %d bytes", len(attestation))
+	check(len(attestation) <= evidence.MAX_REPLY, "the attestation fits in one reply")
+	supplied, supplied_chain := tpm.read_supplied(supplied_directory)
+	send_certificates(t.endorsement.chain[:], supplied, supplied_chain)
 
 	result := evidence.verify_attestation(attestation, {nonce = nonce, key = key_hex})
 	if !check(result.valid, "the quote verifies") {
@@ -306,6 +310,39 @@ check_activation :: proc(t: ^tpm.Tpm, result: evidence.Attestation) {
 	check(refused == .Refused, "the TPM refuses a challenge made for a key it does not have")
 }
 
+// The certificates sent apart from the attestation, as lac-verify put them
+// back together.
+sent: [evidence.Certificate_List][][]u8
+
+// Sends the TPM's chain and the certificates the machine keeps in pieces,
+// as lacd sends them, and puts them back together, as lac-verify does.
+send_certificates :: proc(chain, supplied, supplied_chain: [][]u8) {
+	all := [evidence.Certificate_List][][]u8 {
+		.Chain          = chain,
+		.Supplied       = supplied,
+		.Supplied_Chain = supplied_chain,
+	}
+	b := strings.builder_make()
+	for certificates, which in all {
+		list := evidence.join_certificates(certificates)
+		for offset := 0; offset == 0 || offset < len(list.data); offset += evidence.CERTIFICATES_PIECE {
+			evidence.write_certificates_piece(&b, which, list, offset)
+		}
+	}
+	pieces := strings.to_string(b)
+	saved["certificates.jsonl"] = pieces
+	assembled, _, problem := evidence.assemble_certificates(pieces)
+	same := problem == ""
+	for which in evidence.Certificate_List {
+		same &&= len(assembled[which]) == len(all[which])
+		for certificate, i in assembled[which] {
+			same &&= i < len(all[which]) && slice.equal(certificate, all[which][i])
+		}
+	}
+	check(same, "the certificates sent apart from the attestation survive being sent in pieces")
+	sent = assembled if same else all
+}
+
 check_endorsement :: proc(t: ^tpm.Tpm, result: evidence.Attestation) {
 	e := &t.endorsement
 	indices := make([dynamic]string)
@@ -331,21 +368,21 @@ check_endorsement :: proc(t: ^tpm.Tpm, result: evidence.Attestation) {
 	for certificate, i in e.chain {
 		saved[fmt.aprintf("ek-chain-%d.der", i)] = string(certificate)
 	}
-	if len(result.ek_supplied) > 0 || len(result.ek_chain_supplied) > 0 {
+	if len(sent[.Supplied]) > 0 || len(sent[.Supplied_Chain]) > 0 {
 		note(
 			"EK certificates kept outside the TPM, in %s: %d, and %d of their chain",
-			supplied_directory, len(result.ek_supplied), len(result.ek_chain_supplied),
+			supplied_directory, len(sent[.Supplied]), len(sent[.Supplied_Chain]),
 		)
 	}
-	for certificate, i in result.ek_supplied {
+	for certificate, i in sent[.Supplied] {
 		saved[fmt.aprintf("ek-supplied-%d.der", i)] = string(certificate)
 	}
-	for certificate, i in result.ek_chain_supplied {
+	for certificate, i in sent[.Supplied_Chain] {
 		saved[fmt.aprintf("ek-chain-supplied-%d.der", i)] = string(certificate)
 	}
 	extra := evidence.Ek_Extra {
-		supplied       = result.ek_supplied,
-		supplied_chain = result.ek_chain_supplied,
+		supplied       = sent[.Supplied],
+		supplied_chain = sent[.Supplied_Chain],
 	}
 	if chain_path != "" {
 		problem: string
@@ -385,7 +422,7 @@ check_endorsement :: proc(t: ^tpm.Tpm, result: evidence.Attestation) {
 		}
 		note("EK authorities added from: %s", added_roots_directory)
 	}
-	ek := evidence.check_ek(result.ek, result.ek_chain, extra, &store)
+	ek := evidence.check_ek(result.ek, sent[.Chain], extra, &store)
 	if roots_directory == "" {
 		ek.roots_as_of = ekroots.as_of()
 		note("EK roots built in as of %s", ek.roots_as_of)
@@ -413,7 +450,7 @@ check_endorsement :: proc(t: ^tpm.Tpm, result: evidence.Attestation) {
 			for certificate in e.chain {
 				append(&authorities, Authority{certificate, "the TPM"})
 			}
-			for certificate in result.ek_chain_supplied {
+			for certificate in sent[.Supplied_Chain] {
 				append(&authorities, Authority{certificate, "kept by the machine (lac-ek-fetch)"})
 			}
 			for certificate in extra.receiver_chain {
@@ -443,7 +480,7 @@ checked_certificate :: proc(ek: evidence.Ek_Check, result: evidence.Attestation,
 			append(&candidates, key.certificate)
 		}
 	}
-	append(&candidates, ..result.ek_supplied)
+	append(&candidates, ..sent[.Supplied])
 	if extra.receiver != nil {
 		append(&candidates, extra.receiver)
 	}

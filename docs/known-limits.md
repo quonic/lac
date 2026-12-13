@@ -117,6 +117,13 @@
   machine. Clearing an AMD firmware TPM from the firmware's setup keeps its
   EK (tried on one ASUS PN50), so a certificate fetched before still
   applies.
+- The certificates of the TPM's chain and those the machine keeps come apart
+  from the attestation, in as many requests as they take, and nothing ties
+  them to it. lacd serves what it read for the latest attestation, whichever
+  game asked for it; lists that changed in between (`lac-ek-fetch` wrote
+  new ones) are the new ones. A receiver that does not pass them with
+  `--certificates` checks the EK certificate without them. lacd reads the
+  TPM's chain indices once, when it starts.
 - Whether an EK certificate, or an authority above it, was revoked is
   checked only against the revocation lists the receiver passes with
   `--crl`, and is as fresh as they are; without them it is `unknown`. Delta
@@ -178,6 +185,9 @@
   and IMA's whole log when it starts, on its thread that asks the TPM; a
   large IMA log delays attestations, not the rest of lacd. Each time a log
   grew, lacd copies and hashes it whole, so for a moment it holds it twice.
+- An attestation leaves out a kernel command line longer than 4096 bytes,
+  so that it fits in one reply; one measured only as a digest (below) is then
+  not reported.
 - A kernel command line that a boot stage measures only as a digest (a
   unified kernel image's built-in one, and the one Linux's EFI stub
   measures) is reported only if it matches `/proc/cmdline`, which it does
