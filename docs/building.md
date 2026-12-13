@@ -29,19 +29,22 @@
   `make vm-test-selinux` needs `genisoimage` (or `xorrisofs` or `mkisofs`),
   `curl` and `gpgv` as well, and downloads a Fedora Cloud image.
 
-### Minium Fedora Packages
+### Fedora packages
 
-#### Required to build
-
-```bash
-sudo dnf install clang llvm-objdump bpftool libbpf-devel nasm
-```
-
-#### Required to test
+To build (`libbpf-devel` brings the development files of libelf, zlib and
+zstd along; Odin is not among these, see above for its release):
 
 ```bash
-sudo dnf install virtme-ng swtpm genisoimage curl gpgv
+sudo dnf install clang llvm bpftool libbpf-devel nasm
 ```
+
+To test, with the attestation tests and `make vm-test-selinux`:
+
+```bash
+sudo dnf install virtme-ng qemu-system-x86 swtpm swtpm-tools openssl xxd genisoimage curl gpgv
+```
+
+The groups of tests that need more are listed above.
 
 ## Building
 
