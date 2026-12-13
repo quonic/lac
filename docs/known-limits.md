@@ -27,10 +27,11 @@
   reported through the game's `connect_out` to it, and what it does to the
   game as access from outside.
 - There is a package for Fedora only, and it is not yet published in COPR.
-  It builds in mock for Fedora 44, and not for Fedora 45, whose LLVM is too
-  new for the Odin release it builds with. Installed with `rpm` in
-  `make vm-test-rpm`'s guest, lacd runs from it as a service and passes the
-  service tests, and removing it stops lacd; that its scriptlets load the
+  It builds in mock for Fedora 44 and 45. It has been installed only in
+  `make vm-test-rpm`'s guest, which runs the host's own Fedora, here 45:
+  there, the `fc45` package and the `fc44` one each run lacd as a service,
+  pass the service tests, and stop lacd when removed. The `fc44` package
+  has not been tried on Fedora 44 itself, and that the scriptlets load the
   SELinux module has not been tested, since they cannot in that guest. See
   [installing.md](installing.md#from-a-package). For other distributions
   there is a tarball of static programs, which nothing updates

@@ -225,7 +225,9 @@ machine's module store; the test says so, and runs lacd in its domain with
 the package's module linked with this machine's policy instead, as
 `make selinux-check` links the one it builds, and labels lacd with the
 file contexts in the module the package installed. Its log is
-`build/vm-test-rpm.log`.
+`build/vm-test-rpm.log`. It has passed on a Fedora 45 machine with the
+`fc45` packages, and with the `fc44` ones, which install there: Fedora 44's
+package in Fedora 45's userland and kernel, not on Fedora 44 itself.
 
 ### SELinux where it enforces
 
