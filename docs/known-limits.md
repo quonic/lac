@@ -39,9 +39,16 @@
   not start it), so a receiver must treat "no reports" as a failure, never
   as a pass. See
   [game-integration.md](game-integration.md#how-many-sessions-there-can-be).
-- There is a package for Fedora only. It builds in mock, but has not yet
-  been published in COPR or installed from; see
-  [installing.md](installing.md#from-a-package).
+- There is a package for Fedora only, and it is not yet published in COPR.
+  It builds in mock for Fedora 44 and 45. It has been installed only in
+  `make vm-test-rpm`'s guest, which runs the host's own Fedora, here 45:
+  there, the `fc45` package and the `fc44` one each run lacd as a service,
+  pass the service tests, and stop lacd when removed. The `fc44` package
+  has not been tried on Fedora 44 itself, and that the scriptlets load the
+  SELinux module has not been tested, since they cannot in that guest. See
+  [installing.md](installing.md#from-a-package). For other distributions
+  there is a tarball of static programs, which nothing updates
+  ([installing.md](installing.md#from-a-binary-tarball)).
 - The program of a process that attaches and exits before lacd has looked
   at it is found by the path the kernel side recorded. If that file was
   deleted or replaced in the meantime, the `actor` record names it but has

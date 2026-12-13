@@ -7,6 +7,15 @@
 # "tools/vmtest service". Prints one "ok"/"not ok" line per test and finishes
 # with LAC_VM_RESULT=pass|fail.
 #
+# With "rpm", by "tools/vmtest rpm", LAC is installed from the Fedora
+# packages in <build-dir>/rpms instead, with rpm, and removed again at the
+# end. The SELinux module lacd is then run with is the one in lac-selinux,
+# which make vm-test-rpm links, with the file contexts in the module the
+# package installed; the package's scriptlets cannot load it in this guest.
+# Either way, the programs run are those installed, in /usr/bin, called by
+# that path: the guest has the host's files and PATH, where another lac may
+# come first. Only the stand-in cheat, poke, comes from <build-dir>.
+#
 # If the SELinux module was linked with the machine's policy
 # (make selinux-check), lacd is run a second time in the module's domain, to
 # see that the policy loads with the module in it, that the module's file
@@ -14,10 +23,11 @@
 # together. SELinux refuses nothing in this guest and logs nothing either;
 # what lacd would be refused is looked at in guest.sh.
 #
-# usage: service.sh <build-dir>
+# usage: service.sh <build-dir> [service|rpm]
 set -u
 
-build=${1:?usage: service.sh <build-dir>}
+build=${1:?usage: service.sh <build-dir> [service|rpm]}
+how=${2:-service}
 here=$(dirname "$0")
 
 # This loads BPF programs and installs into /usr; keep it off the host.
@@ -32,6 +42,8 @@ fi
 
 work=$(mktemp -d)
 failed=0
+lac=/usr/bin/lac
+lac_verify=/usr/bin/lac-verify
 
 ok() { echo "ok - $1"; }
 not_ok() { echo "not ok - $1"; failed=1; }
@@ -47,7 +59,7 @@ verdict() { sed -n "1s/.*\"$1\":\"\{0,1\}\([^,\"}]*\).*/\1/p" "$work/verdict"; }
 verified() {
 	local kind=$1 file=$2
 	shift 2
-	lac-verify "$kind" "$@" <"$file" >"$work/verdict"
+	"$lac_verify" "$kind" "$@" <"$file" >"$work/verdict"
 }
 
 # What lacd printed since it was last started.
@@ -87,8 +99,8 @@ exercise() { # exercise <as what> [<domain>]
 	# nothing said about where lacd is.
 	nonce=$(new_nonce)
 	rm -f "$work/report"
-	lac run -- sh -c 'lac report 0 "$1" >"$2/report.part" && mv "$2/report.part" "$2/report"; exec sleep 300' \
-		game "$nonce" "$work" 2>"$work/game.err" &
+	"$lac" run -- sh -c '"$3" report 0 "$1" >"$2/report.part" && mv "$2/report.part" "$2/report"; exec sleep 300' \
+		game "$nonce" "$work" "$lac" 2>"$work/game.err" &
 	game=$!
 	for _ in $(seq 40); do
 		[ -e "$work/report" ] && break
@@ -109,29 +121,29 @@ exercise() { # exercise <as what> [<domain>]
 	# A game of another user, in a user namespace of its own: lacd looks
 	# at that namespace to know whom to count the session against.
 	setpriv --reuid 60001 --regid 60001 --clear-groups unshare --user --map-root-user \
-		lac run --require -- true 2>"$work/userns.err"
+		"$lac" run --require -- true 2>"$work/userns.err"
 	check "$as: a game of another user registers from a user namespace ($(cat "$work/userns.err"))" [ $? -eq 0 ]
 
 	if [ -e /dev/tpmrm0 ]; then
 		nonce=$(new_nonce)
-		lac run -- lac attest "$nonce" >"$work/attestation" 2>"$work/attest.err"
+		"$lac" run -- "$lac" attest "$nonce" >"$work/attestation" 2>"$work/attest.err"
 		check "$as: the TPM vouches for lacd's key ($(cat "$work/attest.err"))" \
 			verified attest "$work/attestation" --nonce "$nonce" --key "$key"
 		# The TPM's EKs are of no use to lacd unless it can decrypt with
 		# them under its unit's sandbox and SELinux domain.
 		public=$(sed -n 's/.*"template":"L-1","nv_index":"[0-9a-f]*","public":"\([0-9a-f]*\)".*/\1/p' "$work/attestation")
 		ak=$(sed -n 's/.*"ak":"\([0-9a-f]*\)".*/\1/p' "$work/attestation")
-		"$build/lac-verify" challenge --ak "$ak" --ek "$public" >"$work/challenge"
+		"$lac_verify" challenge --ak "$ak" --ek "$public" >"$work/challenge"
 		sleep 1.1
-		lac run -- lac activate "$(sed -n 's/.*"challenge":"\([0-9a-f]*\)".*/\1/p' "$work/challenge")" \
+		"$lac" run -- "$lac" activate "$(sed -n 's/.*"challenge":"\([0-9a-f]*\)".*/\1/p' "$work/challenge")" \
 			>"$work/activation" 2>"$work/activate.err"
 		check "$as: the TPM answers a challenge through lacd ($(cat "$work/activate.err"))" \
-			"$build/lac-verify" activation --answer "$(sed -n 's/.*"answer":"\([0-9a-f]*\)".*/\1/p' "$work/challenge")" \
+			"$lac_verify" activation --answer "$(sed -n 's/.*"answer":"\([0-9a-f]*\)".*/\1/p' "$work/challenge")" \
 			<"$work/activation"
 		check "$as: lacd reads the TPM's EK certificate" \
 			grep -q '"template":"L-1","nv_index":"01c00002","public":"[0-9a-f]*","certificate":"30' "$work/attestation"
 		if [ -e /sys/kernel/security/tpm0/binary_bios_measurements ]; then
-			lac run -- lac eventlog >"$work/eventlog" 2>"$work/eventlog.err"
+			"$lac" run -- "$lac" eventlog >"$work/eventlog" 2>"$work/eventlog.err"
 			check "$as: lacd reads the TPM event log ($(cat "$work/eventlog.err"))" \
 				eval 'verified attest "$work/attestation" --nonce "$nonce" --key "$key" --event-log "$work/eventlog" &&
 					grep -q "\"replayed\":\[0," "$work/verdict"'
@@ -157,8 +169,17 @@ exercise() { # exercise <as what> [<domain>]
 
 # --- Installed, and run from the unit as shipped ---
 
-tar -C "$build/stage" -c . | tar -C / -x --no-same-owner --no-overwrite-dir ||
-	not_ok "test setup: install"
+if [ "$how" = rpm ]; then
+	# Packages from mock are not signed; COPR signs those it builds.
+	check "the packages install ($(cd "$build/rpms" && echo *.rpm))" \
+		eval 'rpm -i --nosignature "$build"/rpms/*.rpm >"$work/rpm.log" 2>&1'
+	# What the scriptlets said, if anything; a scriptlet that fails after
+	# its files are in place does not fail the install.
+	sed 's/^/# rpm: /' "$work/rpm.log"
+else
+	tar -C "$build/stage" -c . | tar -C / -x --no-same-owner --no-overwrite-dir ||
+		not_ok "test setup: install"
+fi
 # systemd's log of what it measured after boot, which it starts on its own
 # only on a boot from a unified kernel image; and IMA's (ima_policy=tcb),
 # which lacd hands out as the machine's owner would allow it.
@@ -198,6 +219,13 @@ systemctl stop lacd
 # --- The same in the SELinux module's domain ---
 
 policy=$(ls "$build"/selinux/policy.* 2>/dev/null | head -n 1)
+if [ "$how" = rpm ]; then
+	# lac-selinux's scriptlets run semodule, which needs the machine's
+	# module store; that is root's alone, and root in this guest is not
+	# root on the machine. make vm-test-rpm links the package's module
+	# with the machine's policy instead, which is loaded below.
+	echo "skipped - lac-selinux's scriptlets loading the module (semodule cannot reach the module store from this guest)"
+fi
 if [ -z "$policy" ] || [ "$(getenforce 2>/dev/null)" != Permissive ]; then
 	echo "skipped - lacd in its SELinux domain (needs make selinux-check, and SELinux only logging in the guest)"
 else
@@ -205,7 +233,16 @@ else
 	# The machine's policy with the module in it, in place of the policy.
 	cp "$policy" "$selinux/policy/$(basename "$policy")"
 	check "in its SELinux domain: the policy with the module in it loads" load_policy
-	cat "$here/../../packaging/selinux/lac.fc" >>"$selinux/contexts/files/file_contexts.local"
+	# The file contexts of the module that was linked: the package's, as
+	# installed, or those of the tree.
+	if [ "$how" = rpm ]; then
+		fc=$work/lac.fc
+		semodule_unpackage /usr/share/selinux/packages/targeted/lac.pp "$work/lac.mod" "$fc" ||
+			not_ok "test setup: the file contexts of the installed module"
+	else
+		fc=$here/../../packaging/selinux/lac.fc
+	fi
+	cat "$fc" >>"$selinux/contexts/files/file_contexts.local"
 	rm -f "$selinux/contexts/files/file_contexts.local.bin"
 	restorecon /usr/bin/lacd
 	check "in its SELinux domain: the module's file contexts label the program" \
@@ -219,6 +256,25 @@ else
 		>/etc/systemd/system/lacd.service.d/selinux.conf
 	systemctl daemon-reload
 	exercise "in its SELinux domain" lacd_t
+fi
+
+# --- Removing the packages ---
+
+if [ "$how" = rpm ]; then
+	# That removing them stops lacd means something only if it runs.
+	running=no
+	systemctl start lacd && systemctl is-active -q lacd && running=yes
+	check "lacd runs before the packages are removed" [ "$running" = yes ]
+	check "the packages remove" \
+		eval 'rpm -e lac lac-selinux >"$work/rpm.log" 2>&1'
+	sed 's/^/# rpm: /' "$work/rpm.log"
+	if [ "$running" = yes ]; then
+		check "removing them stops lacd" eval '! systemctl is-active -q lacd'
+	else
+		echo "skipped - removing them stops lacd (it was not running)"
+	fi
+	check "removing them removes the programs and the units" \
+		eval '[ ! -e /usr/bin/lacd ] && [ ! -e /usr/lib/systemd/system/lacd.service ]'
 fi
 
 if [ "$failed" -ne 0 ]; then

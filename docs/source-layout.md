@@ -15,7 +15,7 @@
 | `.forgejo/workflows/update-ek-roots.yml` | The monthly job that proposes a refresh of `ekroots/` | AGPL-3.0-or-later |
 | `client/` | Library a game builds in to register itself and fetch its reports (C) | MPL-2.0 |
 | `client/lac/` | `lac`, the same as a program, for games that cannot build the library in (Odin) | MPL-2.0 |
-| `packaging/` | The systemd units, the RPM spec and an SELinux policy module | AGPL-3.0-or-later |
+| `packaging/` | The systemd units, the RPM spec, an SELinux policy module, and the note on licenses that goes in the tarball of static programs | AGPL-3.0-or-later |
 | `tests/fixtures/` | Stand-in games and a stand-in cheat, for the tests | AGPL-3.0-or-later |
 | `tests/vm/`, `tools/vmtest`, `tools/vmtest-selinux` | End-to-end tests that run in a VM | AGPL-3.0-or-later |
 | `tools/check-bpf-no-usermem` | Build check: the BPF object cannot touch user memory | AGPL-3.0-or-later |
