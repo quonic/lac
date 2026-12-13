@@ -18,7 +18,8 @@
 # nothing back to the image. What the guest is given goes in on a CD-ROM
 # that cloud-init reads, and its output comes back on the second serial
 # port; the first is the guest's console. No root on the host is needed, only
-# access to /dev/kvm, and qemu-system-x86_64, genisoimage, curl and gpgv.
+# access to /dev/kvm, and qemu-system-x86_64, genisoimage (or xorrisofs or
+# mkisofs), curl and gpgv.
 # With swtpm installed the guest gets a software TPM, and the attestation
 # tests run.
 #
@@ -114,7 +115,17 @@ cat >"$seed/user-data" <<-'EOF'
 EOF
 tar -C "$stage" -cf "$seed/lac/stage.tar" . || die "cannot pack $stage"
 cp tests/vm/selinux.sh build/poke "$seed/lac/" || die "cannot copy the test script"
-genisoimage -quiet -output "$work/seed.iso" -volid cidata -joliet -rock "$seed" || die "genisoimage failed"
+# genisoimage, or xorriso's or cdrtools' stand-in for it, which take the same
+# options.
+mkiso=
+for tool in genisoimage xorrisofs mkisofs; do
+	if command -v "$tool" >/dev/null; then
+		mkiso=$tool
+		break
+	fi
+done
+[ -n "$mkiso" ] || die "no genisoimage, xorrisofs or mkisofs to make the guest's CD-ROM; install genisoimage or xorriso"
+"$mkiso" -quiet -output "$work/seed.iso" -volid cidata -joliet -rock "$seed" || die "$mkiso failed"
 
 qemu=(qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 2 -m 2048
 	-display none -no-reboot
