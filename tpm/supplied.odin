@@ -4,11 +4,13 @@ package tpm
 // EK certificates the machine keeps outside the TPM. Firmware TPMs (AMD's,
 // Intel's) mostly hold none; their makers hand the certificate out online,
 // by the key, and lac-ek-fetch fetches it, with the certificates of the
-// chain above it, into SUPPLIED_EK_DIRECTORY. lacd sends them along in every
-// attestation, as it does the TPM's own. Nothing vouches for them, any more
-// than for those the TPM holds: the receiver checks that one is for the
-// TPM's EK and chains to a maker's root (evidence/ek.odin), and credential
-// activation shows that the TPM has that EK.
+// chain above it, into SUPPLIED_EK_DIRECTORY. lacd reads them at every
+// attestation and sends them apart from it, as it does the TPM's chain, for
+// the receiver to fetch in pieces (evidence/certificates.odin). Nothing
+// vouches for them, any more than for those the TPM holds: the receiver
+// checks that one is for the TPM's EK and chains to a maker's root
+// (evidence/ek.odin), and credential activation shows that the TPM has that
+// EK.
 
 import "core:os"
 import "core:slice"

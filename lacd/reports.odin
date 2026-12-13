@@ -170,7 +170,7 @@ report_reply :: proc(d: ^Daemon, session: u64, arguments: string) -> string {
 		return "error not registered"
 	}
 	report, built := evidence.build_report(
-		log, &d.reports.private_key, after, nonce, REPORT_MAX_BYTES, context.temp_allocator,
+		log, &d.reports.private_key, after, nonce, now_ns(d), REPORT_MAX_BYTES, context.temp_allocator,
 	)
 	if !built {
 		return "error no such record"

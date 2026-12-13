@@ -341,6 +341,17 @@ the_ek_check_is_written_for_a_verdict :: proc(t: ^testing.T) {
 	strings.builder_reset(&b)
 	write_ek_check(&b, check)
 	testing.expect(t, strings.contains(strings.to_string(b), `"root":"CN=swtpm-localca-rootca","roots_as_of":"2026-11-17",`))
+	testing.expect(t, !strings.contains(strings.to_string(b), `"certificates_given"`))
+
+	// And which lists of the certificates sent apart it was given, if any.
+	check.certificates_given = bit_set[Certificate_List]{.Chain, .Supplied}
+	strings.builder_reset(&b)
+	write_ek_check(&b, check)
+	testing.expect(t, strings.contains(strings.to_string(b), `"roots_as_of":"2026-11-17","certificates_given":["chain","supplied"],`))
+	check.certificates_given = bit_set[Certificate_List]{}
+	strings.builder_reset(&b)
+	write_ek_check(&b, check)
+	testing.expect(t, strings.contains(strings.to_string(b), `"certificates_given":[],`))
 }
 
 // Chains with SHA-1 and P-521 signatures, from testdata/chains/generate.

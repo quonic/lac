@@ -28,8 +28,33 @@ import "core:strings"
 // Version 2 adds the TPM's endorsement keys and their certificates; version
 // 3 the checkpoint; version 4 the kernel command line; version 5 the size
 // of each event log; version 6 the EK certificates, and further
-// certificates of their chain, the machine keeps outside the TPM.
-ATTESTATION_VERSION :: 6
+// certificates of their chain, the machine keeps outside the TPM. Version 7
+// leaves out the further certificates of the TPM's chain and those the
+// machine keeps, which are fetched apart (certificates.odin), so that an
+// attestation always fits in one reply.
+ATTESTATION_VERSION :: 7
+
+// The most a reply from lacd can be, as LAC_REPLY_MAX in
+// client/lac_client.h says, less one for the NUL the client adds.
+MAX_REPLY :: 65536 - 1
+
+// What an attestation holds of what varies in size is limited, so that the
+// whole stays within MAX_REPLY (see the test of the largest one): at most
+// MAX_EKS endorsement keys, each a public area of at most MAX_EK_PUBLIC
+// bytes and a certificate of at most MAX_CERTIFICATE_SIZE, a kernel command
+// line of at most MAX_CMDLINE bytes, and a quote of at most MAX_QUOTE. Those
+// who read them from the TPM and the kernel keep to these.
+MAX_EKS :: 3
+// The largest of the templates lac knows (tpm.EK_TEMPLATES), RSA 2048 bits
+// in the low range, is 314 bytes.
+MAX_EK_PUBLIC :: 512
+// No EK certificate is this large; one that is, is not read.
+MAX_CERTIFICATE_SIZE :: 8192
+// The kernel takes 2048 bytes on most machines; a boot configuration can
+// add to that. A longer one is not sent.
+MAX_CMDLINE :: 4096
+// A quote of SHA-256 registers is some 150 bytes.
+MAX_QUOTE :: 512
 
 PCR_COUNT :: 24
 
@@ -130,6 +155,9 @@ take_sized :: proc(r: ^Reader) -> []u8 {
 }
 
 parse_quote :: proc(bytes: []u8) -> (quote: Quote, ok: bool) {
+	if len(bytes) > MAX_QUOTE {
+		return {}, false
+	}
 	r := Reader{bytes, true}
 	magic := take_number(&r, 4)
 	type := take_number(&r, 2)
@@ -188,14 +216,10 @@ Attestation :: struct {
 	// the same as bytes.
 	pcrs:             []string,
 	pcr_values:       []Digest,
-	// The TPM's endorsement keys and further certificates of their chain,
-	// and the EK certificates and certificates of their chain the machine
-	// keeps outside the TPM, as sent along; nothing vouches for these. See
-	// ek.odin.
+	// The TPM's endorsement keys, with the certificates it holds for them,
+	// as sent along; nothing vouches for these. See ek.odin. Further
+	// certificates are fetched apart; see certificates.odin.
 	ek:               []Ek,
-	ek_chain:         [][]u8,
-	ek_supplied:      [][]u8,
-	ek_chain_supplied: [][]u8,
 	// The kernel command line as the machine says it is, which nothing
 	// vouches for; see read_boot.
 	cmdline:          string,
@@ -227,9 +251,6 @@ Attestation_Record :: struct {
 	signature: string,
 	pcrs:      []string,
 	ek:        []Ek_Record,
-	ek_chain:  []string,
-	ek_supplied: []string,
-	ek_chain_supplied: []string,
 	cmdline:   string,
 	logs:      map[string]Log_State,
 }
@@ -251,9 +272,6 @@ write_attestation :: proc(
 	ak, quote, signature: []u8,
 	pcrs: []Digest,
 	ek: []Ek,
-	ek_chain: [][]u8,
-	ek_supplied: [][]u8,
-	ek_chain_supplied: [][]u8,
 	cmdline: []u8,
 	logs: [Measurement_Log]Log_State,
 ) {
@@ -279,16 +297,6 @@ write_attestation :: proc(
 			strings.write_string(b, "null}")
 		} else {
 			fmt.sbprintf(b, `"%s"}}`, to_hex(key.certificate))
-		}
-	}
-	lists := [?]struct {
-		name:         string,
-		certificates: [][]u8,
-	}{{"ek_chain", ek_chain}, {"ek_supplied", ek_supplied}, {"ek_chain_supplied", ek_chain_supplied}}
-	for list in lists {
-		fmt.sbprintf(b, `],"%s":[`, list.name)
-		for certificate, i in list.certificates {
-			fmt.sbprintf(b, `%s"%s"`, "," if i > 0 else "", to_hex(certificate))
 		}
 	}
 	// In hex, since it can be any bytes.
@@ -410,22 +418,6 @@ verify_attestation :: proc(
 			}
 		}
 	}
-	certificates :: proc(hex: []string, allocator := context.allocator) -> (list: [][]u8, ok: bool) {
-		list = make([][]u8, len(hex), allocator)
-		for certificate, i in hex {
-			list[i] = make([]u8, len(certificate) / 2, allocator)
-			if !from_hex(certificate, list[i]) {
-				return nil, false
-			}
-		}
-		return list, true
-	}
-	chain, chain_ok := certificates(record.ek_chain, allocator)
-	supplied, supplied_ok := certificates(record.ek_supplied, allocator)
-	chain_supplied, chain_supplied_ok := certificates(record.ek_chain_supplied, allocator)
-	if !chain_ok || !supplied_ok || !chain_supplied_ok {
-		return {problem = "malformed"}
-	}
 	cmdline := make([]u8, len(record.cmdline) / 2, allocator)
 	if !from_hex(record.cmdline, cmdline) {
 		return {problem = "malformed"}
@@ -440,9 +432,6 @@ verify_attestation :: proc(
 		result.logs[which] = state
 	}
 	result.ek = keys
-	result.ek_chain = chain
-	result.ek_supplied = supplied
-	result.ek_chain_supplied = chain_supplied
 	result.cmdline = string(cmdline)
 	return
 }
