@@ -78,12 +78,45 @@ a_change_while_running_is_caught :: proc(t: ^testing.T) {
 	testing.expect_value(t, unmet(report_of(5, 0, `{"type":"test","iommu":null}`)), Requirements{})
 }
 
+@(private = "file")
+heartbeat :: proc(dropped: string) -> string {
+	return fmt.tprintf(`{{"type":"heartbeat","count":4,"uptime_ns":4000000000,"interval_s":1,"last_seq":12,"dropped":%s}}`, dropped)
+}
+
+// Without a state, any drop a heartbeat in the report counts since lacd
+// started is unmet; a report without a heartbeat says nothing.
+@(test)
+a_heartbeat_that_counts_a_drop_does_not_meet_no_drops :: proc(t: ^testing.T) {
+	no_drops :: proc(report: Report) -> Requirements {
+		return unmet_requirements(report, {.No_Drops})
+	}
+	testing.expect_value(t, no_drops(report_of(1, 0, platform(IOMMU_ON), heartbeat("0"))), Requirements{})
+	testing.expect_value(t, no_drops(report_of(5, 0, heartbeat("0"), heartbeat("2"))), Requirements{.No_Drops})
+	testing.expect_value(t, no_drops(report_of(5, 0, heartbeat("2"), heartbeat("2"))), Requirements{.No_Drops})
+	// lacd could not read the count.
+	testing.expect_value(t, no_drops(report_of(5, 0, heartbeat("null"))), Requirements{.No_Drops})
+	testing.expect_value(t, no_drops(report_of(5, 0, `{"type":"heartbeat","count":4}`)), Requirements{.No_Drops})
+	// Nothing to go by, and other records cannot break it.
+	testing.expect_value(t, no_drops(report_of(5, 0, `{"type":"test","dropped":7}`)), Requirements{})
+	testing.expect_value(t, no_drops(report_of(1, 0, platform(IOMMU_ON))), Requirements{})
+	// Asked together, each is judged on its own.
+	testing.expect_value(
+		t,
+		unmet_requirements(report_of(1, 0, platform("null"), heartbeat("1")), {.Iommu, .No_Drops}),
+		Requirements{.Iommu, .No_Drops},
+	)
+	testing.expect_value(t, unmet_requirements(report_of(5, 0, heartbeat("1")), {.Iommu}), Requirements{})
+}
+
 @(test)
 requirements_are_read_by_name :: proc(t: ^testing.T) {
 	required, ok := parse_requirements("iommu")
 	testing.expect(t, ok)
 	testing.expect_value(t, required, Requirements{.Iommu})
-	rejected := []string{"", "IOMMU", "iommu,", "iommu,hsi"}
+	required, ok = parse_requirements("iommu,heartbeat,no-drops")
+	testing.expect(t, ok)
+	testing.expect_value(t, required, Requirements{.Iommu, .Heartbeat, .No_Drops})
+	rejected := []string{"", "IOMMU", "iommu,", "iommu,hsi", "no_drops"}
 	for text in rejected {
 		_, ok = parse_requirements(text)
 		testing.expectf(t, !ok, "accepted %q", text)

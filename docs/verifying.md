@@ -30,7 +30,7 @@ text: the records, one per line (see [records.md](records.md)), then two
 lines from lacd:
 
 ```json
-{"type":"statement","version":1,"session":3,"after":74,"first":75,"last":80,"latest":80,"prev_chain":"172f…","chain":"bdd6…","nonce":"55fe…","key":"e104…"}
+{"type":"statement","version":2,"session":3,"after":74,"first":75,"last":80,"latest":80,"uptime_ns":845021337912,"prev_chain":"172f…","chain":"bdd6…","nonce":"55fe…","key":"e104…"}
 {"type":"signature","alg":"ed25519","sig":"48b9…"}
 ```
 
@@ -46,7 +46,7 @@ It prints a verdict, then the records if the reply is valid, and exits 0 only
 then:
 
 ```json
-{"valid":true,"session":3,"first":75,"last":80,"latest":80,"lost":0,"continuous":true,"checkpoint":false,"key":"e104…","chain":"bdd6…"}
+{"valid":true,"session":3,"first":75,"last":80,"latest":80,"lost":0,"continuous":true,"checkpoint":false,"key":"e104…","chain":"bdd6…","uptime_ns":845021337912}
 ```
 
 The receiver keeps `last`, `key` and `chain` and passes them as `--after`,
@@ -64,6 +64,16 @@ continue the earlier one. It asks again while `last` is below `latest`.
   every game has to register again.
 - `checkpoint` is true when the records reached a checkpoint from an
   attestation and agreed with it; see [below](#the-checkpoint).
+- `uptime_ns` is lacd's clock when it built the reply: nanoseconds since lacd
+  started, the clock its [heartbeats](records.md#heartbeats) give their
+  `uptime_ns` on. It is signed with the rest, so the time from the last
+  heartbeat to the reply can be told from the reply alone, whenever the
+  receiver gets it. The clock does not count time the machine was suspended.
+- A statement of version 1, from a lacd older than `uptime_ns`, is invalid
+  with `unsupported version`; lac-verify checks only the version lacd sends
+  now, so the two are updated together. A version 2 statement without
+  `uptime_ns`, or with one that is not above 0, is invalid with
+  `malformed`.
 
 A valid report says the records are what the holder of that key recorded,
 complete and in order. It does not say who holds the key.
@@ -82,19 +92,22 @@ status is 3 if there are any. The reply is still valid, and `last`, `key` and
 `chain` are still the ones to pass next time.
 
 ```json
-{"valid":true,"session":3,"first":1,"last":80,"latest":80,"lost":0,"continuous":true,"key":"e104…","chain":"bdd6…","unmet":["iommu"]}
+{"valid":true,"session":3,"first":1,"last":80,"latest":80,"lost":0,"continuous":true,"checkpoint":false,"key":"e104…","chain":"bdd6…","uptime_ns":845021337912,"unmet":["iommu"]}
 ```
 
 | Requirement | Met when |
 |---|---|
 | `iommu` | The machine has an IOMMU, every group of devices it has is translated (`DMA` or `DMA-FQ`), blocked or managed by a virtual machine, and none is in passthrough. |
 | `heartbeat` | lacd's heartbeats keep coming; needs [`--state`](#keeping-state), where it is described. |
+| `no-drops` | No heartbeat in the reply counts an event dropped since lacd started, or says lacd could not read the count (`"dropped":null`). With [`--state`](#keeping-state), only drops counted since the last heartbeat seen. See [dropped events](#dropped-events). |
 
 A requirement is unmet if any record in the reply says otherwise, which
 includes a `kernel_state` record from while the receiver was not asking, or if
 the reply starts at the beginning of the log and nothing in it says either
 way. A later reply that says nothing new leaves it met; the receiver has seen
-the state in the earlier ones.
+the state in the earlier ones. `no-drops` differs: a reply without a heartbeat
+leaves it met even from the beginning, since the next heartbeat counts every
+drop since lacd started.
 
 These are self-reported, like the platform record they read. They are one
 reading of the records, for receivers that want it: some machines put a
@@ -103,6 +116,37 @@ receiver that accepts that reads the `iommu` object itself.
 
 An attestation takes requirements of its own, about the registers it
 covers; see [requiring registers](#requiring-registers).
+
+### Dropped events
+
+When events come faster than lacd takes them, for long enough to fill the
+kernel side's 1 MiB buffer, the kernel side drops the ones that do not fit
+and counts them. Every [heartbeat](records.md#heartbeats) gives that count,
+`dropped`, since lacd started; `null` if lacd could not read it. lacd does
+nothing else about a drop: what was dropped is not sent again, and what
+lacd only looks at after an event, such as a snapshot of a process's
+address space after it maps something, is not looked at for an event that was
+dropped. So a `dropped` above 0 means monitoring was incomplete from some
+time before that heartbeat: the records do not show everything that
+happened, and nothing says what is missing. It does not say who caused the
+drops; whatever came in that many events is in the records, as far as it
+was not dropped.
+
+A gap in `seq` means the same in the journal, which has every event. A
+report does not: it leaves out the events about other games, so its `seq`
+numbers have gaps anyway. A receiver goes by `dropped`.
+
+`--require no-drops` reads `dropped` for the receiver. Without a state, a
+reply with a heartbeat that counts any drop is unmet, and since every
+heartbeat counts from lacd's start, so is every later one with a heartbeat,
+until lacd is restarted. With a state, only the reply whose heartbeats count
+more than the last one seen before it is unmet, and the first reply of a run
+of lacd if its heartbeats count any. A new session of the same run (the game
+registered again) does not start the count again: drops counted before it
+began are not new. A reply without a heartbeat says
+nothing about drops and leaves it met. A drop shows at the first heartbeat
+after it, so up to one interval late, in the reply that carries that
+heartbeat; a heartbeat lost in between does not hide it.
 
 ## Attestation
 
@@ -151,11 +195,18 @@ it is (`/proc/cmdline`), which nothing vouches for, and how large each event
 log was when the quote was made; see [the event log](#the-event-log) for
 where they are used.
 
-lacd asks the TPM at most once a second. The attestation record is version 6
-(version 5 had no EK certificates kept outside the TPM, 4 no sizes of the
-logs either, 3 no command line either, and 2 no checkpoint either);
-lac-verify takes only that version and answers others with `unsupported
-version`.
+lacd asks the TPM at most once a second. The attestation record is version 7
+(version 6 carried the certificates now [sent apart](#certificates-sent-apart),
+5 had no EK certificates kept outside the TPM, 4 no sizes of the logs
+either, 3 no command line either, and 2 no checkpoint either); lac-verify
+takes only that version and answers others with `unsupported version`.
+
+An attestation always fits in `LAC_REPLY_MAX`: what in it varies in size is
+limited to three EKs, each with a public area of at most 512 bytes and a
+certificate of at most 8192, a kernel command line of at most 4096 bytes,
+and a quote of at most 512. lacd sends no command line that is longer (the
+record then has an empty one), and leaves out an EK or certificate that is
+larger.
 
 ### Requiring registers
 
@@ -178,7 +229,7 @@ commas; a number or range belongs to the requirement before it, so
 covered and register 4 replayed. A requirement named without `=` stands for
 registers 0 to 7, which the firmware and the boot loader measure into before
 the kernel runs: `--require pcrs,replayed`. The report requirements
-(`iommu`, `heartbeat`) are not taken here, nor these for a report.
+(`iommu`, `heartbeat`, `no-drops`) are not taken here, nor these for a report.
 
 As for reports, the verdict then lists the requirements this attestation
 leaves unmet, and the exit status is 3 if there are any. The attestation is
@@ -237,13 +288,14 @@ A software TPM quotes as well as a chip does. What tells them apart is the
 endorsement key (EK): a key the TPM makes from a seed burned in at the
 factory, and for which the maker issued a certificate, usually kept in the
 TPM. lacd has the TPM make its EKs from the TCG's standard templates when it
-starts, reads the certificates the TPM holds, and puts both in every
-attestation. lac-verify checks that a certificate is for one of those keys
-and chains to a TPM maker's root:
+starts, reads the certificates the TPM holds for them, and puts both in every
+attestation. Further certificates, of their chain and from the machine, it
+sends [apart](#certificates-sent-apart). lac-verify checks that a
+certificate is for one of those keys and chains to a TPM maker's root:
 
 ```sh
-lac-verify attest … [--ek-roots <directory>] [--ek-roots-add <directory>] [--ek-cert <file>]
-                   [--ek-chain <file or directory>] [--crl <file or directory>] < attestation
+lac-verify attest … [--certificates <file>] [--ek-roots <directory>] [--ek-roots-add <directory>]
+                   [--ek-cert <file>] [--ek-chain <file or directory>] [--crl <file or directory>] < attestation
 ```
 
 ```json
@@ -263,6 +315,8 @@ lac-verify attest … [--ek-roots <directory>] [--ek-roots-add <directory>] [--e
 | `issuer`, `root` | The authority that issued the certificate, and the root it chains to |
 | `issuer_matched_by` | Where the chain verified, how the certificate's issuer was found: `name`, or `key_id` for a certificate the TPM holds (see below) |
 | `roots_as_of` | The date of the collection the built-in roots come from; absent with `--ek-roots` |
+| `certificates_problem` | Why the certificates given with `--certificates` were not used: `malformed`, `unsupported version`, `too large`, `pieces missing or out of order`, `pieces of different lists`, `does not match its digest`; absent if they were, or none were given |
+| `certificates_given` | Which lists the file given with `--certificates` held pieces of, such as `["chain","supplied"]`, or `[]` if it held none; absent without `--certificates`, or where `certificates_problem` is set. A list the machine has nothing in is still one piece, so a list missing here was not passed on: the machine may well have certificates in it |
 | `weak` | `sha1` if the chain verified only by accepting a signature made with SHA-1, or a revocation list signed with SHA-1 was relied on; absent otherwise |
 | `revocation` | Where the chain verified: `revoked`, `good` or `unknown`; see below |
 | `not_before`, `not_after` | The certificate's validity |
@@ -276,8 +330,8 @@ decide.
 
 The chain is made of the built-in authorities (and those of `--ek-roots-add`
 or `--ek-roots`), the certificates of its chain the TPM holds, which lacd
-reads along with the EK certificates, and those from the machine or the
-receiver ([below](#certificates-from-elsewhere)). Its dates are checked like this:
+reads along with the EK certificates and sends [apart](#certificates-sent-apart),
+and those from the machine or the receiver ([below](#certificates-from-elsewhere)). Its dates are checked like this:
 
 - The EK certificate is checked as of its own `not_before`. It is a maker's
   statement about a key it made, which does not stop being true when an
@@ -357,10 +411,11 @@ or `lac-verify: cannot read <file>` for a file it cannot open, and exits
 with status 2. With [`--state`](#keeping-state) the state is not changed,
 so the nonce is not used up and the same reply can be checked again. The
 same holds for every file the other flags of `attest` name (`--event-log`,
-`--ek-roots`, `--ek-roots-add`, `--ek-cert`, `--ek-chain`): each is read
-first, and one lac-verify cannot read, or a directory with a certificate
-it cannot read, is status 2 before any verdict. What an event log or an
-`--ek-cert` file says is judged later, in the verdict. This
+`--certificates`, `--ek-roots`, `--ek-roots-add`, `--ek-cert`,
+`--ek-chain`): each is read first, and one lac-verify cannot read, or a
+directory with a certificate it cannot read, is status 2 before any
+verdict. What an event log, the pieces of `--certificates` or an
+`--ek-cert` file say is judged later, in the verdict. This
 is on purpose: a verdict made without a list the receiver gave would say
 less than it asked for without saying so.
 
@@ -449,6 +504,59 @@ is checked. A receiver that bans a TPM bans every `id` it has seen from it;
 until it has seen them all, the TPM can come back once for each EK it has a
 certificate for.
 
+### Certificates sent apart
+
+Besides the EK certificates, a TPM can hold further certificates of their
+chain, in up to 256 NV indices, and the machine can keep EK certificates and
+their chain outside the TPM ([below](#certificates-from-elsewhere)). There
+can be more of them than fit in one reply, so lacd sends them apart from the
+attestation, in three lists, each in pieces as an [event log](#the-event-log)
+is:
+
+| List | What it holds |
+|---|---|
+| `chain` | The certificates in the TPM's chain indices (`0x01c00100` to `0x01c001ff`), in index order |
+| `supplied` | EK certificates the machine keeps (`/var/lib/lac/ek`) |
+| `supplied_chain` | Further certificates of their chain the machine keeps (`/var/lib/lac/ek/chain`) |
+
+```c
+long n = lac_certificates(NULL, "chain", offset, reply, sizeof(reply));
+```
+
+```json
+{"type":"certificates","version":1,"list":"chain","offset":0,"size":4123,"sha256":"…","data":"3082…"}
+```
+
+As for the event logs, `offset` is 0 at first; each reply carries a piece of
+the list, DER certificates one after another, in hex, and says where it
+starts and how large the whole list is, and the next call starts where the
+piece ends. A list with nothing in it is one piece of `size` 0. The game
+fetches every piece of each list right after the attestation
+(`lac certificates` does, and prints them one per line) and passes them on;
+the receiver hands them, in one file, to lac-verify with `--certificates`.
+lacd reads the TPM's when it starts, and the machine's at every attestation,
+and serves what it read for the latest one. Each piece names the size and
+SHA-256 of the whole list, so a list that changed while it was fetched, or a
+piece changed or left out, is noticed: the check is then made without any of
+them, and the verdict's `ek` says why as `certificates_problem`. Otherwise
+`ek` names the lists there were pieces of as `certificates_given`, so that a
+check that fails for want of a certificate on a firmware TPM can be told
+apart: the machine has none (`supplied` is given, and empty), or the game
+did not pass them on (`supplied` is not given).
+
+If the game asks for a list before lacd has read it, just after lacd
+starts, lacd answers `busy`; the game waits a second and asks again.
+`lac certificates` fetches a list again from the start if it changes
+between two pieces (its `size` or `sha256` differ), at most three times,
+and prints it only once all its pieces are of one list; if it keeps
+changing, it says so and exits with status 1. A game that calls
+`lac_certificates()` itself does the same check.
+
+Nothing vouches for these certificates, any more than when they were in the
+attestation: the quote does not cover them. They count only as the next
+section says, so a list that is missing, changed or from another machine can
+make the check fail, never make it pass.
+
 ### Certificates from elsewhere
 
 An EK certificate proves itself: only the maker's authority can have signed
@@ -463,12 +571,13 @@ that TPM's EK, the third.
 So the certificates can come from anywhere:
 
 - **From the TPM.** lacd reads those the TPM holds, as the TCG has makers
-  keep them, with any further certificates of their chain.
+  keep them, with any further certificates of their chain, which it sends
+  [apart](#certificates-sent-apart).
 - **From the machine.** Firmware TPMs (AMD's and Intel's, built into the
   processor) mostly hold none. `lac-ek-fetch` fetches the EK certificate
   from the TPM's maker, with the certificates of the chain above it, into
-  `/var/lib/lac/ek`, and lacd sends them along with every attestation
-  (`certificate_from` `supplied`); see
+  `/var/lib/lac/ek`, and lacd sends them [apart](#certificates-sent-apart)
+  from the attestation (`certificate_from` `supplied`); see
   [installing.md](installing.md#ek-certificates-for-firmware-tpms).
 - **From the receiver.** `--ek-cert` passes an EK certificate the receiver
   fetched, and `--ek-chain` further certificates of its chain, in a file or
@@ -626,7 +735,7 @@ sends both to the game, which asks lacd for the records after `after` with
 that nonce, and checks the reply with:
 
 ```sh
-lac-verify report --state <file> [--require iommu,heartbeat] < reply
+lac-verify report --state <file> [--require iommu,heartbeat,no-drops] < reply
 ```
 
 The file holds what the flags would otherwise carry from one call to the
@@ -640,7 +749,9 @@ same file take turns, and replaces it, by writing a new `<file>.tmp` and
 renaming it, only if the input was valid; the rename is on disk before the
 verdict is printed. Neither is opened through a symbolic link: a `<file>`
 that is one is refused, and a `<file>.tmp` left over is removed first. A
-file that cannot be read, locked or replaced is exit status 2.
+file that cannot be read, locked or replaced is exit status 2, and so is one
+that a lac-verify of another version wrote (`is not a lac-verify state`):
+the file says what version it is, and a new one is needed after an update.
 
 With a state:
 
@@ -663,7 +774,7 @@ With a state:
 - The verdict says what the heartbeats seen so far show:
 
   ```json
-  "heartbeat":{"count":42,"interval_s":10,"gap":0,"longest_ms":10003,"seconds_since":4}
+  "heartbeat":{"count":42,"interval_s":10,"gap":0,"longest_ms":10003,"seconds_since":4,"dropped":0}
   ```
 
   | Field | Meaning |
@@ -672,16 +783,34 @@ With a state:
   | `interval_s` | How often lacd says it sends one |
   | `gap` | Heartbeats missing since the one seen before this reply, because their records were lost |
   | `longest_ms` | The longest time between two heartbeats seen one after the other, on lacd's clock, per heartbeat between them; `null` with fewer than two |
-  | `seconds_since` | How long ago the last one was seen, on the receiver's clock |
+  | `seconds_since` | Whole seconds from the last one to when lacd built this reply, both on lacd's clock: the reply's `uptime_ns` less the heartbeat's. `null` if none was seen, or if the reply stops short of `latest`, since a later heartbeat may be in the records not fetched yet |
+  | `dropped` | The most events the heartbeats of this run of lacd have counted as dropped, each since lacd started; `null` if none was seen. See [dropped events](#dropped-events) |
 
 - `--require heartbeat`, which needs a state, is unmet if no heartbeat of
   this run of lacd has been seen, lacd did not say its interval, the last
-  one was seen more than two intervals ago, or two came more than two
-  intervals apart. A lacd that was paused or held up shows here. One that
+  one came more than two intervals before lacd built the reply, or two came
+  more than two intervals apart, all on lacd's clock. The receiver's clock
+  plays no part, so how often it asks does not change when a stall shows: a
+  heartbeat that stops while lacd still answers is unmet in the first reply
+  lacd builds more than two intervals after the last one. A reply that stops
+  short of `latest` does not judge the time since the last heartbeat; the
+  receiver asks again, and the reply that reaches `latest` does. A player can
+  make records faster than the receiver fetches them, without privileges,
+  for example by opening the game's memory from another process in a loop,
+  which is reported each time; while it
+  does, no reply reaches `latest` and the time since the last heartbeat is
+  not judged. A receiver must therefore set its own bound on how long it
+  goes without a reply that reaches `latest`, and treat passing it as a
+  failure. A lacd that
+  was paused or held up shows here too, as two heartbeats far apart. One that
   stopped answers nothing at all; the game then cannot fetch a report, which
-  the receiver notices by itself.
+  the receiver notices by itself. Without a state, the receiver can compare
+  a verdict's `uptime_ns` with the last heartbeat's itself.
 - `--require iommu` remembers what the last record about the IOMMU said: a
   later reply that says nothing new is unmet if that was.
+- `--require no-drops` remembers how many drops the heartbeats counted, and
+  is unmet only in a reply whose heartbeats count more, or one whose
+  heartbeat could not read the count; see [dropped events](#dropped-events).
 - `attest --state` takes the report key from the state, so a report must have
   been checked first, and the TPM key from the first attestation. The verdict
   adds `"activated"`: whether a challenge made with this state, for this TPM
@@ -691,8 +820,10 @@ With a state:
   that did not keep the EK with an activation. After the first, the verdict
   also adds `"previous"`: the `reset_count`, `restart_count` and EK
   `certificate`, `id` and `verified` of the attestation before; `id` is
-  `null` where the state was written by a lac-verify that did not keep it. `--event-log`, `--ek-roots`, `--ek-roots-add`, `--ek-cert`,
-  `--ek-chain`, `--crl` and `--require` are taken as without a state.
+  `null` where the state was written by a lac-verify that did not keep it.
+  `--event-log`, `--certificates`, `--ek-roots`, `--ek-roots-add`,
+  `--ek-cert`, `--ek-chain`, `--crl` and `--require` are taken as without
+  a state.
 - The attestation's verdict also says what became of its checkpoint, as
   `"checkpoint"`. `"agreed"`: it is of the last record the state has, and
   its chain value is the one the reports gave; if it is not, the

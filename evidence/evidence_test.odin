@@ -10,6 +10,10 @@ import "core:testing"
 
 NONCE :: "00112233aabbccdd"
 
+// lacd's clock when it builds a report.
+@(private = "file")
+UPTIME_NS :: 7_000_000_000
+
 @(private = "file")
 Fixture :: struct {
 	private_key: ed25519.Private_Key,
@@ -31,7 +35,7 @@ make_fixture :: proc(f: ^Fixture, records: int, limit := 1 << 20) {
 
 @(private = "file")
 fetch :: proc(f: ^Fixture, after: u64, max_bytes := 1 << 16) -> string {
-	report, ok := build_report(&f.log, &f.private_key, after, NONCE, max_bytes, context.temp_allocator)
+	report, ok := build_report(&f.log, &f.private_key, after, NONCE, UPTIME_NS, max_bytes, context.temp_allocator)
 	assert(ok)
 	return report
 }
@@ -51,6 +55,23 @@ a_report_from_the_start_verifies :: proc(t: ^testing.T) {
 	testing.expect_value(t, report.lost, 0)
 	testing.expect_value(t, len(report.records), 5)
 	testing.expect_value(t, report.key, f.key)
+	testing.expect_value(t, report.uptime_ns, UPTIME_NS)
+}
+
+// A statement of the version before lacd's clock was in it, or without the
+// clock, is refused.
+@(test)
+a_statement_without_lacds_clock_is_refused :: proc(t: ^testing.T) {
+	f: Fixture
+	make_fixture(&f, 2)
+	text := fetch(&f, 0)
+	testing.expect(t, strings.contains(text, fmt.tprintf(`"version":2,"session":2,"after":0,"first":1,"last":2,"latest":2,"uptime_ns":%d,`, UPTIME_NS)))
+	older, _ := strings.replace(text, `"version":2,`, `"version":1,`, 1, context.temp_allocator)
+	testing.expect_value(t, verify_report(older, {nonce = NONCE}, context.temp_allocator).problem, "unsupported version")
+
+	unset, ok := build_report(&f.log, &f.private_key, 0, NONCE, 0, 1 << 16, context.temp_allocator)
+	testing.expect(t, ok)
+	testing.expect_value(t, verify_report(unset, {nonce = NONCE}, context.temp_allocator).problem, "malformed")
 }
 
 @(test)
@@ -99,7 +120,7 @@ a_report_with_nothing_new_verifies :: proc(t: ^testing.T) {
 asking_past_the_end_is_refused :: proc(t: ^testing.T) {
 	f: Fixture
 	make_fixture(&f, 3)
-	_, ok := build_report(&f.log, &f.private_key, 4, NONCE, 1 << 16, context.temp_allocator)
+	_, ok := build_report(&f.log, &f.private_key, 4, NONCE, UPTIME_NS, 1 << 16, context.temp_allocator)
 	testing.expect(t, !ok)
 }
 
@@ -298,7 +319,7 @@ make_quote :: proc(nonce: string, quoted_values, sent_values: []Digest, bitmap: 
 
 	b := strings.builder_make(context.temp_allocator)
 	write_attestation(
-		&b, nonce, key[:], CHECKPOINT, ak[:], quote[:], signature[:], sent_values, nil, nil, nil, nil,
+		&b, nonce, key[:], CHECKPOINT, ak[:], quote[:], signature[:], sent_values, nil,
 		transmute([]u8)string(CMDLINE), LOGS,
 	)
 	q.record = strings.to_string(b)
@@ -378,19 +399,21 @@ a_quote_of_no_registers_verifies :: proc(t: ^testing.T) {
 	}
 }
 
-// Version 5 had all but the certificates the machine keeps outside the TPM,
-// 4 not the logs' sizes either, 3 only the checkpoint, and 2 neither;
-// lac-verify takes only the version lacd writes.
+// Version 6 had the certificates of the TPM's chain and those the machine
+// keeps outside the TPM, 5 all but the latter, 4 not the logs' sizes
+// either, 3 only the checkpoint, and 2 neither; lac-verify takes only the
+// version lacd writes.
 @(test)
 an_attestation_of_an_earlier_version_is_refused :: proc(t: ^testing.T) {
 	values := some_registers()
 	q := make_quote(NONCE, values, values)
-	testing.expect(t, strings.contains(q.record, `"version":6,`))
+	testing.expect(t, strings.contains(q.record, `"version":7,`))
 	testing.expect(t, strings.contains(q.record, `"session":2,"last":4,`))
 	testing.expect(t, strings.contains(q.record, `"cmdline":"`))
 	testing.expect(t, strings.contains(q.record, `"logs":{"firmware":{"size":1234}`))
-	for version in ([]string{`"version":5,`, `"version":4,`, `"version":3,`, `"version":2,`}) {
-		older, _ := strings.replace(q.record, `"version":6,`, version, 1, context.temp_allocator)
+	testing.expect(t, !strings.contains(q.record, `"ek_chain"`))
+	for version in ([]string{`"version":6,`, `"version":5,`, `"version":4,`, `"version":3,`, `"version":2,`}) {
+		older, _ := strings.replace(q.record, `"version":7,`, version, 1, context.temp_allocator)
 		testing.expect_value(
 			t,
 			verify_attestation(older, {nonce = NONCE, key = q.key}, context.temp_allocator).problem,

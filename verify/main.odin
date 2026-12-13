@@ -11,8 +11,9 @@ package main
 //   lac-verify report --nonce N [--after A] [--key K] [--chain C]
 //                     [--checkpoint L:C] [--require R,...] < report
 //   lac-verify attest --nonce N --key K [--ak A] [--event-log F]
-//                     [--ek-roots D] [--ek-roots-add D] [--ek-cert C]
-//                     [--ek-chain L] [--crl L] [--require R,...] < attestation
+//                     [--certificates F] [--ek-roots D] [--ek-roots-add D]
+//                     [--ek-cert C] [--ek-chain L] [--crl L]
+//                     [--require R,...] < attestation
 //   lac-verify challenge --ak A --ek E
 //   lac-verify activation --answer S [--ak A --ek E] < reply
 //   lac-verify ek-url --ek E
@@ -23,9 +24,9 @@ package main
 //
 //   lac-verify nonce --state F
 //   lac-verify report --state F [--require R,...] < report
-//   lac-verify attest --state F [--event-log F] [--ek-roots D]
-//                     [--ek-roots-add D] [--ek-cert C] [--ek-chain L]
-//                     [--crl L] [--require R,...] < attestation
+//   lac-verify attest --state F [--event-log F] [--certificates F]
+//                     [--ek-roots D] [--ek-roots-add D] [--ek-cert C]
+//                     [--ek-chain L] [--crl L] [--require R,...] < attestation
 //   lac-verify challenge --state F
 //   lac-verify activation --state F < reply
 //
@@ -75,6 +76,13 @@ package main
 //
 // A valid attestation's verdict also says, as "ek", whether the TPM's
 // endorsement key has a certificate from a TPM maker; see evidence/ek.odin.
+// The attestation carries the certificates the TPM holds for its EKs.
+// --certificates names a file holding the pieces of the further
+// certificates "lac certificates" or lac_certificates() gave: those of the
+// TPM's chain, and those the machine keeps outside the TPM. If they cannot
+// be put together, the check is made without them, and "ek" says so as
+// "certificates_problem"; if they can, "ek" says as "certificates_given"
+// which lists there were pieces of. See evidence/certificates.odin.
 // The makers' authorities it checks against are built in (ekroots/);
 // --ek-roots names a directory of certificates to use instead, DER or PEM,
 // those that issued themselves as roots; --ek-roots-add names one to check
@@ -92,7 +100,9 @@ package main
 // "unknown". Either way, the attestation stays valid if the check fails.
 // The files these flags and --event-log name are read before the
 // attestation is checked: one that cannot be read is status 2, with no
-// verdict and the state untouched, whatever the attestation.
+// verdict and the state untouched, whatever the attestation. What a file
+// that can be read says (an event log, the pieces of --certificates) is
+// judged in the verdict.
 //
 // A verified EK says that a TPM maker made a TPM with that key, not that it
 // is the TPM whose key (the AK) signed the attestation. "challenge" makes a
@@ -301,12 +311,13 @@ take_checkpoint :: proc(options: ^map[string]string) -> (last: u64, chain: strin
 // Where an attestation's event log, EK certificates and revocation lists
 // are checked from.
 Sources :: struct {
-	log_path, roots_path, added_path, cert_path, chain_path, crl_path: string,
-	has_log, has_roots, has_added, has_cert, has_chain, has_crl:       bool,
+	log_path, certificates_path, roots_path, added_path, cert_path, chain_path, crl_path: string,
+	has_log, has_certificates, has_roots, has_added, has_cert, has_chain, has_crl:       bool,
 }
 
 take_sources :: proc(options: ^map[string]string) -> (sources: Sources) {
 	sources.log_path, sources.has_log = take_option(options, "event-log")
+	sources.certificates_path, sources.has_certificates = take_option(options, "certificates")
 	sources.roots_path, sources.has_roots = take_option(options, "ek-roots")
 	sources.added_path, sources.has_added = take_option(options, "ek-roots-add")
 	sources.cert_path, sources.has_cert = take_option(options, "ek-cert")
@@ -320,11 +331,18 @@ take_sources :: proc(options: ^map[string]string) -> (sources: Sources) {
 // before the state is touched, whatever the attestation.
 Loaded_Sources :: struct {
 	// The event log file, nil if none was named.
-	log:            []u8,
-	store:          evidence.Trust_Store,
-	bundled:        bool,
-	receiver:       []u8,
-	receiver_chain: [][]u8,
+	log:                  []u8,
+	store:                evidence.Trust_Store,
+	bundled:              bool,
+	// The TPM's chain, from --certificates; the certificates the machine
+	// keeps and those the receiver gave are in extra.
+	chain:                [][]u8,
+	extra:                evidence.Ek_Extra,
+	// Why the lists --certificates names could not be put together, and
+	// which lists it had, if they could. A file that can be read but not
+	// put together is said in the verdict, not status 2.
+	certificates_problem: string,
+	certificates_given:   Maybe(bit_set[evidence.Certificate_List]),
 }
 
 load_sources :: proc(sources: Sources) -> (loaded: Loaded_Sources) {
@@ -356,12 +374,23 @@ load_sources :: proc(sources: Sources) -> (loaded: Loaded_Sources) {
 			os.exit(2)
 		}
 	}
+	if sources.has_certificates {
+		lists: [evidence.Certificate_List][][]u8
+		given: bit_set[evidence.Certificate_List]
+		lists, given, loaded.certificates_problem = read_certificates(sources.certificates_path)
+		if loaded.certificates_problem == "" {
+			loaded.certificates_given = given
+		}
+		loaded.chain = lists[.Chain]
+		loaded.extra.supplied = lists[.Supplied]
+		loaded.extra.supplied_chain = lists[.Supplied_Chain]
+	}
 	if sources.has_cert {
-		loaded.receiver = read_certificate(sources.cert_path)
+		loaded.extra.receiver = read_certificate(sources.cert_path)
 	}
 	if sources.has_chain {
 		problem: string
-		if loaded.receiver_chain, problem = ekroots.read_chain(sources.chain_path); problem != "" {
+		if loaded.extra.receiver_chain, problem = ekroots.read_chain(sources.chain_path); problem != "" {
 			fmt.eprintfln("lac-verify: %s", problem)
 			os.exit(2)
 		}
@@ -380,16 +409,35 @@ check_boot_and_ek :: proc(
 	if loaded.log != nil {
 		boot = read_boot(loaded.log, result)
 	}
-	extra := evidence.Ek_Extra {
-		supplied       = result.ek_supplied,
-		supplied_chain = result.ek_chain_supplied,
-		receiver       = loaded.receiver,
-		receiver_chain = loaded.receiver_chain,
-	}
-	ek = evidence.check_ek(result.ek, result.ek_chain, extra, &loaded.store)
+	ek = evidence.check_ek(result.ek, loaded.chain, loaded.extra, &loaded.store)
 	if loaded.bundled {
 		ek.roots_as_of = ekroots.as_of()
 	}
+	ek.certificates_problem = loaded.certificates_problem
+	ek.certificates_given = loaded.certificates_given
+	return
+}
+
+// The lists of certificates in the file at `path`, put together from the
+// pieces lacd sent, and which lists there were pieces of; none if they
+// cannot be, and why.
+read_certificates :: proc(
+	path: string,
+) -> (
+	lists: [evidence.Certificate_List][][]u8,
+	given: bit_set[evidence.Certificate_List],
+	problem: string,
+) {
+	text, err := os.read_entire_file(path, context.allocator)
+	if err != nil {
+		fmt.eprintfln("lac-verify: cannot read %s", path)
+		os.exit(2)
+	}
+	// In hex, with the rest of each piece.
+	if len(text) > 3 * len(evidence.Certificate_List) * evidence.MAX_CERTIFICATE_LIST {
+		return {}, {}, "too large"
+	}
+	lists, given, problem = evidence.assemble_certificates(string(text))
 	return
 }
 
@@ -409,9 +457,9 @@ print_report :: proc(report: evidence.Report, unmet: Maybe(evidence.Requirements
 	b := strings.builder_make()
 	fmt.sbprintf(
 		&b,
-		`{{"valid":true,"session":%d,"first":%d,"last":%d,"latest":%d,"lost":%d,"continuous":%v,"checkpoint":%v,"key":"%s","chain":"%s"`,
+		`{{"valid":true,"session":%d,"first":%d,"last":%d,"latest":%d,"lost":%d,"continuous":%v,"checkpoint":%v,"key":"%s","chain":"%s","uptime_ns":%d`,
 		report.session, report.first, report.last, report.latest, report.lost, report.continuous,
-		report.checkpoint, report.key, report.chain,
+		report.checkpoint, report.key, report.chain, report.uptime_ns,
 	)
 	strings.write_string(&b, facts)
 	if unmet, required := unmet.?; required {
@@ -670,14 +718,14 @@ check_activation :: proc(options: ^map[string]string) -> ! {
 
 usage :: proc() -> ! {
 	fmt.eprintln("usage: lac-verify report --nonce <nonce> [--after <number>] [--key <key>] [--chain <chain>]")
-	fmt.eprintln("                         [--checkpoint <last>:<chain>] [--require iommu] < report")
-	fmt.eprintln("       lac-verify report --state <file> [--require iommu,heartbeat] < report")
+	fmt.eprintln("                         [--checkpoint <last>:<chain>] [--require iommu,no-drops] < report")
+	fmt.eprintln("       lac-verify report --state <file> [--require iommu,heartbeat,no-drops] < report")
 	fmt.eprintln("       lac-verify attest --nonce <nonce> --key <key> [--ak <tpm key>] [--event-log <file>]")
-	fmt.eprintln("                         [--ek-roots <directory>] [--ek-roots-add <directory>] [--ek-cert <file>]")
-	fmt.eprintln("                         [--ek-chain <file or directory>] [--crl <file or directory>]")
+	fmt.eprintln("                         [--certificates <file>] [--ek-roots <directory>] [--ek-roots-add <directory>]")
+	fmt.eprintln("                         [--ek-cert <file>] [--ek-chain <file or directory>] [--crl <file or directory>]")
 	fmt.eprintln("                         [--require pcrs[=<registers>],replayed[=<registers>]] < attestation")
-	fmt.eprintln("       lac-verify attest --state <file> [--event-log <file>] [--ek-roots <directory>]")
-	fmt.eprintln("                         [--ek-roots-add <directory>] [--ek-cert <file>]")
+	fmt.eprintln("       lac-verify attest --state <file> [--event-log <file>] [--certificates <file>]")
+	fmt.eprintln("                         [--ek-roots <directory>] [--ek-roots-add <directory>] [--ek-cert <file>]")
 	fmt.eprintln("                         [--ek-chain <file or directory>] [--crl <file or directory>]")
 	fmt.eprintln("                         [--require pcrs[=<registers>],replayed[=<registers>]] < attestation")
 	fmt.eprintln("       lac-verify challenge --ak <tpm key> --ek <endorsement key>")

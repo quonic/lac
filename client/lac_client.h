@@ -31,7 +31,8 @@ extern "C" {
 int lac_register(const char *socket_path, uint64_t *session);
 
 /* Large enough for any reply to lac_report(), lac_attest(),
- * lac_event_log(), lac_event_log_of() or lac_activate(). */
+ * lac_event_log(), lac_event_log_of(), lac_certificates() or
+ * lac_activate(). */
 #define LAC_REPLY_MAX 65536
 
 /*
@@ -98,6 +99,36 @@ long lac_event_log(const char *socket_path, uint64_t offset, char *reply,
  * measured, for every user), -EFBIG if it is too large to hand out.
  */
 long lac_event_log_of(const char *socket_path, const char *log,
+		      uint64_t offset, char *reply, size_t size);
+
+/*
+ * Fetches a piece of one of the lists of certificates that the judge checks
+ * the TPM's endorsement key against, and that do not fit in an attestation:
+ * `list` is "chain" (further certificates the TPM holds, above its EK
+ * certificate), "supplied" (EK certificates the machine keeps outside the
+ * TPM, as for a firmware TPM) or "supplied_chain" (further certificates of
+ * their chain). Nothing vouches for them; the judge checks them, and
+ * lac-verify puts the pieces together. Fetch them after lac_attest(): they
+ * are what lacd read for the latest attestation.
+ *
+ * As for lac_event_log(), `offset` is 0 for the first piece, and the reply
+ * says where the piece starts ("offset"), how long the whole list is
+ * ("size"), and carries the piece in hex ("data"); call again with `offset`
+ * past the end of the piece until it reaches the size. A list with nothing
+ * in it is one piece of size 0. "lac certificates" fetches every list and
+ * prints every piece.
+ *
+ * lacd reads the machine's lists again at every attestation, so a list can
+ * change between two of its pieces. This fetches one piece and does not
+ * notice: the caller checks that every piece of a list names the same
+ * "size" and "sha256", and if one does not, or a later piece's call returns
+ * -EINVAL because the list became shorter, fetches the list again from
+ * offset 0. "lac certificates" does this.
+ *
+ * Returns as lac_report() does, and -EBUSY if lacd has not read the list
+ * yet, just after it starts, in which case wait a second.
+ */
+long lac_certificates(const char *socket_path, const char *list,
 		      uint64_t offset, char *reply, size_t size);
 
 /* The longest challenge lac_activate() takes, in hex digits. */

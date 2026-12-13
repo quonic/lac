@@ -47,11 +47,16 @@ read_until_end :: proc(path: string, limit: int, allocator := context.allocator)
 KERNEL_CMDLINE_PATH :: "/proc/cmdline"
 
 // The kernel command line, without the newline the kernel ends it with; nil
-// if it cannot be read.
+// if it cannot be read or is longer than evidence.MAX_CMDLINE, which an
+// attestation has no room for.
 read_kernel_cmdline :: proc(allocator := context.allocator) -> []u8 {
-	data := read_until_end(KERNEL_CMDLINE_PATH, 1 << 16, allocator)
+	data := read_until_end(KERNEL_CMDLINE_PATH, evidence.MAX_CMDLINE + 1, allocator)
 	if len(data) > 0 && data[len(data) - 1] == '\n' {
-		return data[:len(data) - 1]
+		data = data[:len(data) - 1]
+	}
+	if len(data) > evidence.MAX_CMDLINE {
+		delete(data, allocator)
+		return nil
 	}
 	return data
 }
