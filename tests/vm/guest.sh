@@ -1798,17 +1798,113 @@ else
 	echo "skipped - Steam as a Flatpak (bwrap is not installed)"
 fi
 
-# Any local process may register, so lacd bounds how many sessions it keeps.
-crowd=()
-for i in $(seq 40); do
-	sleep 1 | "$build/reporter" "$socket" >"$work/crowd.$i" 2>&1 &
-	crowd+=("$!")
+# Any local process may register, so lacd bounds how many sessions it keeps,
+# and how many of them one user may have. The users here have nothing but a
+# uid, and reach the socket and the programs through a directory of their own.
+quota=$(mktemp -d)
+cp "$build/reporter" "$build/lac" "$quota/"
+chmod 755 "$quota" "$(dirname "$socket")"
+mkfifo "$work/hold"
+exec {hold}<>"$work/hold"
+as_user() { # as_user <uid> <command...>
+	local uid=$1
+	shift
+	setpriv --reuid "$uid" --regid "$uid" --clear-groups "$@"
+}
+held=()
+hold_sessions() { # hold_sessions <uid> <how many>: registers and stays
+	local i
+	for i in $(seq "$2"); do
+		as_user "$1" "$quota/reporter" "$socket" <"$work/hold" >"$work/held.$1.$i" 2>&1 &
+		held+=("$!")
+	done
+}
+held_by() { cat "$work/held.$1".* 2>/dev/null | grep -c -- "$2"; } # held_by <uid> <pattern>
+held_answered() { # held_answered <uid>...: waits until every one of them has registered or not
+	local uid answered want
+	for _ in $(seq 100); do
+		answered=0 want=0
+		for uid in "$@"; do
+			answered=$((answered + $(held_by "$uid" '^session=\|lac_register:')))
+			want=$((want + $(ls "$work/held.$uid".* | wc -l)))
+		done
+		[ "$answered" -eq "$want" ] && return 0
+		sleep 0.1
+	done
+	return 1
+}
+# One user tries to take every session.
+hold_sessions 60001 40
+held_answered 60001 || not_ok "fixture: 40 registrations of one user"
+check "a user may have 8 sessions ($(held_by 60001 '^session=') registered, $(held_by 60001 'EDQUOT') refused as over quota)" \
+	[ "$(held_by 60001 '^session=')" -eq 8 -a "$(held_by 60001 'lac_register: EDQUOT')" -eq 32 ]
+as_user 60001 "$quota/reporter" "$socket" </dev/null >/dev/null 2>"$work/ninth.err"
+check "and not one more ($(cat "$work/ninth.err"))" \
+	grep -qx "reporter: lac_register: EDQUOT" "$work/ninth.err"
+as_user 60001 "$quota/lac" run -- sh -c 'exit 7' 2>"$work/ninth-run.err"
+check "lac run says so and starts the command all the same" \
+	[ $? -eq 7 -a "$(cat "$work/ninth-run.err")" = "lac: not registered: too many sessions for this user; starting sh all the same" ]
+as_user 60001 "$quota/lac" run --require -- sh -c 'exit 7' 2>"$work/ninth-require.err"
+check "and with --require does not start it" \
+	[ $? -eq 125 -a "$(cat "$work/ninth-require.err")" = "lac: not registered: too many sessions for this user" ]
+as_user 60002 "$quota/reporter" "$socket" </dev/null >"$work/other.out" 2>"$work/other.err"
+check "another user still registers after one tried to take every session ($(cat "$work/other.err"))" \
+	grep -q '^session=[0-9]* ' "$work/other.out"
+# In a user namespace of their own, as newuidmap makes one, a user has the
+# many uids /etc/subuid gives them, each of which the socket reports as it
+# is. Their sessions count against the user who owns the namespace all the
+# same. The guest's newuidmap does not have its capability, which is kept in
+# a file attribute its filesystem leaves out, so a copy that has it is put
+# in its place.
+if command -v newuidmap setcap >/dev/null; then
+	echo "lacns:x:60011:60011::/:/sbin/nologin" >>/etc/passwd
+	echo "lacns:200000:65536" >>/etc/subuid
+	cp "$(command -v newuidmap)" "$work/newuidmap"
+	setcap cap_setuid=ep "$work/newuidmap" && mount --bind "$work/newuidmap" "$(command -v newuidmap)" ||
+		not_ok "fixture: newuidmap with its capability"
+	nsheld=()
+	for inside in $(seq 12); do
+		as_user 60011 unshare --user --map-users=auto --setuid "$inside" "$quota/reporter" "$socket" \
+			<"$work/hold" >"$work/held.60011.$inside" 2>&1 &
+		nsheld+=("$!")
+	done
+	held_answered 60011 || not_ok "fixture: 12 registrations of one user in namespaces of their own"
+	uids=$(grep -o '"type":"session","session":[0-9]*,"tgid":[0-9]*,"uid":2000[0-9][0-9],"role":"game"' "$events" |
+		sed 's/.*"uid":\([0-9]*\).*/\1/' | sort -u | wc -l)
+	check "a user has 8 sessions in all under the uids of their namespaces ($(held_by 60011 '^session=') registered as $uids uids, $(held_by 60011 'EDQUOT') refused as over quota)" \
+		[ "$(held_by 60011 '^session=')" -eq 8 -a "$uids" -eq 8 -a "$(held_by 60011 'lac_register: EDQUOT')" -eq 4 ]
+	as_user 60012 "$quota/reporter" "$socket" </dev/null >"$work/other-ns.out" 2>"$work/other-ns.err"
+	check "and another user still registers ($(cat "$work/other-ns.err"))" \
+		grep -q '^session=[0-9]* ' "$work/other-ns.out"
+	kill "${nsheld[@]}" 2>/dev/null
+	wait "${nsheld[@]}" 2>/dev/null
+	# Their sessions end before the users below ask for theirs.
+	for nspid in "${nsheld[@]}"; do
+		grep -q "\"tgid\":$nspid,\"uid\":2000" "$events" &&
+			{ wait_for "\"change\":\"exit\",\"tgid\":$nspid," || not_ok "fixture: session of process $nspid ends"; }
+	done
+	umount "$(command -v newuidmap)"
+else
+	echo "skipped - sessions in user namespaces (needs newuidmap and setcap)"
+fi
+# Eight more users want 64 more, which is more than lacd has left.
+crowd=$(seq 60003 60010)
+for uid in $crowd; do
+	hold_sessions "$uid" 8
 done
-wait "${crowd[@]}"
-admitted=$(cat "$work"/crowd.* | grep -c '^session=')
-refused=$(cat "$work"/crowd.* | grep -c 'Too many users')
+held_answered $crowd || not_ok "fixture: 64 registrations of eight users"
+admitted=0 refused=0
+for uid in $crowd; do
+	admitted=$((admitted + $(held_by "$uid" '^session=')))
+	refused=$((refused + $(held_by "$uid" 'lac_register: EUSERS')))
+done
 check "the number of sessions is bounded ($admitted admitted, $refused refused)" \
-	[ "$admitted" -gt 0 -a "$refused" -gt 0 -a $((admitted + refused)) -eq 40 ]
+	[ "$admitted" -gt 40 -a "$admitted" -le 56 -a "$refused" -gt 0 -a $((admitted + refused)) -eq 64 ]
+kill "${held[@]}" 2>/dev/null
+wait "${held[@]}" 2>/dev/null
+exec {hold}>&-
+chmod 700 "$(dirname "$socket")"
+rm -rf "$quota"
 
 # Idle connections must not keep a game from registering, and neither must
 # the sessions of the processes above, which have ended.
@@ -2194,6 +2290,15 @@ else
 	"$build/lac-verify" report --nonce "$nonce" <"$work/confined.report" >"$work/verdict"
 	check "in its domain: a game registers and its report verifies" [ $? -eq 0 ]
 	csession=$(verdict session) key=$(verdict key)
+	# lacd counts a game in a user namespace against the user who owns it,
+	# and finds that user by looking at the namespaces, here two deep.
+	nsbin=$(mktemp -d)
+	chmod 755 "$nsbin"
+	cp "$lac" "$nsbin/"
+	unshare --user --map-root-user unshare --user --map-root-user \
+		"$nsbin/lac" run --require -- true 2>"$work/confined-userns.err"
+	check "in its domain: a game in a user namespace registers ($(cat "$work/confined-userns.err"))" [ $? -eq 0 ]
+	rm -rf "$nsbin"
 	check "in its domain: lacd hashes what the game runs" \
 		wait_for "\"type\":\"mapping\",\"session\":$csession,\"tgid\":$cgame,\"path\":\"[^\"]*/sleep\",.*\"sha256\":\"$(sha256 "$(command -v sleep)")\"" "$confined"
 	"$build/poke" vmread "$cgame" linger &

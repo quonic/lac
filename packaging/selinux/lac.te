@@ -39,6 +39,7 @@ require {
 	type efivarfs_t;
 	type init_t;
 	type kernel_t;
+	type nsfs_t;
 	type proc_t;
 	type security_t;
 	type sysctl_kernel_t;
@@ -50,9 +51,10 @@ require {
 	class bpf { map_create map_read map_write prog_load prog_run };
 	class capability { dac_read_search sys_ptrace };
 	class capability2 { bpf checkpoint_restore perfmon };
+	class cap_userns sys_ptrace;
 	class chr_file { getattr ioctl open read write };
 	class dir { add_name getattr open read remove_name search write };
-	class file { entrypoint execute getattr lock map open read };
+	class file { entrypoint execute getattr ioctl lock map open read };
 	class lnk_file { getattr read };
 	class perf_event { cpu kernel open read write };
 	class process { fork getattr getsched setsched rlimitinh siginh noatsecure transition };
@@ -110,6 +112,14 @@ allow lacd_t domain:dir { getattr open read search };
 allow lacd_t domain:file { getattr open read };
 allow lacd_t domain:lnk_file { getattr read };
 allow lacd_t domain:process getattr;
+
+# Whom a game's session is counted against: the owner of the user namespace
+# its process is in, which lacd finds through the namespace files the kernel
+# hands it for the process and for the namespaces above. For a process in a
+# user namespace below lacd's, the kernel asks for CAP_SYS_PTRACE in that
+# namespace.
+allow lacd_t nsfs_t:file { getattr ioctl open read };
+allow lacd_t self:cap_userns sys_ptrace;
 
 # Hashing those files, which can be any file there is, wherever it is.
 allow lacd_t file_type:dir { getattr open read search };
