@@ -12,8 +12,9 @@
 # end. The SELinux module lacd is then run with is the one in lac-selinux,
 # which make vm-test-rpm links, with the file contexts in the module the
 # package installed; the package's scriptlets cannot load it in this guest.
-# Either way, the programs run are those installed, in /usr/bin; only the
-# stand-in cheat, poke, comes from <build-dir>.
+# Either way, the programs run are those installed, in /usr/bin, called by
+# that path: the guest has the host's files and PATH, where another lac may
+# come first. Only the stand-in cheat, poke, comes from <build-dir>.
 #
 # If the SELinux module was linked with the machine's policy
 # (make selinux-check), lacd is run a second time in the module's domain, to
@@ -41,6 +42,8 @@ fi
 
 work=$(mktemp -d)
 failed=0
+lac=/usr/bin/lac
+lac_verify=/usr/bin/lac-verify
 
 ok() { echo "ok - $1"; }
 not_ok() { echo "not ok - $1"; failed=1; }
@@ -56,7 +59,7 @@ verdict() { sed -n "1s/.*\"$1\":\"\{0,1\}\([^,\"}]*\).*/\1/p" "$work/verdict"; }
 verified() {
 	local kind=$1 file=$2
 	shift 2
-	lac-verify "$kind" "$@" <"$file" >"$work/verdict"
+	"$lac_verify" "$kind" "$@" <"$file" >"$work/verdict"
 }
 
 # What lacd printed since it was last started.
@@ -96,8 +99,8 @@ exercise() { # exercise <as what> [<domain>]
 	# nothing said about where lacd is.
 	nonce=$(new_nonce)
 	rm -f "$work/report"
-	lac run -- sh -c 'lac report 0 "$1" >"$2/report.part" && mv "$2/report.part" "$2/report"; exec sleep 300' \
-		game "$nonce" "$work" 2>"$work/game.err" &
+	"$lac" run -- sh -c '"$3" report 0 "$1" >"$2/report.part" && mv "$2/report.part" "$2/report"; exec sleep 300' \
+		game "$nonce" "$work" "$lac" 2>"$work/game.err" &
 	game=$!
 	for _ in $(seq 40); do
 		[ -e "$work/report" ] && break
@@ -118,29 +121,29 @@ exercise() { # exercise <as what> [<domain>]
 	# A game of another user, in a user namespace of its own: lacd looks
 	# at that namespace to know whom to count the session against.
 	setpriv --reuid 60001 --regid 60001 --clear-groups unshare --user --map-root-user \
-		lac run --require -- true 2>"$work/userns.err"
+		"$lac" run --require -- true 2>"$work/userns.err"
 	check "$as: a game of another user registers from a user namespace ($(cat "$work/userns.err"))" [ $? -eq 0 ]
 
 	if [ -e /dev/tpmrm0 ]; then
 		nonce=$(new_nonce)
-		lac run -- lac attest "$nonce" >"$work/attestation" 2>"$work/attest.err"
+		"$lac" run -- "$lac" attest "$nonce" >"$work/attestation" 2>"$work/attest.err"
 		check "$as: the TPM vouches for lacd's key ($(cat "$work/attest.err"))" \
 			verified attest "$work/attestation" --nonce "$nonce" --key "$key"
 		# The TPM's EKs are of no use to lacd unless it can decrypt with
 		# them under its unit's sandbox and SELinux domain.
 		public=$(sed -n 's/.*"template":"L-1","nv_index":"[0-9a-f]*","public":"\([0-9a-f]*\)".*/\1/p' "$work/attestation")
 		ak=$(sed -n 's/.*"ak":"\([0-9a-f]*\)".*/\1/p' "$work/attestation")
-		lac-verify challenge --ak "$ak" --ek "$public" >"$work/challenge"
+		"$lac_verify" challenge --ak "$ak" --ek "$public" >"$work/challenge"
 		sleep 1.1
-		lac run -- lac activate "$(sed -n 's/.*"challenge":"\([0-9a-f]*\)".*/\1/p' "$work/challenge")" \
+		"$lac" run -- "$lac" activate "$(sed -n 's/.*"challenge":"\([0-9a-f]*\)".*/\1/p' "$work/challenge")" \
 			>"$work/activation" 2>"$work/activate.err"
 		check "$as: the TPM answers a challenge through lacd ($(cat "$work/activate.err"))" \
-			lac-verify activation --answer "$(sed -n 's/.*"answer":"\([0-9a-f]*\)".*/\1/p' "$work/challenge")" \
+			"$lac_verify" activation --answer "$(sed -n 's/.*"answer":"\([0-9a-f]*\)".*/\1/p' "$work/challenge")" \
 			<"$work/activation"
 		check "$as: lacd reads the TPM's EK certificate" \
 			grep -q '"template":"L-1","nv_index":"01c00002","public":"[0-9a-f]*","certificate":"30' "$work/attestation"
 		if [ -e /sys/kernel/security/tpm0/binary_bios_measurements ]; then
-			lac run -- lac eventlog >"$work/eventlog" 2>"$work/eventlog.err"
+			"$lac" run -- "$lac" eventlog >"$work/eventlog" 2>"$work/eventlog.err"
 			check "$as: lacd reads the TPM event log ($(cat "$work/eventlog.err"))" \
 				eval 'verified attest "$work/attestation" --nonce "$nonce" --key "$key" --event-log "$work/eventlog" &&
 					grep -q "\"replayed\":\[0," "$work/verdict"'
