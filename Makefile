@@ -17,6 +17,8 @@ BPF_ARCH := $(shell uname -m | sed -e 's/x86_64/x86/' -e 's/aarch64/arm64/')
 # depend on where the tree or Odin are.
 PREFIX_MAP := -ffile-prefix-map=$(CURDIR)=.
 ODIN_MAP    = -path-prefix-map:$(CURDIR)=. -path-prefix-map:$(patsubst %/,%,$(shell $(ODIN) root))=odin
+# The programs are built with -no-rpath: Odin otherwise has them look for
+# shared libraries beside themselves ($ORIGIN), and they load none from there.
 
 # Which libbpf lacd is linked with: "bundled", the pinned copy in
 # third_party/libbpf, statically; or "system", the distribution's, as a
@@ -110,25 +112,25 @@ $(BUILD)/lac.bpf.o: bpf/lac.bpf.c bpf/lac_event.h $(BUILD)/vmlinux.h $(LIBBPF_DE
 	$(BPFTOOL) gen object $@ $(BUILD)/lac.bpf.unlinked.o
 
 $(BUILD)/lacd: $(wildcard lacd/*.odin lacd/crosscheck/*.odin lacd/buildid/*.odin evidence/*.odin tpm/*.odin) $(BUILD)/lac.bpf.o $(LIBBPF_DEP)
-	$(ODIN) build lacd -out:$@ -o:speed -vet $(ODIN_MAP) $(LACD_FLAGS)
+	$(ODIN) build lacd -out:$@ -o:speed -vet -no-rpath $(ODIN_MAP) $(LACD_FLAGS)
 
 # The client as a program. Without a C library and linked statically, so
 # that it also runs inside a container that has other libraries.
 $(BUILD)/lac: $(wildcard client/lac/*.odin)
 	@mkdir -p $(BUILD)
-	$(ODIN) build client/lac -out:$@ -o:size -vet $(ODIN_MAP) -no-crt -no-thread-local \
+	$(ODIN) build client/lac -out:$@ -o:size -vet -no-rpath $(ODIN_MAP) -no-crt -no-thread-local \
 		-default-to-nil-allocator -reloc-mode:static -extra-linker-flags:"-static"
 
 # Checks what lacd hands out; runs where the judging is done.
 $(BUILD)/lac-verify: $(wildcard verify/*.odin evidence/*.odin ekroots/*)
 	@mkdir -p $(BUILD)
-	$(ODIN) build verify -out:$@ -o:speed -vet $(ODIN_MAP)
+	$(ODIN) build verify -out:$@ -o:speed -vet -no-rpath $(ODIN_MAP)
 
 # Fetches the EK certificates of a TPM that holds none, for lacd to send;
 # see ekfetch/main.odin.
 $(BUILD)/lac-ek-fetch: $(wildcard ekfetch/*.odin evidence/*.odin tpm/*.odin)
 	@mkdir -p $(BUILD)
-	$(ODIN) build ekfetch -out:$@ -o:speed -vet $(ODIN_MAP)
+	$(ODIN) build ekfetch -out:$@ -o:speed -vet -no-rpath $(ODIN_MAP)
 
 # The same programs linked statically, for "make dist-bin": with the bundled
 # libbpf, and libelf, zlib, zstd and the C library from their static
@@ -153,7 +155,7 @@ STATIC_LICENSEDIRS ?= /usr/share/licenses/elfutils-libelf /usr/share/licenses/li
 
 $(STATIC)/lacd: $(wildcard lacd/*.odin lacd/crosscheck/*.odin lacd/buildid/*.odin evidence/*.odin tpm/*.odin) $(BUILD)/lac.bpf.o $(LIBBPF_DEP)
 	@mkdir -p $(STATIC)
-	$(ODIN) build lacd -out:$@ -o:speed -vet $(ODIN_MAP) -extra-linker-flags:"$(STATIC_LDFLAGS) -lzstd"
+	$(ODIN) build lacd -out:$@ -o:speed -vet -no-rpath $(ODIN_MAP) -extra-linker-flags:"$(STATIC_LDFLAGS) -lzstd"
 
 $(STATIC)/lac: $(BUILD)/lac
 	@mkdir -p $(STATIC)
@@ -161,17 +163,17 @@ $(STATIC)/lac: $(BUILD)/lac
 
 $(STATIC)/lac-verify: $(wildcard verify/*.odin evidence/*.odin ekroots/*)
 	@mkdir -p $(STATIC)
-	$(ODIN) build verify -out:$@ -o:speed -vet $(ODIN_MAP) $(STATIC_FLAGS)
+	$(ODIN) build verify -out:$@ -o:speed -vet -no-rpath $(ODIN_MAP) $(STATIC_FLAGS)
 
 $(STATIC)/lac-ek-fetch: $(wildcard ekfetch/*.odin evidence/*.odin tpm/*.odin)
 	@mkdir -p $(STATIC)
-	$(ODIN) build ekfetch -out:$@ -o:speed -vet $(ODIN_MAP) $(STATIC_FLAGS)
+	$(ODIN) build ekfetch -out:$@ -o:speed -vet -no-rpath $(ODIN_MAP) $(STATIC_FLAGS)
 
 # Tries the TPM checks on a real machine; see hwcheck/main.odin. Not
 # installed: it is copied to the machine to be tried along with the rest.
 $(BUILD)/lac-hwcheck: $(wildcard hwcheck/*.odin evidence/*.odin tpm/*.odin ekroots/*)
 	@mkdir -p $(BUILD)
-	$(ODIN) build hwcheck -out:$@ -o:speed -vet $(ODIN_MAP)
+	$(ODIN) build hwcheck -out:$@ -o:speed -vet -no-rpath $(ODIN_MAP)
 
 $(BUILD)/poke: tests/fixtures/poke.c
 	@mkdir -p $(BUILD)
