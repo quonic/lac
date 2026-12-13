@@ -107,7 +107,11 @@ in `build/lac-0.1.0-x86_64.tar.gz.sha256`. It holds what `make install`
 installs below `PREFIX` (`/usr/local` by default, which the units name),
 with `lacd`, `lac-verify` and `lac-ek-fetch` linked statically in
 `build/static/` and stripped of debugging information, and `lac` as it
-always is; the licenses of everything linked into them, with
+always is. The three are static PIE (`-static-pie`): like the programs
+`make` builds, they are loaded at a random address and their relocations
+are made read-only before they start. `lac` is linked statically at a fixed
+address, here as in `make`'s build, because it has no C library to
+relocate it; the licenses of everything linked into them, with
 `packaging/static-licenses.md` saying which is where; and the docs. lacd is
 linked with the pinned libbpf in `third_party/libbpf`, so `LIBBPF=system`
 does not work here. If `make install` would put anything outside `PREFIX`,
@@ -118,8 +122,10 @@ The SELinux module goes in, built afresh from `packaging/selinux/`, where
 `checkmodule` and `semodule_package` are installed; `DIST_SELINUX=no`
 leaves it out and `DIST_SELINUX=yes` builds it or fails.
 
-It needs the static libraries of libelf, zlib, zstd and the GNU C library.
-On Fedora, three of them are packages:
+It needs the static libraries of libelf, zlib, zstd and the GNU C library,
+built position-independent (`-fPIE` or `-fPIC`), as a static PIE needs;
+the linker refuses one that is not. On Fedora, three of them are packages,
+built so:
 
 ```sh
 sudo dnf install zlib-ng-compat-static libzstd-static glibc-static
@@ -127,14 +133,17 @@ sudo dnf install zlib-ng-compat-static libzstd-static glibc-static
 
 Fedora has no static libelf (`elfutils-libelf-devel-static` is gone), so
 build one from Fedora's own elfutils source, in a directory of its own
-(this needs `flex`, `bison` and `gettext-devel` as well):
+(this needs `flex`, `bison` and `gettext-devel` as well). elfutils builds
+its `libelf.a` with code that is not position-independent unless told
+otherwise, hence the `CFLAGS`:
 
 ```sh
 mkdir ~/elfutils && cd ~/elfutils
 dnf download --source elfutils
 rpm2cpio elfutils-*.src.rpm | cpio -id
 tar xf elfutils-*.tar.bz2 && cd elfutils-0.*/
-./configure --disable-debuginfod --disable-libdebuginfod --without-bzlib --without-lzma
+./configure --disable-debuginfod --disable-libdebuginfod --without-bzlib --without-lzma \
+	CFLAGS="-g -O2 -fPIE"
 make -C lib && make -C libelf libelf.a
 ```
 

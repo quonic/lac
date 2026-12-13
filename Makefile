@@ -133,6 +133,9 @@ $(BUILD)/lac-ek-fetch: $(wildcard ekfetch/*.odin evidence/*.odin tpm/*.odin)
 # The same programs linked statically, for "make dist-bin": with the bundled
 # libbpf, and libelf, zlib, zstd and the C library from their static
 # libraries, looked for first in STATIC_LIBDIR if it is set. lac already is.
+# They are static PIE, loaded at a random address as the dynamic ones are,
+# so every static library linked in must be built position-independent
+# (the bundled libbpf is; see docs/building.md for libelf).
 # libelf uses zstd, and Odin names zstd to the linker before libelf, so lacd
 # names it again after.
 ifneq ($(filter dist-bin $(STATIC)/%,$(MAKECMDGOALS)),)
@@ -141,8 +144,8 @@ $(error make dist-bin links the bundled libbpf; leave LIBBPF unset)
 endif
 endif
 STATIC_LIBDIR ?=
-STATIC_LDFLAGS := -static$(if $(STATIC_LIBDIR), -L$(abspath $(STATIC_LIBDIR)))
-STATIC_FLAGS   := -reloc-mode:static -extra-linker-flags:"$(STATIC_LDFLAGS)"
+STATIC_LDFLAGS := -static-pie$(if $(STATIC_LIBDIR), -L$(abspath $(STATIC_LIBDIR)))
+STATIC_FLAGS   := -extra-linker-flags:"$(STATIC_LDFLAGS)"
 # The license texts of libelf, zstd and the C library, as the building
 # machine has them; these are Fedora's directories. zlib's, which Fedora
 # does not keep in a file, is in packaging/static-licenses.md.
@@ -150,7 +153,7 @@ STATIC_LICENSEDIRS ?= /usr/share/licenses/elfutils-libelf /usr/share/licenses/li
 
 $(STATIC)/lacd: $(wildcard lacd/*.odin lacd/crosscheck/*.odin lacd/buildid/*.odin evidence/*.odin tpm/*.odin) $(BUILD)/lac.bpf.o $(LIBBPF_DEP)
 	@mkdir -p $(STATIC)
-	$(ODIN) build lacd -out:$@ -o:speed -vet $(ODIN_MAP) -reloc-mode:static -extra-linker-flags:"$(STATIC_LDFLAGS) -lzstd"
+	$(ODIN) build lacd -out:$@ -o:speed -vet $(ODIN_MAP) -extra-linker-flags:"$(STATIC_LDFLAGS) -lzstd"
 
 $(STATIC)/lac: $(BUILD)/lac
 	@mkdir -p $(STATIC)
