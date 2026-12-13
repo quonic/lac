@@ -38,6 +38,8 @@ extern void *bpf_rdonly_cast(const void *obj__ign, __u32 btf_id__k) __ksym;
 #define VM_EXEC    0x4
 #define VM_SHARED  0x8
 #define MAY_WRITE   0x2
+/* Their values follow from O_RDONLY, O_WRONLY and O_RDWR (see OPEN_FMODE). */
+#define FMODE_READ  0x1
 #define FMODE_WRITE 0x2
 #define TMPFS_MAGIC     0x01021994
 #define HUGETLBFS_MAGIC 0x958458f6
@@ -1500,22 +1502,25 @@ static __always_inline void confirm_bpf_access(__u32 cmd);
  *
  * Also reports a link of lac's that a process other than lacd asked for by
  * its id, once the kernel lets it have one: it asks for CAP_SYS_ADMIN
- * first. A program on this hook only runs if the capability module, which
- * always comes first, granted the capability.
+ * first, in the first user namespace, with the caller's own credentials. A
+ * program on this hook only runs if the capability module, which always
+ * comes first, granted the capability. Only that check counts: a process
+ * has every capability in a user namespace of its own, which gets it no
+ * link.
  */
 SEC("lsm/capable")
 int BPF_PROG(lac_capable, const struct cred *cred, struct user_namespace *ns,
 	     int cap, unsigned int opts, int ret)
 {
-	struct task_struct *task;
+	struct task_struct *task = bpf_get_current_task_btf();
 	struct module_actor *noted;
 	struct file *exe;
 
-	if (cap == CAP_SYS_ADMIN)
+	/* Only the first user namespace has no parent, at level 0. */
+	if (cap == CAP_SYS_ADMIN && ns->level == 0 && cred == task->cred)
 		confirm_bpf_access(BPF_LINK_GET_FD_BY_ID);
 	if (cap != CAP_SYS_MODULE)
 		return ret;
-	task = bpf_get_current_task_btf();
 	noted = bpf_task_storage_get(&module_actors, task, 0,
 				     BPF_LOCAL_STORAGE_GET_F_CREATE);
 	if (!noted)
@@ -1794,16 +1799,20 @@ static __always_inline struct file *file_of_fd(__u32 fd)
 	return file;
 }
 
-/* From include/linux/fs.h and include/uapi/linux/magic.h. */
-#define FMODE_CAN_READ  (1 << 17)
-#define FMODE_CAN_WRITE (1 << 18)
+/* From include/uapi/linux/magic.h. */
 #define BPF_FS_MAGIC    0xcafe4a11
 
 /*
- * Whether the kernel lets the calling process read (`mode` FMODE_CAN_READ),
- * change (FMODE_CAN_WRITE), or both, the map that `file` is a descriptor
- * for, as map_get_sys_perms in kernel/bpf/syscall.c decides: by how the
- * descriptor was opened, and never change a frozen map.
+ * Whether the kernel lets the calling process read (`mode` FMODE_READ),
+ * change (FMODE_WRITE), or both, the map that `file` is a descriptor for, as
+ * map_get_sys_perms in kernel/bpf/syscall.c decides: by how the descriptor
+ * was opened, and never change a frozen map.
+ *
+ * The kernel looks at FMODE_CAN_READ and FMODE_CAN_WRITE, bits whose values
+ * are not in the kernel's BTF and have moved before. A descriptor for a map
+ * has them exactly when it has FMODE_READ and FMODE_WRITE, since a map's
+ * file has read and write methods (bpf_dummy_read, bpf_dummy_write), so
+ * those are looked at instead.
  */
 static __always_inline bool map_allows(struct file *file, __u32 mode)
 {
@@ -1811,25 +1820,39 @@ static __always_inline bool map_allows(struct file *file, __u32 mode)
 	struct bpf_map *map = BPF_CORE_READ(file, private_data);
 
 	if (BPF_CORE_READ(map, frozen))
-		allowed &= ~FMODE_CAN_WRITE;
+		allowed &= ~FMODE_WRITE;
 	return (allowed & mode) == mode;
 }
 
+/* From arch/x86/include/asm/thread_info.h and arch/arm64/include/uapi/asm/ptrace.h. */
+#define TS_COMPAT 0x0002
+#define PSR_MODE32_BIT 0x10
+
 /*
- * The system call numbers of bpf(): native, and on x86 those of 32-bit and
- * x32 programs, on arm64 that of 32-bit ones.
+ * Whether the calling thread is in a bpf() system call: by the call's
+ * number in the table the thread called through. On x86 that is 321 for
+ * 64-bit and x32 programs, which x32 marks with a bit of its own, and 357
+ * for 32-bit ones, which the kernel marks with TS_COMPAT (in a 64-bit
+ * program's table 357 is nothing, and in a 32-bit one 321 is signalfd). On
+ * arm64 it is 280 for 64-bit programs and 386 for 32-bit ones, whose
+ * registers say they run in 32-bit mode (280 is waitid there).
  */
 static __always_inline bool in_bpf_call(void)
 {
-	struct pt_regs *regs = (struct pt_regs *)bpf_task_pt_regs(bpf_get_current_task_btf());
+	struct task_struct *task = bpf_get_current_task_btf();
+	struct pt_regs *regs = (struct pt_regs *)bpf_task_pt_regs(task);
 	long nr;
 
 #if defined(__TARGET_ARCH_x86)
 	nr = BPF_CORE_READ(regs, orig_ax);
-	return nr == 321 || nr == 357 || nr == (321 | 0x40000000);
+	if (task->thread_info.status & TS_COMPAT)
+		return nr == 357;
+	return nr == 321 || nr == (321 | 0x40000000);
 #elif defined(__TARGET_ARCH_arm64)
 	nr = BPF_CORE_READ(regs, syscallno);
-	return nr == 280 || nr == 386;
+	if (BPF_CORE_READ(regs, pstate) & PSR_MODE32_BIT)
+		return nr == 386;
+	return nr == 280;
 #else
 #error "no bpf() system call numbers for this architecture"
 #endif
@@ -1877,8 +1900,8 @@ static __always_inline void note_bpf_access(__u32 cmd, struct lac_own_object *ob
 /*
  * The kernel let the calling thread past the check that comes last before
  * it carries out the bpf() call `cmd`: report what lac_bpf noted for it. A
- * note is only ever for the bpf() call under way, as lac_bpf drops it at the
- * start of each.
+ * note is only ever for the bpf() call under way: lac_bpf drops it at the
+ * start of each, and lac_bpf_end at the end.
  */
 static __always_inline void confirm_bpf_access(__u32 cmd)
 {
@@ -1972,35 +1995,35 @@ int BPF_PROG(lac_bpf, int cmd, union bpf_attr *attr)
 	case BPF_MAP_LOOKUP_ELEM:
 	case BPF_MAP_GET_NEXT_KEY:
 		access = LAC_BPF_READ;
-		mode = FMODE_CAN_READ;
+		mode = FMODE_READ;
 		fd = attr->map_fd;
 		break;
 	case BPF_MAP_UPDATE_ELEM:
 	case BPF_MAP_DELETE_ELEM:
 	case BPF_MAP_FREEZE:
 		access = LAC_BPF_WRITE;
-		mode = FMODE_CAN_WRITE;
+		mode = FMODE_WRITE;
 		fd = attr->map_fd;
 		break;
 	case BPF_MAP_LOOKUP_AND_DELETE_ELEM:
 		access = LAC_BPF_WRITE;
-		mode = FMODE_CAN_READ | FMODE_CAN_WRITE;
+		mode = FMODE_READ | FMODE_WRITE;
 		fd = attr->map_fd;
 		break;
 	case BPF_MAP_LOOKUP_BATCH:
 		access = LAC_BPF_READ;
-		mode = FMODE_CAN_READ;
+		mode = FMODE_READ;
 		fd = attr->batch.map_fd;
 		break;
 	case BPF_MAP_UPDATE_BATCH:
 	case BPF_MAP_DELETE_BATCH:
 		access = LAC_BPF_WRITE;
-		mode = FMODE_CAN_WRITE;
+		mode = FMODE_WRITE;
 		fd = attr->batch.map_fd;
 		break;
 	case BPF_MAP_LOOKUP_AND_DELETE_BATCH:
 		access = LAC_BPF_WRITE;
-		mode = FMODE_CAN_READ | FMODE_CAN_WRITE;
+		mode = FMODE_READ | FMODE_WRITE;
 		fd = attr->batch.map_fd;
 		break;
 	default:
@@ -2012,6 +2035,45 @@ int BPF_PROG(lac_bpf, int cmd, union bpf_attr *attr)
 		bpf_access_event(LAC_BPF_MAP, object.id, access, 0);
 	return 0;
 }
+
+/*
+ * A bpf() call has ended. What lac_bpf noted for it was refused, since the
+ * hook that reports it did not run, and must not be taken for something the
+ * thread does after the call, such as work the kernel does for it on the
+ * way back to user space while the call's number is still in its
+ * registers. On the system call itself, so that a call the kernel refused
+ * early ends here too: one program for each table bpf() is in.
+ */
+static __always_inline void end_bpf_call(void)
+{
+	bpf_task_storage_delete(&bpf_access_pending, bpf_get_current_task_btf());
+}
+
+#if defined(__TARGET_ARCH_x86)
+/* For 64-bit and x32 programs. */
+SEC("fexit/__x64_sys_bpf")
+int BPF_PROG(lac_bpf_end, const struct pt_regs *regs, long ret)
+{
+	end_bpf_call();
+	return 0;
+}
+
+/* For 32-bit programs, which a kernel can be built without. */
+SEC("fexit/__ia32_sys_bpf")
+int BPF_PROG(lac_bpf_end_32, const struct pt_regs *regs, long ret)
+{
+	end_bpf_call();
+	return 0;
+}
+#elif defined(__TARGET_ARCH_arm64)
+/* For 64-bit and 32-bit programs alike. */
+SEC("fexit/__arm64_sys_bpf")
+int BPF_PROG(lac_bpf_end, const struct pt_regs *regs, long ret)
+{
+	end_bpf_call();
+	return 0;
+}
+#endif
 
 /*
  * The calling thread's program, noted by lac_mmap_file when the thread maps

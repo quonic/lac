@@ -74,7 +74,11 @@
  * kernel about it, bind it to a program of its own, and pin it at <path>
  * through the descriptor it inherits; it prints "reader=<pid> pin=<result>".
  * "linkget" asks for the link with that id and prints "pid=<pid>
- * result=<result>". A result is "ok" or the name of the error.
+ * result=<result>". With "userns", it first makes a user namespace of its
+ * own, where it has every capability, and afterwards uses CAP_SYS_ADMIN
+ * there, on the same thread, to set the host name of a UTS namespace of its
+ * own; it adds " hostname=<result>". A result is "ok" or the name of the
+ * error.
  *
  *   poke modlist <readers> <passes>
  *   poke mapread <map id>
@@ -82,7 +86,7 @@
  *   poke mapmmap <map id> whole|page
  *   poke getfd <pid> <fd>
  *   poke mapuse <map id> <path>
- *   poke linkget <link id>
+ *   poke linkget <link id> [userns]
  *
  * It can also stand in for a process trying to keep games from registering:
  *
@@ -100,6 +104,7 @@
 #include <linux/bpf.h>
 #include <linux/hw_breakpoint.h>
 #include <linux/perf_event.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -665,14 +670,25 @@ static int do_mapuse(unsigned int id, const char *path)
 	return !WIFEXITED(status) || WEXITSTATUS(status) != 0;
 }
 
-static int do_linkget(unsigned int id)
+static int do_linkget(unsigned int id, int userns)
 {
+	static const char name[] = "lac-userns";
 	union bpf_attr attr;
+	const char *got;
 
+	if (userns && unshare(CLONE_NEWUSER | CLONE_NEWUTS) < 0) {
+		perror("unshare");
+		return 1;
+	}
 	memset(&attr, 0, sizeof(attr));
 	attr.link_id = id;
-	printf("pid=%d result=%s\n", getpid(),
-	       result(syscall(SYS_bpf, BPF_LINK_GET_FD_BY_ID, &attr, sizeof(attr))));
+	got = result(syscall(SYS_bpf, BPF_LINK_GET_FD_BY_ID, &attr, sizeof(attr)));
+	if (!userns) {
+		printf("pid=%d result=%s\n", getpid(), got);
+		return 0;
+	}
+	printf("pid=%d result=%s", getpid(), got);
+	printf(" hostname=%s\n", result(sethostname(name, sizeof(name) - 1)));
 	return 0;
 }
 
@@ -880,7 +896,9 @@ int main(int argc, char **argv)
 	if (argc == 4 && !strcmp(argv[1], "mapuse"))
 		return do_mapuse(strtoul(argv[2], NULL, 0), argv[3]);
 	if (argc == 3 && !strcmp(argv[1], "linkget"))
-		return do_linkget(strtoul(argv[2], NULL, 0));
+		return do_linkget(strtoul(argv[2], NULL, 0), 0);
+	if (argc == 4 && !strcmp(argv[1], "linkget") && !strcmp(argv[3], "userns"))
+		return do_linkget(strtoul(argv[2], NULL, 0), 1);
 	linger = argc == 4 && !strcmp(argv[3], "linger");
 	if ((argc != 3 && !linger) || (pid = atoi(argv[2])) <= 0) {
 		fprintf(stderr, "usage: poke vmread|procmem|ptrace|perf|watch <pid> [linger]\n"
@@ -896,7 +914,7 @@ int main(int argc, char **argv)
 				"       poke mapmmap <map id> whole|page\n"
 				"       poke getfd <pid> <fd>\n"
 				"       poke mapuse <map id> <path>\n"
-				"       poke linkget <link id>\n"
+				"       poke linkget <link id> [userns]\n"
 				"       poke connect <socket>\n"
 				"       poke send <socket>\n"
 				"       poke idle <socket>\n"

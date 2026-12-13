@@ -81,7 +81,7 @@ exercise() { # exercise <as what> [<domain>]
 	fi
 	check "$as: its records are in the journal" wait_for_record '"type":"ready"'
 	check "$as: its test of its own hooks passes" \
-		wait_for_record '"type":"heartbeat","count":1,.*"hooks_checked":5,"hooks_silent":\[\],.*"links_lost":\[\],"processes_checked":true,"modules_checked":true,"mismatches":0}'
+		wait_for_record '"type":"heartbeat","count":1,.*"hooks_checked":5,"hooks_silent":\[\],.*"links_lost":\[\],"links_left_out":\[[^]]*\],"processes_checked":true,"modules_checked":true,"mismatches":0}'
 
 	# A game started through the launcher, both as installed and with
 	# nothing said about where lacd is.

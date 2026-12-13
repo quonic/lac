@@ -47,6 +47,38 @@ CANARIES :: [?]Canary {
 	{.Bpf_Prog_Load, "bpf_prog_load"},
 }
 
+// Programs on kernel functions that a kernel can be built without. Where
+// the function is missing, lacd leaves its program out, and every heartbeat
+// names it in `links_left_out` (see docs/records.md).
+Optional_Program :: struct {
+	program:  cstring,
+	function: cstring,
+	attach:   i32,
+}
+
+OPTIONAL_PROGRAMS :: [?]Optional_Program {
+	// Placing a user-space probe; a kernel without uprobes has none to report.
+	{"lac_uprobe_register", "uprobe_register", BPF_TRACE_FENTRY},
+	// Mapping one of lac's maps. Without it, such a mapping is not reported.
+	{"lac_bpf_map_mmap", "bpf_map_mmap", BPF_TRACE_FEXIT},
+	// The end of a bpf() call of a 32-bit program, on x86; a kernel that
+	// cannot run 32-bit programs has no such call.
+	{"lac_bpf_end_32", "__ia32_sys_bpf", BPF_TRACE_FEXIT},
+}
+
+// Leaves out the optional programs whose kernel function this kernel does
+// not have, and remembers which.
+leave_out_missing :: proc(d: ^Daemon, obj: ^Bpf_Object) {
+	for optional in OPTIONAL_PROGRAMS {
+		// Not every architecture has every program.
+		prog := bpf_object__find_program_by_name(obj, optional.program)
+		if prog != nil && libbpf_find_vmlinux_btf_id(optional.function, optional.attach) < 0 {
+			bpf_program__set_autoload(prog, false)
+			append(&d.left_out, optional.program)
+		}
+	}
+}
+
 PAGE_SIZE :: 4096
 
 // The id the kernel gave a loaded program, or 0.
@@ -229,6 +261,14 @@ heartbeat :: proc(d: ^Daemon) {
 	write_silent_hooks(d, &b)
 	fmt.sbprintf(&b, `,"links_checked":%d,"links_lost":`, len(d.attached))
 	write_lost_links(d, &b)
+	strings.write_string(&b, `,"links_left_out":[`)
+	for name, i in d.left_out {
+		if i > 0 {
+			strings.write_byte(&b, ',')
+		}
+		write_json_string(&b, transmute([]u8)string(name))
+	}
+	strings.write_byte(&b, ']')
 	fmt.sbprintf(
 		&b,
 		`,"processes_checked":%v,"modules_checked":%v,"mismatches":%d}}`,

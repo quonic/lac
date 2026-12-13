@@ -153,8 +153,16 @@ reported "access to lacd itself is reported" 1 "$lacd" vmread
 check "lacd's own program is reported with its hash" \
 	wait_for "\"type\":\"mapping\",\"session\":1,\"tgid\":$lacd,\"path\":\"[^\"]*/lacd\",.*\"sha256\":\"$(sha256 "$build/lacd")\""
 check "lacd prints heartbeats" wait_for '"type":"heartbeat","count":3,'
+# The kernel side has 32 hooks on x86. A kernel without what one of them
+# attaches to gets the others, and the heartbeats name the one left out.
+hooks=32
+left_out=$(grep -m 1 '"type":"heartbeat",' "$events" | sed -n 's/.*"links_left_out":\[\([^]]*\)\].*/\1/p')
+check "only hooks that a kernel can do without are left out (${left_out:-none})" \
+	eval '! echo "$left_out" | tr , "\n" | grep -qv "^\(\"lac_uprobe_register\"\|\"lac_bpf_map_mmap\"\|\"lac_bpf_end_32\"\|\)$"'
+hooks=$((hooks - $(echo "$left_out" | tr , '\n' | grep -c .)))
+check "lacd attaches every other hook" seen "\"type\":\"ready\",\"programs\":$hooks,"
 check "a heartbeat says that the hooks and the lists were checked" \
-	seen '"type":"heartbeat",.*"hooks_checked":5,"hooks_silent":\[\],"links_checked":[23][0-9],"links_lost":\[\],"processes_checked":true,"modules_checked":true,"mismatches":0}'
+	seen "\"type\":\"heartbeat\",.*\"hooks_checked\":5,\"hooks_silent\":\[\],\"links_checked\":$hooks,\"links_lost\":\[\],\"links_left_out\":\[$left_out\],\"processes_checked\":true,\"modules_checked\":true,\"mismatches\":0}"
 
 # --- Access from other processes ---
 
@@ -2137,6 +2145,17 @@ check "root is not ($allowed), and is reported" \
 	wait_for "$(bpf_access link "$link_id" 'lac_[a-z_]*' open "$(echo "$allowed" | sed -n 's/^pid=\([0-9]*\) .*/\1/p')")"
 check "the refused attempt is not reported" \
 	eval '! seen "\"kind\":\"bpf_access\",.*\"actor_tgid\":$(echo "$refused" | sed -n "s/^pid=\([0-9]*\) .*/\1/p"),"'
+# The same user in a user namespace of its own, where it has every
+# capability; the kernel asks for CAP_SYS_ADMIN in the first one, and
+# refuses. The user then uses the capability in its own namespace, on the
+# same thread, which must not be taken for the kernel letting it have the
+# link.
+inns=$(setpriv --reuid 65534 --regid 65534 --clear-groups "$build/poke" linkget "$link_id" userns)
+inns_pid=$(echo "$inns" | sed -n 's/^pid=\([0-9]*\) .*/\1/p')
+check "a user in a user namespace of its own is refused the link, and can use CAP_SYS_ADMIN there ($inns)" \
+	eval '[ "$(echo "$inns" | sed -n "s/.* result=\([^ ]*\) .*/\1/p")" = EPERM ] && [ "${inns##* hostname=}" = ok ]'
+sleep 0.3
+check "and is not reported" eval '! seen "\"kind\":\"bpf_access\",.*\"actor_tgid\":${inns_pid:-none},"'
 
 # Others reading lacd's list of modules while lacd does: four processes, on
 # a link each, through lacd's own program, which they find by asking for
@@ -2496,7 +2515,7 @@ else
 		fi
 	fi
 	check "in its domain: lacd's test of its own hooks passes" \
-		wait_for '"type":"heartbeat","count":3,.*"hooks_silent":\[\],.*"links_lost":\[\],"processes_checked":true,"modules_checked":true,"mismatches":0}' "$confined"
+		wait_for '"type":"heartbeat","count":3,.*"hooks_silent":\[\],.*"links_lost":\[\],"links_left_out":\[[^]]*\],"processes_checked":true,"modules_checked":true,"mismatches":0}' "$confined"
 	kill "$cgame" "$lacd" 2>/dev/null
 	wait "$lacd" 2>/dev/null
 

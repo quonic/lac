@@ -92,6 +92,8 @@ Daemon :: struct {
 
 	// For lacd's checks on itself; see selfcheck.odin.
 	attached:           [dynamic]Attached,
+	// Programs left out because this kernel lacks what they attach to.
+	left_out:           [dynamic]cstring,
 	counters_fd:        c.int,
 	canary_page:        rawptr,
 	heartbeat_interval: i64,
@@ -202,19 +204,7 @@ main :: proc() {
 	if obj == nil {
 		die_errno("open BPF object")
 	}
-	// Placing a user-space probe is seen in a kernel function that a kernel
-	// built without uprobes does not have. Such a kernel has no probes to
-	// report, so the program is left out there.
-	uprobe_register := find_program(obj, "lac_uprobe_register")
-	if libbpf_find_vmlinux_btf_id("uprobe_register", BPF_TRACE_FENTRY) < 0 {
-		bpf_program__set_autoload(uprobe_register, false)
-	}
-	// Mapping one of lac's maps is seen where the kernel maps it, a function
-	// of its own that a kernel could do without. Where there is none, such
-	// a mapping is not reported (see docs/known-limits.md).
-	if libbpf_find_vmlinux_btf_id("bpf_map_mmap", BPF_TRACE_FEXIT) < 0 {
-		bpf_program__set_autoload(find_program(obj, "lac_bpf_map_mmap"), false)
-	}
+	leave_out_missing(&d, obj)
 	if rc := bpf_object__load(obj); rc < 0 {
 		die_code("load BPF object", rc)
 	}
@@ -261,8 +251,11 @@ main :: proc() {
 	// The links stay open until the process exits; the kernel detaches then.
 	// The iterators are attached per use. The hooks that see lac's own
 	// objects being used go first, for the reason above.
-	for name in ([]cstring{"lac_bpf_map", "lac_bpf_prog", "lac_bpf", "lac_capable", "lac_inode_create", "lac_mmap_file", "lac_bpf_map_mmap"}) {
-		attach_program(&d, find_program(obj, name))
+	for name in ([]cstring{"lac_bpf_map", "lac_bpf_prog", "lac_bpf", "lac_bpf_end", "lac_bpf_end_32", "lac_capable", "lac_inode_create", "lac_mmap_file", "lac_bpf_map_mmap"}) {
+		// lac_bpf_end_32 is only on x86.
+		if prog := bpf_object__find_program_by_name(obj, name); prog != nil {
+			attach_program(&d, prog)
+		}
 	}
 	for prog := bpf_object__next_program(obj, nil); prog != nil; prog = bpf_object__next_program(obj, prog) {
 		if prog == d.vma_iterator || prog == d.task_iterator || prog == d.prog_iterator || prog == d.module_iterator ||

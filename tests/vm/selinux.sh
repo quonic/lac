@@ -71,7 +71,7 @@ check "its socket has the module's label" \
 	[ "$(stat -c %C /run/lac/lacd.sock)" = system_u:object_r:lacd_var_run_t:s0 ]
 check "its records are in the journal" wait_for_record '"type":"ready"'
 check "its test of its own hooks passes" \
-	wait_for_record '"type":"heartbeat","count":1,.*"hooks_checked":5,"hooks_silent":\[\],.*"links_lost":\[\],"processes_checked":true,"modules_checked":true,"mismatches":0}'
+	wait_for_record '"type":"heartbeat","count":1,.*"hooks_checked":5,"hooks_silent":\[\],.*"links_lost":\[\],"links_left_out":\[[^]]*\],"processes_checked":true,"modules_checked":true,"mismatches":0}'
 
 # A game started by root, here in cloud-init's domain, which is unconfined.
 nonce=$(new_nonce)

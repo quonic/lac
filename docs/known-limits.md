@@ -104,8 +104,17 @@
   lacd that gets a descriptor for one of LAC's maps, programs or links, or
   uses one, is reported as a `bpf_access` event, by a kernel side that has
   not been changed yet (see [records](records.md)). Not seen:
-  - Anything done in the moment between lacd loading the kernel side and
-    attaching the hooks that see it, a few milliseconds at startup.
+  - A descriptor taken while lacd starts, before the hooks that see it are
+    attached. LAC's maps can be asked for by their ids from the start of
+    the load, and each program from when the kernel has checked it; lacd
+    attaches those hooks only once the kernel has checked every program.
+    In the tests, in a virtual machine, that took 0.12 seconds on Linux 7.3
+    and 0.33 seconds on 6.12; it is longer on a slower or busier machine.
+    Each link can be asked for from when it is made, and lacd lists it as
+    LAC's once it is attached, tens of microseconds later in the tests. A
+    descriptor taken then gets no `open` record. What the process later
+    does with it through bpf() is reported as for any descriptor; what it
+    does through an eBPF program of its own is not (below).
   - A link taken from where it was pinned in a BPF filesystem. Pinning it
     needs a descriptor for it, and is reported.
   - Using one of LAC's programs or links through a descriptor other than by
@@ -114,10 +123,15 @@
   - Which of LAC's maps an eBPF program uses: loading the program is
     reported (`bpf_prog`), but not that a map's descriptor was given to it,
     and not an iterator made over a map's entries.
+  - One of LAC's maps put into another map as a value (a map of maps), from
+    where an eBPF program can use it. Putting it there changes the other
+    map, not LAC's, and needs a descriptor for LAC's map.
   - Mapping one of LAC's maps into memory, on a kernel without the function
-    `bpf_map_mmap`, where lacd leaves that hook out. Of LAC's maps only the
-    ring buffer `events` can be mapped. What a process does with a mapping
-    it has is not seen either, only that it was made.
+    `bpf_map_mmap`, where lacd leaves that hook out and every heartbeat
+    names it in `links_left_out`. Of LAC's maps only the ring buffer
+    `events` can be mapped. What a process does with a mapping it has is
+    not seen either, only that it was made, and a process that got the
+    mapping from its parent, by `fork`, is not reported; the parent was.
   - A read or change of a map by a thread that puts a descriptor for it in
     place of another, with `dup2` from a second thread, between the kernel
     side looking at the descriptor and the kernel's own look; done the
