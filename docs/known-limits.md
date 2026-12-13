@@ -98,6 +98,58 @@
   Heartbeats are in every report; `lac-verify --state` notices them stop
   (`--require heartbeat`), and a receiver that keeps no state has to look
   itself.
+- Root can change the kernel side's maps and programs, and with them what it
+  reports: put its own process in `lac_config` as lacd's, for one, so that
+  what it does passes for lacd's and is not reported. A process other than
+  lacd that gets a descriptor for one of LAC's maps, programs or links, or
+  uses one, is reported as a `bpf_access` event, by a kernel side that has
+  not been changed yet (see [records](records.md)). Not seen:
+  - A descriptor taken while lacd starts, before the hooks that see it are
+    attached. LAC's maps can be asked for by their ids from the start of
+    the load, and each program from when the kernel has checked it; lacd
+    attaches those hooks only once the kernel has checked every program.
+    In the tests, in a virtual machine, that took 0.12 seconds on Linux 7.3
+    and 0.33 seconds on 6.12; it is longer on a slower or busier machine.
+    Each link can be asked for from when it is made, and lacd lists it as
+    LAC's once it is attached, tens of microseconds later in the tests. A
+    descriptor taken then gets no `open` record. What the process later
+    does with it through bpf() is reported as for any descriptor; what it
+    does through an eBPF program of its own is not (below).
+  - A link taken from where it was pinned in a BPF filesystem. Pinning it
+    needs a descriptor for it, and is reported.
+  - Using one of LAC's programs or links through a descriptor other than by
+    pinning it or asking the kernel about it: running it, attaching it
+    elsewhere, making an iterator from it, updating or detaching a link.
+  - Which of LAC's maps an eBPF program uses: loading the program is
+    reported (`bpf_prog`), but not that a map's descriptor was given to it,
+    and not an iterator made over a map's entries.
+  - One of LAC's maps put into another map as a value (a map of maps), from
+    where an eBPF program can use it. Putting it there changes the other
+    map, not LAC's, and needs a descriptor for LAC's map.
+  - Mapping one of LAC's maps into memory, on a kernel without the function
+    `bpf_map_mmap`, where lacd leaves that hook out and every heartbeat
+    names it in `links_left_out`. Of LAC's maps only the ring buffer
+    `events` can be mapped. What a process does with a mapping it has is
+    not seen either, only that it was made, and a process that got the
+    mapping from its parent, by `fork`, is not reported; the parent was.
+  - A read or change of a map by a thread that puts a descriptor for it in
+    place of another, with `dup2` from a second thread, between the kernel
+    side looking at the descriptor and the kernel's own look; done the
+    other way round, the record names a map of LAC's that was not the one
+    used. Either way the thread needs a descriptor for the map already,
+    which some process got in one of the ways reported.
+
+  A descriptor taken from lacd itself, with `pidfd_getfd` or `ptrace`, is
+  reported as an attach-level `access_check` on lacd (session 1), from the
+  time lacd has registered itself, shortly after it starts; what the taker
+  then does with it is reported as above. The checks lacd runs on itself
+  notice a hook that no longer fires or is no longer attached, not an entry
+  of a map that was changed. Root can also change the kernel side's memory
+  without a descriptor, from a module or an eBPF program of its own; loading
+  one is reported (`module_load`, `bpf_prog`), what it does is not. So
+  lacd's records alone cannot rule out a root that tampered with the kernel
+  side; whether root on the machine could have is for the receiver to judge
+  from the boot state an attestation shows and from the lockdown mode.
 - The lists are compared at each heartbeat, and again a second after one
   finds something new. A disagreement is reported up to one interval and a
   second after it starts, 11 seconds by default, and one that lasts less

@@ -51,6 +51,7 @@ enum lac_event_kind {
 	LAC_EVENT_MAPPED_FILE_WRITE = 10,
 	LAC_EVENT_CONNECT_OUT = 11,
 	LAC_EVENT_UPROBE = 12,
+	LAC_EVENT_BPF_ACCESS = 13,
 };
 
 /* Starts every record in the ring buffer. */
@@ -328,6 +329,57 @@ struct lac_module_free_event {
 	char name[LAC_MODULE_NAME_LEN];
 };
 
+/* The kinds of eBPF object lac has. */
+enum lac_bpf_object {
+	LAC_BPF_MAP = 1,
+	LAC_BPF_PROG = 2,
+	LAC_BPF_LINK = 3,
+};
+
+/*
+ * One of lac's own eBPF objects, as lacd lists them in the `own_objects`
+ * map once it has loaded them. The kernel numbers each kind on its own.
+ */
+struct lac_own_object {
+	__u32 kind;
+	__u32 id;
+};
+
+enum lac_bpf_access {
+	/* Got a descriptor for it: by its id, or from where it was pinned. */
+	LAC_BPF_OPEN = 1,
+	/* Looked up a map's entries, or the keys it has. */
+	LAC_BPF_READ = 2,
+	/* Changed, deleted or froze a map's entries. */
+	LAC_BPF_WRITE = 3,
+	/* Mapped a map into its memory. */
+	LAC_BPF_MMAP = 4,
+	/* Pinned it in a BPF filesystem. */
+	LAC_BPF_PIN = 5,
+	/* Asked the kernel about it: its type, name, ids and so on. */
+	LAC_BPF_INFO = 6,
+	/* Bound a map to a program of its own. */
+	LAC_BPF_BIND = 7,
+};
+
+/*
+ * A process other than lacd got a descriptor for one of lac's own maps,
+ * programs or links, or used one, once the kernel let it. Sent once per
+ * process, object, access and writability. Followed by the actor's path.
+ */
+struct lac_bpf_access_event {
+	struct lac_event_header header;
+	struct lac_actor actor;
+	__u32 object;
+	__u32 id;
+	__u32 access;
+	/*
+	 * For LAC_BPF_OPEN of a map: 1 if the descriptor lets it be changed.
+	 * For LAC_BPF_MMAP: 1 if the memory is writable.
+	 */
+	__u32 writable;
+};
+
 /* How many sessions a file mapped executable remembers. */
 #define LAC_FILE_SESSIONS 8
 
@@ -450,6 +502,8 @@ _Static_assert(sizeof(struct lac_connect_out_event) == 208, "lac_connect_out_eve
 _Static_assert(sizeof(struct lac_uprobe_event) == 136, "lac_uprobe_event layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_module_free_event) == 160, "lac_module_free_event layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_file_write_event) == 216, "lac_file_write_event layout changed; update lacd/kernel.odin");
+_Static_assert(sizeof(struct lac_own_object) == 8, "lac_own_object layout changed; update lacd/kernel.odin");
+_Static_assert(sizeof(struct lac_bpf_access_event) == 120, "lac_bpf_access_event layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_task_record) == 24, "lac_task_record layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_open_perf_record) == 112, "lac_open_perf_record layout changed; update lacd/kernel.odin");
 _Static_assert(sizeof(struct lac_prog_record) == 40, "lac_prog_record layout changed; update lacd/kernel.odin");

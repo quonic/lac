@@ -3,11 +3,12 @@ package main
 
 // An actor is a process that did something lac reports: asked for
 // attach-level access to a game, aimed a performance event at one, loaded a
-// module or an eBPF program, or opened a way into kernel memory. The first
-// time one is seen, lacd reports which program it is running, that program's
-// hash, and the same for the processes that started it. The kernel side
-// supplies who the actor was and which file its program was, with that
-// file's path; the rest is read from /proc, which any user could do.
+// module or an eBPF program, opened a way into kernel memory, or asked for
+// one of lac's own eBPF objects. The first time one is seen, lacd reports
+// which program it is running, that program's hash, and the same for the
+// processes that started it. The kernel side supplies who the actor was and
+// which file its program was, with that file's path; the rest is read from
+// /proc, which any user could do.
 //
 // The record goes where the event it follows goes: to the session the actor
 // reached into, or to every session for an event about the machine. One
