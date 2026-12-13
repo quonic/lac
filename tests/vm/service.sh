@@ -52,6 +52,10 @@ check() { # check <description> <command...>
 	shift
 	if "$@"; then ok "$description"; else not_ok "$description"; fi
 }
+# The installed lac-verify, called through $lac_verify from here on; see
+# schema.sh.
+. "$here/schema.sh"
+schema_init "$lac_verify"
 sha256() { sha256sum "$1" | cut -d' ' -f1; }
 new_nonce() { head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
 verdict() { sed -n "1s/.*\"$1\":\"\{0,1\}\([^,\"}]*\).*/\1/p" "$work/verdict"; }
@@ -257,6 +261,27 @@ else
 	systemctl daemon-reload
 	exercise "in its SELinux domain" lacd_t
 fi
+
+# --- What was printed, against the schemas ---
+
+# Everything lacd printed since the guest booted, in each of the runs above.
+# Its standard error goes to the same stream of the journal as its standard
+# output (StandardError=inherit), so the two are told apart by what lacd
+# writes: a message on standard error starts with "lacd: ", or "libbpf: "
+# for one from libbpf, and a record with "{". Those messages are left out of
+# the check, and shown; any other line stays in it, and fails it.
+journalctl -b -o cat --no-pager _EXE=/usr/bin/lacd _TRANSPORT=stdout >"$work/lacd.journal"
+grep -v -e '^lacd: ' -e '^libbpf: ' "$work/lacd.journal" >"$work/lacd.jsonl"
+grep -e '^lacd: ' -e '^libbpf: ' "$work/lacd.journal" | sed 's/^/# standard error: /'
+# The least of each kind of output there must be, well below what a run
+# makes; the TPM's only where the guest has one.
+schema_least=([records]=200 [report]=2 [report-records]=100 [nonce]=0 [state]=0)
+if [ -e /dev/tpmrm0 ]; then
+	schema_least+=([attest]=2 [challenge]=1 [activation]=1)
+else
+	schema_least+=([attest]=0 [challenge]=0 [activation]=0)
+fi
+schema_check "$work/lacd.jsonl"
 
 # --- Removing the packages ---
 

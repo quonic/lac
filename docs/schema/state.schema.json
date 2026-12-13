@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$comment": "SPDX-License-Identifier: AGPL-3.0-or-later",
+  "title": "The file lac-verify --state keeps",
+  "description": "What lac-verify remembers about one game's lacd between calls (evidence/state.odin). Only lac-verify writes it; a file of another version is refused, and a new one is needed after an update. An empty string or 0 is a value not known yet. See docs/verifying.md.",
+  "type": "object",
+  "properties": {
+    "version": {"description": "STATE_VERSION in evidence/state.odin.", "const": 2},
+    "key": {"$ref": "#/$defs/hex_or_empty"},
+    "session": {"$ref": "#/$defs/uint"},
+    "last": {"$ref": "#/$defs/uint"},
+    "chain": {"$ref": "#/$defs/hex_or_empty"},
+    "checkpoint_last": {"$ref": "#/$defs/uint"},
+    "checkpoint_chain": {"$ref": "#/$defs/hex_or_empty"},
+    "iommu": {"enum": ["", "met", "unmet"]},
+    "heartbeat": {
+      "type": "object",
+      "properties": {
+        "count": {"$ref": "#/$defs/uint"},
+        "uptime_ns": {"type": "integer"},
+        "interval_s": {"type": "integer"},
+        "dropped": {"type": "integer"}
+      },
+      "required": ["count", "uptime_ns", "interval_s", "dropped"]
+    },
+    "ak": {"$ref": "#/$defs/hex_or_empty"},
+    "reset_count": {"$ref": "#/$defs/uint"},
+    "restart_count": {"$ref": "#/$defs/uint"},
+    "ek_certificate": {"type": "string", "pattern": "^(x509:[0-9a-f]{64})?$"},
+    "ek_verified": {"type": "boolean"},
+    "ek_public": {"$ref": "#/$defs/hex_or_empty"},
+    "ek_id": {"type": "string", "pattern": "^(spki:[0-9a-f]{64})?$"},
+    "activated": {"$ref": "#/$defs/hex_or_empty"},
+    "activated_ek": {"$ref": "#/$defs/hex_or_empty"},
+    "nonces": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "nonce": {"type": "string"},
+          "issued": {"type": "integer"},
+          "used": {"type": "boolean"}
+        },
+        "required": ["nonce", "issued", "used"]
+      }
+    },
+    "challenges": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "answer": {"$ref": "#/$defs/hex_or_empty"},
+          "ak": {"$ref": "#/$defs/hex_or_empty"},
+          "ek": {"$ref": "#/$defs/hex_or_empty"},
+          "issued": {"type": "integer"}
+        },
+        "required": ["answer", "ak", "ek", "issued"]
+      }
+    }
+  },
+  "required": [
+    "version", "key", "session", "last", "chain", "checkpoint_last", "checkpoint_chain", "iommu", "heartbeat",
+    "ak", "reset_count", "restart_count", "ek_certificate", "ek_verified", "ek_public", "ek_id",
+    "activated", "activated_ek", "nonces", "challenges"
+  ],
+  "$defs": {
+    "uint": {"type": "integer", "minimum": 0},
+    "hex_or_empty": {"type": "string", "pattern": "^[0-9a-f]*$"}
+  }
+}

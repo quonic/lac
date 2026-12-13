@@ -10,12 +10,12 @@ IOMMU_ON :: `{"units":["dmar0"],"groups":{"DMA-FQ":10,"blocked":1},"passthrough"
 
 @(private = "file")
 platform :: proc(iommu: string) -> string {
-	return fmt.tprintf(`{{"type":"platform","secure_boot":true,"iommu":%s,"db":[]}}`, iommu)
+	return fmt.tprintf(`{{"version":1,"type":"platform","secure_boot":true,"iommu":%s,"db":[]}}`, iommu)
 }
 
 @(private = "file")
 kernel_state :: proc(iommu: string) -> string {
-	return fmt.tprintf(`{{"type":"kernel_state","tainted":0,"lockdown":"none","iommu":%s}}`, iommu)
+	return fmt.tprintf(`{{"version":1,"type":"kernel_state","tainted":0,"lockdown":"none","iommu":%s}}`, iommu)
 }
 
 // A valid report holding `records`, numbered from `first`, having lost
@@ -32,7 +32,7 @@ unmet :: proc(report: Report) -> Requirements {
 
 @(test)
 a_translating_iommu_meets_the_requirement :: proc(t: ^testing.T) {
-	testing.expect_value(t, unmet(report_of(1, 0, platform(IOMMU_ON), `{"type":"key"}`)), Requirements{})
+	testing.expect_value(t, unmet(report_of(1, 0, platform(IOMMU_ON), `{"version":1,"type":"key"}`)), Requirements{})
 	// Nothing is asked, nothing is unmet.
 	testing.expect_value(t, unmet_requirements(report_of(1, 0, platform("null")), {}), Requirements{})
 }
@@ -58,10 +58,10 @@ no_iommu_or_passthrough_does_not :: proc(t: ^testing.T) {
 @(test)
 a_report_from_the_start_must_say :: proc(t: ^testing.T) {
 	// From an older lacd, or with the platform record lost.
-	testing.expect_value(t, unmet(report_of(1, 0, `{"type":"platform","secure_boot":true}`)), Requirements{.Iommu})
-	testing.expect_value(t, unmet(report_of(3, 2, `{"type":"heartbeat"}`)), Requirements{.Iommu})
+	testing.expect_value(t, unmet(report_of(1, 0, `{"version":1,"type":"platform","secure_boot":true}`)), Requirements{.Iommu})
+	testing.expect_value(t, unmet(report_of(3, 2, `{"version":1,"type":"heartbeat"}`)), Requirements{.Iommu})
 	// A later report need not repeat what an earlier one said.
-	testing.expect_value(t, unmet(report_of(5, 0, `{"type":"heartbeat"}`)), Requirements{})
+	testing.expect_value(t, unmet(report_of(5, 0, `{"version":1,"type":"heartbeat"}`)), Requirements{})
 }
 
 @(test)
@@ -75,12 +75,12 @@ a_change_while_running_is_caught :: proc(t: ^testing.T) {
 		Requirements{.Iommu},
 	)
 	// Other records cannot meet or break it.
-	testing.expect_value(t, unmet(report_of(5, 0, `{"type":"test","iommu":null}`)), Requirements{})
+	testing.expect_value(t, unmet(report_of(5, 0, `{"version":1,"type":"test","iommu":null}`)), Requirements{})
 }
 
 @(private = "file")
 heartbeat :: proc(dropped: string) -> string {
-	return fmt.tprintf(`{{"type":"heartbeat","count":4,"uptime_ns":4000000000,"interval_s":1,"last_seq":12,"dropped":%s}}`, dropped)
+	return fmt.tprintf(`{{"version":1,"type":"heartbeat","count":4,"uptime_ns":4000000000,"interval_s":1,"last_seq":12,"dropped":%s}}`, dropped)
 }
 
 // Without a state, any drop a heartbeat in the report counts since lacd
@@ -95,9 +95,9 @@ a_heartbeat_that_counts_a_drop_does_not_meet_no_drops :: proc(t: ^testing.T) {
 	testing.expect_value(t, no_drops(report_of(5, 0, heartbeat("2"), heartbeat("2"))), Requirements{.No_Drops})
 	// lacd could not read the count.
 	testing.expect_value(t, no_drops(report_of(5, 0, heartbeat("null"))), Requirements{.No_Drops})
-	testing.expect_value(t, no_drops(report_of(5, 0, `{"type":"heartbeat","count":4}`)), Requirements{.No_Drops})
+	testing.expect_value(t, no_drops(report_of(5, 0, `{"version":1,"type":"heartbeat","count":4}`)), Requirements{.No_Drops})
 	// Nothing to go by, and other records cannot break it.
-	testing.expect_value(t, no_drops(report_of(5, 0, `{"type":"test","dropped":7}`)), Requirements{})
+	testing.expect_value(t, no_drops(report_of(5, 0, `{"version":1,"type":"test","dropped":7}`)), Requirements{})
 	testing.expect_value(t, no_drops(report_of(1, 0, platform(IOMMU_ON))), Requirements{})
 	// Asked together, each is judged on its own.
 	testing.expect_value(

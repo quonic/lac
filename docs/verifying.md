@@ -10,6 +10,22 @@ names one ([keeping state](#keeping-state)); otherwise that is up to the
 receiver. It checks signatures and that everything matches; it does not
 judge. What counts as cheating is the receiver's decision.
 
+What it prints is described in JSON Schema (draft 2020-12) in
+[schema/](schema/): `verdict-report.schema.json`, `verdict-attest.schema.json`,
+`verdict-challenge.schema.json`, `verdict-activation.schema.json`,
+`verdict-nonce.schema.json` and `verdict-ek-url.schema.json` for what each
+command prints, `state.schema.json` for the state file, and
+[record.schema.json](schema/record.schema.json) for the records a valid
+report's verdict is followed by. This page says what they mean. The VM tests
+check everything lac-verify prints in them against the schemas, and nothing
+checks this page, so where the two disagree about which fields there are or
+what values they take, the schemas are right. Verdicts have no version: the
+schemas describe the lac-verify built from the same source, which the
+receiver runs itself. The state file has one (`"version"`), and lac-verify
+refuses a file of another (see [keeping state](#keeping-state)). As for
+records, the schemas leave verdicts open to fields they do not list, so that
+a receiver accepts what a later lac-verify adds.
+
 ## Reports
 
 lacd keeps a log for each session: the records about that session, and the
@@ -74,6 +90,22 @@ continue the earlier one. It asks again while `last` is below `latest`.
   now, so the two are updated together. A version 2 statement without
   `uptime_ns`, or with one that is not above 0, is invalid with
   `malformed`.
+- Every record must carry a [record version](records.md#the-format-and-its-version)
+  that this lac-verify knows; today that is only 1. A reply that holds a
+  record of any other version, a record without `version` or with one
+  that is not an integer, or a line that is not a JSON object, is invalid
+  as a whole, even though its signature is good: lac-verify cannot tell
+  what such a record means, and does not pass on the others without it.
+  The problem names the record by its number in the log (as `first` and
+  `last` count) and, if it has one, its `type`:
+  `record 12 (heartbeat) has version 2, which this lac-verify does not
+  know`, `record 12 (heartbeat) has a version this lac-verify does not
+  know` (for a number too large to state), `record 12 (heartbeat) has no
+  version`, `record 12 (heartbeat) has a version that is not an integer`,
+  or `record 12 is not a JSON object`. With `--state` the state is left as
+  it was. So a receiver upgrades lac-verify before its players run a lacd
+  with a newer record version; that is why the version changes only when
+  a change would make an older receiver misread a record.
 
 A valid report says the records are what the holder of that key recorded,
 complete and in order. It does not say who holds the key.
@@ -608,9 +640,10 @@ lac-verify ek-url --ek <ek public>
 {"amd":"https://ftpm.amd.com/pki/aia/a9f1…","intel":"https://ekop.intel.com/ekcertservice/aowZ…%3D"}
 ```
 
-with `public` from the verdict's `ek`. The attestation does not say who made
-the TPM; the other maker's address finds nothing, so the receiver tries
-both. What comes back, DER, PEM or Intel's JSON, is passed with `--ek-cert`
+with `public` from the verdict's `ek`; one that cannot be read gives
+`{"valid":false,"problem":"malformed endorsement key"}` and exit status 1.
+The attestation does not say who made the TPM; the other maker's address
+finds nothing, so the receiver tries both. What comes back, DER, PEM or Intel's JSON, is passed with `--ek-cert`
 as it is. If the certificate's issuer is not among the roots and
 intermediates lac-verify has, the certificate says where to fetch it:
 
@@ -679,8 +712,19 @@ the challenge's, the activation is not valid:
 {"valid":false,"problem":"answer is not for this ak and endorsement key"}
 ```
 
-and it exits 1. `--ak` and `--ek` go together. Without them, lac-verify
-checks only that the reply holds the answer and prints `{"valid":true}`;
+and it exits 1, as it does with `"problem":"secret does not match"` for a
+reply without the answer, `"malformed"` for one that is not an activation,
+and `"malformed ak"` or `"malformed endorsement key"` for an `--ak` or `--ek`
+it cannot read; `challenge` answers those two the same way. `challenge`
+also refuses, with exit status 1, an EK of a kind lacd does not make (`not
+an endorsement key lac makes`: not one of the TCG's L-1, L-2 and H-3
+templates, or with a cipher other than AES in CFB mode), and says `no
+randomness` if it could not make the key it encrypts an ECC EK's challenge
+with. `secret of the wrong size` is for an answer that does not fit the
+EK's name hash, which cannot happen with the answers lac-verify makes and
+the EKs it takes; it is listed for completeness. `--ak` and
+`--ek` go together. Without them, lac-verify checks only that the reply
+holds the answer and prints `{"valid":true}`;
 which keys that was for is then the receiver's to keep with the answer and
 compare. An answer from a lac-verify older than this one is not made from
 the keys, and with `--ak` and `--ek` is never valid. With
@@ -812,7 +856,8 @@ With a state:
   is unmet only in a reply whose heartbeats count more, or one whose
   heartbeat could not read the count; see [dropped events](#dropped-events).
 - `attest --state` takes the report key from the state, so a report must have
-  been checked first, and the TPM key from the first attestation. The verdict
+  been checked first (otherwise the attestation is invalid with `no report
+  checked yet`), and the TPM key from the first attestation. The verdict
   adds `"activated"`: whether a challenge made with this state, for this TPM
   key and this attestation's EK (`ek.public`), was answered. An attestation
   with the same TPM key and another EK is `"activated":false`, and needs a
@@ -837,9 +882,12 @@ With a state:
 - `challenge --state` makes the challenge for the state's TPM key and the EK
   checked last, keeps the answer in the file, with that key and EK, and
   prints only
-  `{"challenge":"…"}`. `activation --state < reply` checks lacd's reply
-  against the challenges outstanding (the 8 newest, for 10 minutes) and
-  prints `{"valid":true,"ak":"04c4…"}`. An answer counts once, and for the
+  `{"challenge":"…"}`. Before an attestation with an EK has been checked
+  with the state, it prints `{"valid":false,"problem":"no attestation with
+  an endorsement key checked yet"}` and exits 1. `activation --state <
+  reply` checks lacd's reply against the challenges outstanding (the 8
+  newest, for 10 minutes) and prints `{"valid":true,"ak":"04c4…"}`; with
+  none outstanding, it is invalid with `no challenge outstanding`. An answer counts once, and for the
   TPM key and EK its challenge was made for.
 
 ## The event log

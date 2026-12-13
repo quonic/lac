@@ -1,0 +1,106 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$comment": "SPDX-License-Identifier: AGPL-3.0-or-later",
+  "title": "The verdict of lac-verify report",
+  "description": "The first line lac-verify report prints. The records of a valid report follow it, one per line, as record.schema.json describes them. See docs/verifying.md.",
+  "type": "object",
+  "required": ["valid"],
+  "oneOf": [
+    {
+      "properties": {
+        "valid": {"const": true},
+        "session": {"$ref": "#/$defs/uint"},
+        "first": {"$ref": "#/$defs/uint"},
+        "last": {"$ref": "#/$defs/uint"},
+        "latest": {"$ref": "#/$defs/uint"},
+        "lost": {"$ref": "#/$defs/uint"},
+        "continuous": {"type": "boolean"},
+        "checkpoint": {"type": "boolean"},
+        "key": {"$ref": "#/$defs/key"},
+        "chain": {"$ref": "#/$defs/sha256"},
+        "uptime_ns": {"$ref": "#/$defs/uint"},
+        "restarted": {
+          "description": "With --state: the reply is from a new run of lacd.",
+          "type": "object",
+          "properties": {"previous_key": {"$ref": "#/$defs/key"}, "key": {"$ref": "#/$defs/key"}},
+          "required": ["previous_key", "key"]
+        },
+        "new_session": {
+          "description": "With --state: the reply is from a new session of the same run of lacd.",
+          "type": "object",
+          "properties": {"previous_session": {"$ref": "#/$defs/uint"}, "session": {"$ref": "#/$defs/uint"}},
+          "required": ["previous_session", "session"]
+        },
+        "heartbeat": {
+          "description": "With --state: what the heartbeats seen so far show.",
+          "type": "object",
+          "properties": {
+            "count": {"$ref": "#/$defs/uint_or_null"},
+            "interval_s": {"$ref": "#/$defs/uint_or_null"},
+            "gap": {"$ref": "#/$defs/uint"},
+            "longest_ms": {"$ref": "#/$defs/uint_or_null"},
+            "seconds_since": {"$ref": "#/$defs/uint_or_null"},
+            "dropped": {"$ref": "#/$defs/uint_or_null"}
+          },
+          "required": ["count", "interval_s", "gap", "longest_ms", "seconds_since", "dropped"]
+        },
+        "unmet": {
+          "description": "With --require: the requirements this reply shows unmet.",
+          "type": "array",
+          "items": {"enum": ["iommu", "heartbeat", "no-drops"]}
+        }
+      },
+      "required": ["valid", "session", "first", "last", "latest", "lost", "continuous", "checkpoint", "key", "chain", "uptime_ns"]
+    },
+    {
+      "properties": {
+        "valid": {"const": false},
+        "problem": {
+          "anyOf": [
+            {
+              "enum": [
+                "truncated",
+                "malformed",
+                "unsupported version",
+                "bad signature",
+                "signed by a different key",
+                "not an answer to this nonce",
+                "not an answer to this request",
+                "record numbers do not add up",
+                "chain does not start where this log starts",
+                "chain does not continue the last report",
+                "records do not match the signed chain",
+                "records do not match the attested checkpoint",
+                "nonce not issued",
+                "nonce expired",
+                "nonce already used",
+                "lacd restarted, ask from 0",
+                "new session, ask from 0"
+              ]
+            },
+            {
+              "description": "A record this lac-verify cannot read, named by its number in the log and its type: one of a version it does not know, without a version, or not a JSON object.",
+              "type": "string",
+              "pattern": "^record [0-9]+( \\([a-z_]+\\))? (has version -?[0-9]+, which this lac-verify does not know|has a version this lac-verify does not know|has no version|has a version that is not an integer|is not a JSON object)$"
+            }
+          ]
+        },
+        "previous_key": {
+          "description": "With --state, for lacd restarted or a new session: the key followed before.",
+          "$ref": "#/$defs/key"
+        },
+        "key": {
+          "description": "With --state, for lacd restarted or a new session: the key of the reply.",
+          "$ref": "#/$defs/key"
+        }
+      },
+      "required": ["valid", "problem"]
+    }
+  ],
+  "$defs": {
+    "uint": {"type": "integer", "minimum": 0},
+    "uint_or_null": {"oneOf": [{"type": "integer", "minimum": 0}, {"type": "null"}]},
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "key": {"description": "An Ed25519 key, in hex.", "type": "string", "pattern": "^[0-9a-f]{64}$"}
+  }
+}

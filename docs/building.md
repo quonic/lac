@@ -51,7 +51,7 @@ make
 ```
 
 `make` also runs the unit tests of `lacd/crosscheck`, `lacd/buildid`,
-`evidence` and `ekroots`, which need no VM.
+`evidence`, `ekroots` and `tools/schema`, which need no VM.
 
 `make` builds everything: what is installed, `lac-hwcheck`, the stand-ins the
 VM tests run, and the unit tests. The parts have targets of their own:
@@ -60,7 +60,7 @@ VM tests run, and the unit tests. The parts have targets of their own:
 |---|---|
 | `make build` | What `make install` installs, and nothing else |
 | `make check` | The unit tests, and the check that the eBPF object cannot touch user memory |
-| `make fixtures` | The stand-in games and cheat of the VM tests |
+| `make fixtures` | The stand-in games and cheat of the VM tests, and `build/schema-check`, which checks what they print |
 | `make dist` | A source tarball, `build/lac-<VERSION>.tar.gz` (see below) |
 | `make dist-bin` | A tarball of static programs, `build/lac-<VERSION>-<arch>.tar.gz` (see below) |
 
@@ -199,6 +199,19 @@ or `fail`; the full log is kept in `build/vm-test.log`.
 
 In these tests lacd runs with the capabilities its systemd unit leaves it,
 which the script reads from the unit.
+At the end, every record each lacd printed, every verdict lac-verify
+printed, with the records of the valid reports, and every state file it
+wrote are checked against the schemas in [docs/schema](schema/), and a
+record, verdict or field they do not describe fails the test. The check is
+`build/schema-check`, which does the part of JSON Schema those schemas use
+(`tools/schema`), so the tests need no validator from elsewhere. It refuses
+fields a schema leaves open, and values not among those `x-strict-enum`
+lists (`--strict`), so that the schemas keep up with what lacd and
+lac-verify print. Each kind of output must also be there, in at least a
+number of lines the test sets, so that a check of nothing does not pass.
+`make vm-test-service` checks the same, with lacd's records from the
+journal: the lines lacd wrote to its standard output, not those it wrote
+to its standard error.
 The guest's kernel is booted with `ima_policy=tcb`, so that IMA measures
 files and its log can be tested.
 

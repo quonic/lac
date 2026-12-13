@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$comment": "SPDX-License-Identifier: AGPL-3.0-or-later",
+  "title": "What lac-verify challenge prints",
+  "description": "A challenge for the game to have lacd answer and, without --state, the answer to keep; or why none could be made. See docs/verifying.md.",
+  "type": "object",
+  "anyOf": [
+    {
+      "properties": {
+        "challenge": {"$ref": "#/$defs/hex"},
+        "answer": {"description": "Left out with --state, which keeps it.", "$ref": "#/$defs/hex"}
+      },
+      "required": ["challenge"]
+    },
+    {
+      "properties": {
+        "valid": {"const": false},
+        "problem": {
+          "enum": [
+            "malformed ak",
+            "malformed endorsement key",
+            "not an endorsement key lac makes",
+            "secret of the wrong size",
+            "no randomness",
+            "no attestation with an endorsement key checked yet"
+          ]
+        }
+      },
+      "required": ["valid", "problem"]
+    }
+  ],
+  "$defs": {
+    "hex": {"type": "string", "pattern": "^[0-9a-f]+$"}
+  }
+}

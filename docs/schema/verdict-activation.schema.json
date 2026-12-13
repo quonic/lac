@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$comment": "SPDX-License-Identifier: AGPL-3.0-or-later",
+  "title": "The verdict of lac-verify activation",
+  "description": "Whether lacd's reply holds the answer to a challenge. See docs/verifying.md.",
+  "type": "object",
+  "required": ["valid"],
+  "oneOf": [
+    {
+      "properties": {
+        "valid": {"const": true},
+        "ak": {
+          "description": "With --ak and --ek, or with --state: the TPM key the challenge was made for.",
+          "type": "string",
+          "pattern": "^04[0-9a-f]{128}$"
+        },
+        "ek": {
+          "description": "With --ak and --ek: the EK the challenge was made for, and its id.",
+          "type": "object",
+          "properties": {
+            "public": {"type": "string", "pattern": "^[0-9a-f]+$"},
+            "id": {"oneOf": [{"type": "string", "pattern": "^spki:[0-9a-f]{64}$"}, {"type": "null"}]}
+          },
+          "required": ["public", "id"]
+        }
+      },
+      "required": ["valid"]
+    },
+    {
+      "properties": {
+        "valid": {"const": false},
+        "problem": {
+          "enum": [
+            "malformed",
+            "secret does not match",
+            "answer is not for this ak and endorsement key",
+            "malformed ak",
+            "malformed endorsement key",
+            "no challenge outstanding"
+          ]
+        }
+      },
+      "required": ["valid", "problem"]
+    }
+  ]
+}

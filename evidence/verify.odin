@@ -3,7 +3,19 @@ package evidence
 
 import "core:crypto/ed25519"
 import "core:encoding/json"
+import "core:fmt"
+import "core:math"
 import "core:strings"
+
+// The version of the record format lacd prints, which every record carries
+// as "version". It changes only when a record changes in a way a receiver
+// written for the old one would misread; see docs/records.md. A report's
+// statement has its own version (STATEMENT_VERSION).
+RECORD_VERSION :: 1
+
+// The record versions this lac-verify knows. A report that holds a record of
+// any other version is refused: what such a record means is not known here.
+RECORD_VERSIONS := [?]i64{RECORD_VERSION}
 
 // What the receiver knows before it looks at a report.
 Expectation :: struct {
@@ -74,6 +86,10 @@ Signature :: struct {
 // Checks a report as built by build_report. A report is valid if the
 // statement is signed by the key it names, answers this receiver's question,
 // and the records are exactly the ones the statement vouches for.
+//
+// Every record must be a JSON object whose "version" is one of
+// RECORD_VERSIONS; if one is not, the whole report is refused, and the
+// problem names that record by its number.
 //
 // That says the records are what the holder of the key recorded. Whether
 // that key belongs to a lacd worth believing is a separate question; see
@@ -178,6 +194,12 @@ verify_report :: proc(text: string, expected: Expectation, allocator := context.
 		report.problem = "records do not match the attested checkpoint"
 		return
 	}
+	for record, i in records {
+		if problem := check_record_version(record, statement.first + u64(i), allocator); problem != "" {
+			report.problem = problem
+			return
+		}
+	}
 
 	report.valid = true
 	report.checkpoint = at_checkpoint
@@ -191,4 +213,72 @@ verify_report :: proc(text: string, expected: Expectation, allocator := context.
 	report.chain = statement.chain
 	report.records = records
 	return
+}
+
+// Why lac-verify cannot read the record numbered `number`, or "" if it can:
+// it must be a JSON object whose "version" is one this lac-verify knows.
+// The problem names the record by its number and, if it has one that is a
+// plain name, its type.
+@(private)
+check_record_version :: proc(record: string, number: u64, allocator := context.allocator) -> string {
+	value, err := json.parse_string(record, .JSON, true, context.temp_allocator)
+	object, is_object := value.(json.Object)
+	if err != nil || !is_object {
+		return fmt.aprintf("record %d is not a JSON object", number, allocator = allocator)
+	}
+	name := fmt.tprintf("record %d", number)
+	if type, has_type := object["type"].(json.String); has_type && plain_name(type) {
+		name = fmt.tprintf("record %d (%s)", number, type)
+	}
+	version, has_version := object["version"]
+	if !has_version {
+		return fmt.aprintf("%s has no version", name, allocator = allocator)
+	}
+
+	// The JSON reader keeps integers in 64 bits and wraps those that do
+	// not fit, so 2^64 + 1 would read as 1. As a float, read separately,
+	// such a number keeps its size, if not every digit.
+	as_float: f64
+	if again, again_err := json.parse_string(record, .JSON, false, context.temp_allocator); again_err == nil {
+		as_float, _ = again.(json.Object)["version"].(json.Float)
+	}
+	n: i64
+	#partial switch v in version {
+	case json.Integer:
+		if f64(v) != as_float {
+			return fmt.aprintf("%s has a version this lac-verify does not know", name, allocator = allocator)
+		}
+		n = v
+	case json.Float:
+		if math.trunc(v) != v || math.is_inf(v) {
+			return fmt.aprintf("%s has a version that is not an integer", name, allocator = allocator)
+		}
+		if abs(v) >= 1 << 62 {
+			return fmt.aprintf("%s has a version this lac-verify does not know", name, allocator = allocator)
+		}
+		n = i64(v)
+	case:
+		return fmt.aprintf("%s has a version that is not an integer", name, allocator = allocator)
+	}
+	for known in RECORD_VERSIONS {
+		if n == known {
+			return ""
+		}
+	}
+	return fmt.aprintf("%s has version %d, which this lac-verify does not know", name, n, allocator = allocator)
+}
+
+// Whether `text` is a name like those of lacd's record types: lower-case
+// letters and underscores, which can go in a problem string as they are.
+@(private)
+plain_name :: proc(text: string) -> bool {
+	if len(text) == 0 || len(text) > 64 {
+		return false
+	}
+	for ch in transmute([]u8)text {
+		if !(ch >= 'a' && ch <= 'z') && ch != '_' {
+			return false
+		}
+	}
+	return true
 }

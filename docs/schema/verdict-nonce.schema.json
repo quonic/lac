@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$comment": "SPDX-License-Identifier: AGPL-3.0-or-later",
+  "title": "What lac-verify nonce prints",
+  "description": "A nonce handed out with --state, and the record to ask for the records after. See docs/verifying.md.",
+  "type": "object",
+  "properties": {
+    "nonce": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+    "after": {"type": "integer", "minimum": 0}
+  },
+  "required": ["nonce", "after"]
+}
