@@ -325,10 +325,13 @@ vm-test-rpm: all
 	cp $(RPM_LAC) $(RPM_SELINUX) $(BUILD)/rpms/
 	rm -rf $(BUILD)/selinux
 	if command -v semodule_link >/dev/null && [ -e /etc/selinux/config ]; then \
-		mkdir -p $(BUILD)/rpm-selinux && \
-		rpm2cpio $(BUILD)/rpms/lac-selinux-*.noarch.rpm | cpio -i -d -u --quiet -D $(BUILD)/rpm-selinux '*/lac.pp' && \
-		{ tools/selinux-link $$(find $(BUILD)/rpm-selinux -name lac.pp) $(BUILD)/selinux || \
-			echo "the package's SELinux module does not fit this machine's policy; not testing it"; }; \
+		{ mkdir -p $(BUILD)/rpm-selinux && \
+		rpm2cpio $(BUILD)/rpms/lac-selinux-*.noarch.rpm >$(BUILD)/rpm-selinux/payload.cpio && \
+		cpio -i -d -u --quiet -D $(BUILD)/rpm-selinux '*/lac.pp' <$(BUILD)/rpm-selinux/payload.cpio && \
+		pp=$$(find $(BUILD)/rpm-selinux -name lac.pp) && [ -n "$$pp" ]; } || \
+		{ echo "make vm-test-rpm: could not take lac.pp out of $(notdir $(RPM_SELINUX))" >&2; exit 1; }; \
+		tools/selinux-link $$pp $(BUILD)/selinux || \
+			echo "the package's SELinux module does not fit this machine's policy; not testing it"; \
 	fi
 	tools/vmtest rpm
 
