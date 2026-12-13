@@ -8,9 +8,9 @@ directory. The source of LAC, which builds these programs again with
 
 | Program | LAC's code | Linked in |
 |---|---|---|
-| `lacd` | AGPL-3.0-or-later; its eBPF programs GPL-2.0-only | libbpf, libelf, zlib, zstd, the GNU C library, Odin's core library |
+| `lacd` | AGPL-3.0-or-later; its eBPF programs GPL-2.0-only | libbpf, libelf, zlib, zstd, the GNU C library, Odin's core library with its parts from compiler-rt and zlib-ng |
 | `lac` | MPL-2.0 | Odin's core library (no C library) |
-| `lac-verify`, `lac-ek-fetch` | AGPL-3.0-or-later | the GNU C library, Odin's core library |
+| `lac-verify`, `lac-ek-fetch` | AGPL-3.0-or-later | the GNU C library, Odin's core library with its part from compiler-rt |
 | `liblac_client.a`, `lac_client.h` | MPL-2.0 | nothing |
 | `lac.pp`, the units | AGPL-3.0-or-later | nothing |
 
@@ -21,6 +21,8 @@ directory. The source of LAC, which builds these programs again with
 | LAC's client | MPL-2.0 | `client/LICENSE` |
 | libbpf, the copy in LAC's `third_party/libbpf` | LGPL-2.1 OR BSD-2-Clause | `libbpf/` |
 | Odin's core library | Zlib | `odin/LICENSE` |
+| The part of Odin's runtime from LLVM's compiler-rt (`runtime.fixuint` and `runtime.fixint`, which turn floats into 128-bit integers) | Apache-2.0 WITH LLVM-exception | `odin/LICENSE-compiler-rt.txt` |
+| The part of Odin's deflate from zlib-ng | Zlib | `odin/LICENSE-zlib-ng.md` |
 | libelf, from elfutils | GPL-2.0-or-later OR LGPL-3.0-or-later | `elfutils-libelf/`, from the building machine |
 | zstd | BSD-3-Clause OR GPL-2.0-only | `libzstd/`, from the building machine |
 | the GNU C library | LGPL-2.1-or-later, and the notices in its `LICENSES` | `glibc/`, from the building machine |

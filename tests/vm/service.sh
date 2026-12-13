@@ -10,8 +10,10 @@
 # With "rpm", by "tools/vmtest rpm", LAC is installed from the Fedora
 # packages in <build-dir>/rpms instead, with rpm, and removed again at the
 # end. The SELinux module lacd is then run with is the one in lac-selinux,
-# which make vm-test-rpm links; the package's scriptlets cannot load it in
-# this guest.
+# which make vm-test-rpm links, with the file contexts in the module the
+# package installed; the package's scriptlets cannot load it in this guest.
+# Either way, the programs run are those installed, in /usr/bin; only the
+# stand-in cheat, poke, comes from <build-dir>.
 #
 # If the SELinux module was linked with the machine's policy
 # (make selinux-check), lacd is run a second time in the module's domain, to
@@ -122,12 +124,12 @@ exercise() { # exercise <as what> [<domain>]
 		# them under its unit's sandbox and SELinux domain.
 		public=$(sed -n 's/.*"template":"L-1","nv_index":"[0-9a-f]*","public":"\([0-9a-f]*\)".*/\1/p' "$work/attestation")
 		ak=$(sed -n 's/.*"ak":"\([0-9a-f]*\)".*/\1/p' "$work/attestation")
-		"$build/lac-verify" challenge --ak "$ak" --ek "$public" >"$work/challenge"
+		lac-verify challenge --ak "$ak" --ek "$public" >"$work/challenge"
 		sleep 1.1
 		lac run -- lac activate "$(sed -n 's/.*"challenge":"\([0-9a-f]*\)".*/\1/p' "$work/challenge")" \
 			>"$work/activation" 2>"$work/activate.err"
 		check "$as: the TPM answers a challenge through lacd ($(cat "$work/activate.err"))" \
-			"$build/lac-verify" activation --answer "$(sed -n 's/.*"answer":"\([0-9a-f]*\)".*/\1/p' "$work/challenge")" \
+			lac-verify activation --answer "$(sed -n 's/.*"answer":"\([0-9a-f]*\)".*/\1/p' "$work/challenge")" \
 			<"$work/activation"
 		check "$as: lacd reads the TPM's EK certificate" \
 			grep -q '"template":"L-1","nv_index":"01c00002","public":"[0-9a-f]*","certificate":"30' "$work/attestation"
@@ -222,7 +224,16 @@ else
 	# The machine's policy with the module in it, in place of the policy.
 	cp "$policy" "$selinux/policy/$(basename "$policy")"
 	check "in its SELinux domain: the policy with the module in it loads" load_policy
-	cat "$here/../../packaging/selinux/lac.fc" >>"$selinux/contexts/files/file_contexts.local"
+	# The file contexts of the module that was linked: the package's, as
+	# installed, or those of the tree.
+	if [ "$how" = rpm ]; then
+		fc=$work/lac.fc
+		semodule_unpackage /usr/share/selinux/packages/targeted/lac.pp "$work/lac.mod" "$fc" ||
+			not_ok "test setup: the file contexts of the installed module"
+	else
+		fc=$here/../../packaging/selinux/lac.fc
+	fi
+	cat "$fc" >>"$selinux/contexts/files/file_contexts.local"
 	rm -f "$selinux/contexts/files/file_contexts.local.bin"
 	restorecon /usr/bin/lacd
 	check "in its SELinux domain: the module's file contexts label the program" \
@@ -241,11 +252,18 @@ fi
 # --- Removing the packages ---
 
 if [ "$how" = rpm ]; then
-	systemctl start lacd
+	# That removing them stops lacd means something only if it runs.
+	running=no
+	systemctl start lacd && systemctl is-active -q lacd && running=yes
+	check "lacd runs before the packages are removed" [ "$running" = yes ]
 	check "the packages remove" \
 		eval 'rpm -e lac lac-selinux >"$work/rpm.log" 2>&1'
 	sed 's/^/# rpm: /' "$work/rpm.log"
-	check "removing them stops lacd" eval '! systemctl is-active -q lacd'
+	if [ "$running" = yes ]; then
+		check "removing them stops lacd" eval '! systemctl is-active -q lacd'
+	else
+		echo "skipped - removing them stops lacd (it was not running)"
+	fi
 	check "removing them removes the programs and the units" \
 		eval '[ ! -e /usr/bin/lacd ] && [ ! -e /usr/lib/systemd/system/lacd.service ]'
 fi

@@ -40,17 +40,29 @@ and to reboot.
 
 For a machine LAC is not packaged for, `lac-<version>-x86_64.tar.gz` holds
 the programs linked statically: they use no library of the machine's, and
-run on any x86_64 Linux that LAC supports. It holds what `make install`
-installs, laid out as below `/usr/local`:
+run on any x86_64 Linux that LAC supports. No tarball has been published
+yet; it is made with `make dist-bin`
+([building.md](building.md#a-tarball-of-static-programs)), which writes its
+SHA-256 beside it, in `lac-<version>-x86_64.tar.gz.sha256`. It holds what
+`make install` installs, laid out as below `/usr/local`:
 
 | Path | What it is |
 |---|---|
-| `bin/` | `lacd`, `lac`, `lac-verify` and `lac-ek-fetch` |
+| `bin/` | `lacd`, `lac`, `lac-verify` and `lac-ek-fetch`; `lac-ek-fetch` runs the machine's `curl` |
 | `include/lac_client.h`, `lib/liblac_client.a` | The client's header and static library |
 | `lib/systemd/system/` | `lacd.service`, `lac-ek-fetch.service` and `lac-ek-fetch.timer`, which name the programs in `/usr/local/bin` |
 | `share/selinux/packages/lac.pp` | The SELinux module, if it was built along with the tarball |
 | `share/licenses/lac/` | The licenses of LAC and of the libraries linked into the programs; its `README.md` says which is in which |
 | `share/doc/lac/` | The README and these docs |
+
+What is unpacked as root runs as root, so check the tarball first, against
+a SHA-256 you got from someone you trust, by a way other than the tarball
+came; one that came along with it only shows that it was not damaged on
+the way:
+
+```sh
+sha256sum -c lac-0.1.0-x86_64.tar.gz.sha256    # lac-0.1.0-x86_64.tar.gz: OK
+```
 
 It unpacks into `/usr/local`, without its first directory:
 
@@ -86,6 +98,9 @@ Nothing is done beyond unpacking the files:
 
 - `lac-ek-fetch.timer` is not enabled, as with the other ways in
   ([EK certificates for firmware TPMs](#ek-certificates-for-firmware-tpms)).
+  `lac-ek-fetch` fetches with the machine's own `curl`, found in `PATH`,
+  which the tarball does not hold; without it, it fails with
+  `cannot run curl`.
 
 To take it out again, stop the service, then remove the files the tarball
 holds and nothing else:
@@ -97,7 +112,16 @@ tar -tzf lac-0.1.0-x86_64.tar.gz | sed -n 's|^[^/]*/\(.*[^/]\)$|\1|p' |
 sudo systemctl daemon-reload
 ```
 
-and `sudo semodule -r lac` if the module was loaded.
+and `sudo semodule -r lac` if the module was loaded. That leaves the
+directories: those of LAC's own, now empty, go with
+
+```sh
+(cd /usr/local && sudo find share/doc/lac share/licenses/lac -depth -type d -empty -delete)
+```
+
+and the others, such as `/usr/local/lib/systemd/system`, may be in use.
+It also leaves `/var/lib/lac`, which holds the EK certificates
+`lac-ek-fetch` fetched, if it ran.
 
 ## From the source
 

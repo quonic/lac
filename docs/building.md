@@ -98,19 +98,25 @@ The Fedora package is built that way; see `packaging/rpm/lac.spec` and
 ### A tarball of static programs
 
 ```sh
-make selinux        # optional: puts the SELinux module in the tarball
 make dist-bin VERSION=0.1.0
 ```
 
 makes `build/lac-0.1.0-x86_64.tar.gz`, for machines LAC is not packaged
-for ([installing.md](installing.md#from-a-binary-tarball)). It holds what
-`make install` installs below `PREFIX` (`/usr/local` by default, which the
-units name), with `lacd`, `lac-verify` and `lac-ek-fetch` linked statically
-in `build/static/` and stripped of debugging information, and `lac` as it
+for ([installing.md](installing.md#from-a-binary-tarball)), and its SHA-256
+in `build/lac-0.1.0-x86_64.tar.gz.sha256`. It holds what `make install`
+installs below `PREFIX` (`/usr/local` by default, which the units name),
+with `lacd`, `lac-verify` and `lac-ek-fetch` linked statically in
+`build/static/` and stripped of debugging information, and `lac` as it
 always is; the licenses of everything linked into them, with
 `packaging/static-licenses.md` saying which is where; and the docs. lacd is
 linked with the pinned libbpf in `third_party/libbpf`, so `LIBBPF=system`
-does not work here.
+does not work here. If `make install` would put anything outside `PREFIX`,
+as it does with a `UNITDIR` or `BINDIR` elsewhere, `make dist-bin` names it
+and stops, since the tarball holds only what is below `PREFIX`.
+
+The SELinux module goes in, built afresh from `packaging/selinux/`, where
+`checkmodule` and `semodule_package` are installed; `DIST_SELINUX=no`
+leaves it out and `DIST_SELINUX=yes` builds it or fails.
 
 It needs the static libraries of libelf, zlib, zstd and the GNU C library.
 On Fedora, three of them are packages:
@@ -145,9 +151,20 @@ default; elsewhere, name the directories that hold them. The tarball has
 been built so in a Fedora 44 container, with Odin `dev-2026-12`, and run on
 another Fedora 44 machine; other distributions are untried.
 
-Built twice from the same commit with the same tools, the tarball is the
-same, byte for byte: its files carry the time of the last commit, and no
-owner.
+Built twice from the same commit with the same tools and the same
+`libelf.a`, with Odin at the same path, the tarball is the same, byte for
+byte, whatever directory the tree is in and whatever the umask: its files
+carry the time of the last commit, no owner, and modes the umask does not change;
+`liblac_client.a` holds no times (`ar D`); and the programs name their
+source relative to the tree, and Odin's as `odin/` (`-ffile-prefix-map` for
+clang, `-path-prefix-map` for Odin). Odin's path still counts for `lac`:
+nasm, which assembles its entry point from Odin's tree, writes the path of
+that file into it and has no way to be told otherwise, and the build ID
+the linker gives `lac` changes with it. This has been checked by building
+the tarball in two directories of a Fedora 44 container, `/w1` and
+`/build/other/place`, the second with umask 077, which gave the same
+SHA-256; with Odin at another path as well, only `lac` differed, in its
+build ID.
 
 ## Testing in a VM
 
@@ -186,22 +203,29 @@ its files are this machine's; it has passed here and may not everywhere. Its
 log is `build/vm-test-service.log`.
 
 ```sh
-make vm-test-rpm RPMDIR=/var/lib/mock/fedora-44-x86_64/result
+make vm-test-rpm
 ```
 
 does the same with LAC installed from the Fedora packages, built in mock as
 `packaging/rpm/README.md` says, instead of with `make install`: it installs
-`lac` and `lac-selinux` from `RPMDIR` (that directory by default) with
-`rpm`, runs the same tests, and removes the packages again, checking that
-removing them stops lacd and takes its files away. The guest has this
-machine's files, its package database among them, so the packages must
-install on this machine's Fedora release; the guest gets 4 GB of memory to
-copy that database into. Packages from mock are not signed, and are
-installed with `--nosignature`. lac-selinux's scriptlets cannot load the
-SELinux module in the guest, whose root cannot reach the machine's module
-store; the test says so, and runs lacd in its domain with the package's
-module linked with this machine's policy instead, as `make selinux-check`
-links the one it builds. Its log is `build/vm-test-rpm.log`.
+`lac` and `lac-selinux` from `RPMDIR` with `rpm`, runs the same tests, and
+removes the packages again, checking that lacd ran until then, that
+removing them stops it, and that its files go. `RPMDIR` is
+`/var/lib/mock/fedora-<release>-x86_64/result` by default, `<release>`
+being this machine's Fedora release; it must hold one `lac` and one
+`lac-selinux` package, which is checked before anything is built. The
+guest has this machine's files, its package database and its programs
+among them, so the packages must be for this machine's Fedora release; the
+guest gets 4 GB of memory to copy that database into. Packages from mock
+are not signed, and are installed with `--nosignature`. The tests run the
+programs the packages installed, `/usr/bin/lac-verify` among them; only
+the stand-in cheat comes from `build/`. lac-selinux's scriptlets cannot
+load the SELinux module in the guest, whose root cannot reach the
+machine's module store; the test says so, and runs lacd in its domain with
+the package's module linked with this machine's policy instead, as
+`make selinux-check` links the one it builds, and labels lacd with the
+file contexts in the module the package installed. Its log is
+`build/vm-test-rpm.log`.
 
 ### SELinux where it enforces
 
