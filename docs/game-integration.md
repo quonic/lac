@@ -26,9 +26,32 @@ into lacd is reported the same way. Games are numbered from 2.
 A game and everything it starts is one session, and a session lasts until
 the last of its processes exits. Any local process may register, so lacd
 keeps at most 64 sessions at a time, and at most 8 of them for any one user.
-A session counts against the user that the registering process ran as when
-it connected; root is a user like the others here. lacd's own session does
-not count.
+lacd's own session does not count.
+
+A session counts against the user who owns the registering process. For a
+process in lacd's own user namespace, which is the usual case, that is the
+user it ran as when it connected. A process in a user namespace below lacd's
+counts against the user who owns that namespace: the user who made it, or,
+for namespaces nested inside each other, the user who made the outermost
+one. In a namespace of their own, as `newuidmap` makes one, a user has as
+many uids as `/etc/subuid` gives them, often 65536, and all of them are that
+one user here. So:
+
+- A game in Flatpak, `bwrap`, rootless Podman or the Steam Linux Runtime
+  (pressure-vessel) counts against the user who started it.
+- A process in a user namespace that root made, such as a service with
+  systemd's `PrivateUsers=` or a container root started with a user
+  namespace of its own (Podman's `--userns`, Docker's `userns-remap`),
+  counts against root, whatever uid it has inside. All of them together
+  have root's 8. A container root started without one is in lacd's user
+  namespace, and its processes count against the uids they run as.
+- Root is a user like the others here.
+
+lacd finds the owner by looking at the process's user namespaces, which it
+needs the same permission for as reading the process's memory maps. If it
+cannot, because the process has exited or lacd may not look at it, it
+refuses the registration with `cannot identify caller` rather than count it
+against anyone else.
 
 Past either limit, lacd refuses to register a new session, and nothing makes
 room: it does not end another session to make one, since that would throw
@@ -259,7 +282,8 @@ lower-case hex digits. The reasons, and what `lac_client` returns for each:
 |---|---|---|
 | `not registered` | `-EPERM` | The asking process is in no session |
 | `too many sessions` | `-EUSERS` | lacd already has as many as it allows (64); see [How many sessions there can be](#how-many-sessions-there-can-be) |
-| `too many sessions for this user` | `-EDQUOT` | The user the asking process runs as already has as many as one user may (8) |
+| `too many sessions for this user` | `-EDQUOT` | The user who owns the asking process already has as many as one user may (8) |
+| `cannot identify caller` | `-EPROTO` | lacd could not tell which process asked, or which user owns it; see [How many sessions there can be](#how-many-sessions-there-can-be) |
 | `bad request`, `no such record` | `-EINVAL` | The request was malformed or asked past the end |
 | `busy` | `-EBUSY` | The TPM was asked less than a second ago, or is still busy with another request |
 | `no tpm` | `-ENODEV` | The machine has no usable TPM |

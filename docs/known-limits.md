@@ -26,7 +26,12 @@
   last launch does three seconds after its last client. One that stays is
   reported through the game's `connect_out` to it, and what it does to the
   game as access from outside.
-- lacd keeps at most 64 sessions, and at most 8 of one user. Sessions end
+- lacd keeps at most 64 sessions, and at most 8 of one user. A user is the
+  owner of the process: for a process in a user namespace below lacd's, the
+  user who owns the outermost such namespace, so the uids a user has in
+  namespaces of their own are all that user, and everything in user
+  namespaces root made (services with `PrivateUsers=`, containers with a
+  user namespace of their own that root started) is root. Sessions end
   only when their processes do, and lacd never ends one to make room, so a
   process that starts 8 sessions and keeps them alive stops its own user's
   games from registering until it exits, and eight users together can stop

@@ -24,7 +24,10 @@ SESSION_LOG_LIMIT :: 1 << 20
 MAX_SESSIONS :: 64
 // So that one user cannot take every session and keep other users' games
 // from registering, each user may have only this many of them. Sessions are
-// counted against the user that registered them, as the socket gives it.
+// counted against the user that registered them: the uid the socket gives,
+// or, for a process in a user namespace below lacd's, the user who owns that
+// namespace, so that the many uids a user can have in a namespace of their
+// own count as that one user. See session_user.
 // Root counts as a user like any other: much that runs as root is confined,
 // by a bounded set of capabilities or by SELinux, and an exemption would let
 // any of it take every session.
@@ -49,7 +52,7 @@ Reports :: struct {
 	private_key: ed25519.Private_Key,
 	public_key:  [evidence.KEY_SIZE]u8,
 	logs:        map[u64]^evidence.Log,
-	// The user that registered each session.
+	// The user each session is counted against.
 	owners:      map[u64]u32,
 	pinned:      [dynamic]string,
 	history:     queue.Queue(string),
@@ -109,15 +112,15 @@ Refusal :: enum {
 	Too_Many_Of_User,
 }
 
-// Starts the log of a new session of user `uid` with what is known about
+// Starts the log of a new session of user `user` with what is known about
 // the machine, unless there are too many sessions already. A user at their
 // own limit is told so even if lacd is at its limit too, since it is that
 // user's own sessions that would have to end.
-open_log :: proc(d: ^Daemon, session: u64, uid: u32) -> Refusal {
+open_log :: proc(d: ^Daemon, session: u64, user: u32) -> Refusal {
 	r := &d.reports
 	of_user := 0
 	for _, owner in r.owners {
-		if owner == uid {
+		if owner == user {
 			of_user += 1
 		}
 	}
@@ -136,7 +139,7 @@ open_log :: proc(d: ^Daemon, session: u64, uid: u32) -> Refusal {
 		evidence.log_append(log, queue.get(&r.history, i))
 	}
 	r.logs[session] = log
-	r.owners[session] = uid
+	r.owners[session] = user
 	return .None
 }
 
