@@ -205,9 +205,13 @@ wrote are checked against the schemas in [docs/schema](schema/), and a
 record, verdict or field they do not describe fails the test. The check is
 `build/schema-check`, which does the part of JSON Schema those schemas use
 (`tools/schema`), so the tests need no validator from elsewhere. It refuses
-fields a schema leaves open (`--strict`), so that the schemas keep up with
-what lacd and lac-verify print. `make vm-test-service` checks the same, with
-lacd's records from the journal.
+fields a schema leaves open, and values not among those `x-strict-enum`
+lists (`--strict`), so that the schemas keep up with what lacd and
+lac-verify print. Each kind of output must also be there, in at least a
+number of lines the test sets, so that a check of nothing does not pass.
+`make vm-test-service` checks the same, with lacd's records from the
+journal: the lines lacd wrote to its standard output, not those it wrote
+to its standard error.
 The guest's kernel is booted with `ima_policy=tcb`, so that IMA measures
 files and its log can be tested.
 

@@ -1311,7 +1311,7 @@ if [ -e /dev/tpmrm0 ]; then
 		done
 		check "the chain indices hold more than a reply can carry in hex ($chain_bytes bytes)" \
 			[ $((2 * chain_bytes)) -gt 65536 ]
-		"${as_service[@]}" "$build/lacd" --socket "$work/big.sock" >"$work/lacd.big.jsonl" 2>"$work/big.err" &
+		"${as_service[@]}" "$build/lacd" --socket "$work/big.sock" >"$work/lacd.big.jsonl" 2>"$work/big.lacd.err" &
 		big_lacd=$!
 		wait_for '"type":"ready"' "$work/lacd.big.jsonl"
 		# Asked before lacd has read the chain (it makes the TPM's keys
@@ -2658,7 +2658,15 @@ fi
 
 # --- What was printed, against the schemas ---
 
-# Every lacd above printed its records to a file of this name.
+# Every lacd above printed its records to a file of this name. The least
+# of each kind of output there must be, well below what a run makes; the
+# TPM's only where the guest has one.
+schema_least=([records]=1000 [report]=20 [report-records]=1000 [nonce]=10 [state]=2)
+if [ -e /dev/tpmrm0 ]; then
+	schema_least+=([attest]=20 [challenge]=5 [activation]=5)
+else
+	schema_least+=([attest]=0 [challenge]=0 [activation]=0)
+fi
 schema_check "$work"/lacd.*.jsonl
 
 if [ "$failed" -ne 0 ]; then

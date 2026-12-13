@@ -9,8 +9,23 @@
 # schema_init <lac-verify>: makes $lac_verify, which runs that lac-verify and
 #   keeps a copy of what it prints. The tests call it in place of lac-verify.
 # schema_check <file of records>...: the checks, as "ok"/"not ok" lines.
+#   schema_least, set before, says how many lines of each kind there must at
+#   least be, so that a check of nothing does not pass: "records" (those in
+#   the files given), "report" (verdicts), "report-records" (the records
+#   that follow the valid ones), "attest", "challenge", "activation",
+#   "nonce", "ek-url" and "state" (files). A kind it does not name must have
+#   one line, except ek-url and state, which may have none.
 
 schema_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../docs/schema" && pwd)
+declare -A schema_least=()
+
+# enough <kind> <count> <what>: whether there are at least as many as
+# schema_least asks for.
+enough() {
+	local least=${schema_least[$1]:-1}
+	case $1 in ek-url | state) least=${schema_least[$1]:-0} ;; esac
+	check "there are at least $least $3 ($2)" [ "$2" -ge "$least" ]
+}
 
 schema_init() {
 	local program=$1
@@ -59,6 +74,7 @@ schema_check() {
 		eval '! "$build/schema-check" --strict "$schema_dir/record.schema.json" "$work/unknown.jsonl" >/dev/null'
 
 	lines=$(cat "$@" | grep -c .)
+	enough records "$lines" "records lacd printed"
 	check "the $lines records lacd printed meet record.schema.json" meets record.schema.json "$@"
 
 	# A valid report's verdict is followed by its records.
@@ -70,17 +86,20 @@ schema_check() {
 		tail -n +2 "$file" >>"$work/report.records"
 	done
 	count=$(grep -c . "$work/report.verdicts")
-	check "lac-verify was asked for verdicts on reports ($count)" [ "$count" -gt 0 ]
+	enough report "$count" "verdicts of lac-verify report"
 	check "the $count verdicts of lac-verify report meet verdict-report.schema.json" \
 		meets verdict-report.schema.json "$work/report.verdicts"
 	lines=$(grep -c . "$work/report.records")
+	enough report-records "$lines" "records of the reports lac-verify found valid"
 	check "the $lines records of the reports it found valid meet record.schema.json" \
 		meets record.schema.json "$work/report.records"
 
 	for kind in attest challenge activation nonce ek-url; do
 		files=("$verdicts_dir/$kind".*)
-		[ -e "${files[0]}" ] || continue
-		count=$(cat "${files[@]}" | grep -c .)
+		count=0
+		[ -e "${files[0]}" ] && count=$(cat "${files[@]}" | grep -c .)
+		enough "$kind" "$count" "verdicts of lac-verify $kind"
+		[ "$count" -gt 0 ] || continue
 		check "the $count verdicts of lac-verify $kind meet verdict-$kind.schema.json" \
 			meets "verdict-$kind.schema.json" "${files[@]}"
 	done
@@ -89,6 +108,7 @@ schema_check() {
 	while IFS= read -r file; do
 		files+=("$file")
 	done < <(find "$work" -maxdepth 1 -type f -name '*.state' -size +0)
+	enough state "${#files[@]}" "state files lac-verify wrote"
 	if [ ${#files[@]} -gt 0 ]; then
 		check "the ${#files[@]} state files lac-verify wrote meet state.schema.json" meets state.schema.json "${files[@]}"
 	fi
