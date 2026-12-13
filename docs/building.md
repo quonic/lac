@@ -185,6 +185,24 @@ experimental, and the guest starts this machine's own services as well, since
 its files are this machine's; it has passed here and may not everywhere. Its
 log is `build/vm-test-service.log`.
 
+```sh
+make vm-test-rpm RPMDIR=/var/lib/mock/fedora-44-x86_64/result
+```
+
+does the same with LAC installed from the Fedora packages, built in mock as
+`packaging/rpm/README.md` says, instead of with `make install`: it installs
+`lac` and `lac-selinux` from `RPMDIR` (that directory by default) with
+`rpm`, runs the same tests, and removes the packages again, checking that
+removing them stops lacd and takes its files away. The guest has this
+machine's files, its package database among them, so the packages must
+install on this machine's Fedora release; the guest gets 4 GB of memory to
+copy that database into. Packages from mock are not signed, and are
+installed with `--nosignature`. lac-selinux's scriptlets cannot load the
+SELinux module in the guest, whose root cannot reach the machine's module
+store; the test says so, and runs lacd in its domain with the package's
+module linked with this machine's policy instead, as `make selinux-check`
+links the one it builds. Its log is `build/vm-test-rpm.log`.
+
 ### SELinux where it enforces
 
 ```sh

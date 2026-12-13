@@ -7,6 +7,12 @@
 # "tools/vmtest service". Prints one "ok"/"not ok" line per test and finishes
 # with LAC_VM_RESULT=pass|fail.
 #
+# With "rpm", by "tools/vmtest rpm", LAC is installed from the Fedora
+# packages in <build-dir>/rpms instead, with rpm, and removed again at the
+# end. The SELinux module lacd is then run with is the one in lac-selinux,
+# which make vm-test-rpm links; the package's scriptlets cannot load it in
+# this guest.
+#
 # If the SELinux module was linked with the machine's policy
 # (make selinux-check), lacd is run a second time in the module's domain, to
 # see that the policy loads with the module in it, that the module's file
@@ -14,10 +20,11 @@
 # together. SELinux refuses nothing in this guest and logs nothing either;
 # what lacd would be refused is looked at in guest.sh.
 #
-# usage: service.sh <build-dir>
+# usage: service.sh <build-dir> [service|rpm]
 set -u
 
-build=${1:?usage: service.sh <build-dir>}
+build=${1:?usage: service.sh <build-dir> [service|rpm]}
+how=${2:-service}
 here=$(dirname "$0")
 
 # This loads BPF programs and installs into /usr; keep it off the host.
@@ -151,8 +158,17 @@ exercise() { # exercise <as what> [<domain>]
 
 # --- Installed, and run from the unit as shipped ---
 
-tar -C "$build/stage" -c . | tar -C / -x --no-same-owner --no-overwrite-dir ||
-	not_ok "test setup: install"
+if [ "$how" = rpm ]; then
+	# Packages from mock are not signed; COPR signs those it builds.
+	check "the packages install ($(cd "$build/rpms" && echo *.rpm))" \
+		eval 'rpm -i --nosignature "$build"/rpms/*.rpm >"$work/rpm.log" 2>&1'
+	# What the scriptlets said, if anything; a scriptlet that fails after
+	# its files are in place does not fail the install.
+	sed 's/^/# rpm: /' "$work/rpm.log"
+else
+	tar -C "$build/stage" -c . | tar -C / -x --no-same-owner --no-overwrite-dir ||
+		not_ok "test setup: install"
+fi
 # systemd's log of what it measured after boot, which it starts on its own
 # only on a boot from a unified kernel image; and IMA's (ima_policy=tcb),
 # which lacd hands out as the machine's owner would allow it.
@@ -192,6 +208,13 @@ systemctl stop lacd
 # --- The same in the SELinux module's domain ---
 
 policy=$(ls "$build"/selinux/policy.* 2>/dev/null | head -n 1)
+if [ "$how" = rpm ]; then
+	# lac-selinux's scriptlets run semodule, which needs the machine's
+	# module store; that is root's alone, and root in this guest is not
+	# root on the machine. make vm-test-rpm links the package's module
+	# with the machine's policy instead, which is loaded below.
+	echo "skipped - lac-selinux's scriptlets loading the module (semodule cannot reach the module store from this guest)"
+fi
 if [ -z "$policy" ] || [ "$(getenforce 2>/dev/null)" != Permissive ]; then
 	echo "skipped - lacd in its SELinux domain (needs make selinux-check, and SELinux only logging in the guest)"
 else
@@ -213,6 +236,18 @@ else
 		>/etc/systemd/system/lacd.service.d/selinux.conf
 	systemctl daemon-reload
 	exercise "in its SELinux domain" lacd_t
+fi
+
+# --- Removing the packages ---
+
+if [ "$how" = rpm ]; then
+	systemctl start lacd
+	check "the packages remove" \
+		eval 'rpm -e lac lac-selinux >"$work/rpm.log" 2>&1'
+	sed 's/^/# rpm: /' "$work/rpm.log"
+	check "removing them stops lacd" eval '! systemctl is-active -q lacd'
+	check "removing them removes the programs and the units" \
+		eval '[ ! -e /usr/bin/lacd ] && [ ! -e /usr/lib/systemd/system/lacd.service ]'
 fi
 
 if [ "$failed" -ne 0 ]; then

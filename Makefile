@@ -66,7 +66,7 @@ ifneq ($(shell command -v $(MINGW_CC) 2>/dev/null),)
 FIXTURES += $(BUILD)/wingame.exe
 endif
 
-.PHONY: all build fixtures check vm-test vm-test-service vm-test-selinux install uninstall selinux selinux-check dist dist-bin clean
+.PHONY: all build fixtures check vm-test vm-test-service vm-test-rpm vm-test-selinux install uninstall selinux selinux-check dist dist-bin clean
 all: build $(BUILD)/lac-hwcheck fixtures check
 
 # What "make install" installs, and nothing else.
@@ -254,6 +254,27 @@ vm-test-service: all
 	rm -rf $(BUILD)/stage
 	$(MAKE) install PREFIX=/usr DESTDIR=$(BUILD)/stage
 	tools/vmtest service
+
+# The same, with LAC installed from the Fedora packages instead of with make
+# install: lac and lac-selinux from RPMDIR, where mock leaves them when they
+# are built as packaging/rpm/README.md says. The guest is this machine's
+# files, so the packages must install on its Fedora release. The SELinux
+# module in lac-selinux is linked with this machine's policy here, as
+# selinux-check does, since its scriptlets cannot load it in the guest.
+RPMDIR ?= /var/lib/mock/fedora-44-x86_64/result
+vm-test-rpm: all
+	$(if $(wildcard $(RPMDIR)/lac-[0-9]*.$(ARCH).rpm),,$(error no lac package in RPMDIR=$(RPMDIR); see packaging/rpm/README.md))
+	rm -rf $(BUILD)/rpms $(BUILD)/rpm-selinux
+	mkdir -p $(BUILD)/rpms
+	cp $(wildcard $(RPMDIR)/lac-[0-9]*.$(ARCH).rpm) $(wildcard $(RPMDIR)/lac-selinux-*.noarch.rpm) $(BUILD)/rpms/
+	rm -rf $(BUILD)/selinux
+	if command -v semodule_link >/dev/null && [ -e /etc/selinux/config ]; then \
+		mkdir -p $(BUILD)/rpm-selinux && \
+		rpm2cpio $(BUILD)/rpms/lac-selinux-*.noarch.rpm | cpio -i -d -u --quiet -D $(BUILD)/rpm-selinux '*/lac.pp' && \
+		{ tools/selinux-link $$(find $(BUILD)/rpm-selinux -name lac.pp) $(BUILD)/selinux || \
+			echo "the package's SELinux module does not fit this machine's policy; not testing it"; }; \
+	fi
+	tools/vmtest rpm
 
 # lacd as a service with the SELinux module, where SELinux enforces and the
 # files are labeled as on a real installation: a Fedora Cloud image in a

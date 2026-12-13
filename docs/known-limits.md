@@ -26,9 +26,15 @@
   last launch does three seconds after its last client. One that stays is
   reported through the game's `connect_out` to it, and what it does to the
   game as access from outside.
-- There is a package for Fedora only. It builds in mock, but has not yet
-  been published in COPR or installed from; see
-  [installing.md](installing.md#from-a-package).
+- There is a package for Fedora only, and it is not yet published in COPR.
+  It builds in mock for Fedora 44, and not for Fedora 45, whose LLVM is too
+  new for the Odin release it builds with. Installed with `rpm` in
+  `make vm-test-rpm`'s guest, lacd runs from it as a service and passes the
+  service tests, and removing it stops lacd; that its scriptlets load the
+  SELinux module has not been tested, since they cannot in that guest. See
+  [installing.md](installing.md#from-a-package). For other distributions
+  there is a tarball of static programs, which nothing updates
+  ([installing.md](installing.md#from-a-binary-tarball)).
 - The program of a process that attaches and exits before lacd has looked
   at it is found by the path the kernel side recorded. If that file was
   deleted or replaced in the meantime, the `actor` record names it but has

@@ -19,7 +19,9 @@ client's header and static library; and `lac-selinux` the SELinux module,
 which is installed and loaded along with `lac` where the targeted policy is.
 The unit is not enabled by installing it, as Fedora does for every service.
 The package is built from a release tarball, with Odin `dev-2026-12` built
-from its source first, and the distribution's libbpf.
+from its source first, and the distribution's libbpf. `make vm-test-rpm`
+installs it in a throwaway VM and runs the service tests
+([building.md](building.md#testing-in-a-vm)).
 
 lacd needs the BPF LSM: `bpf` in `/sys/kernel/security/lsm`. Fedora's
 kernels have it. Where it is missing, installing the package says so, and

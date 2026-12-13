@@ -29,6 +29,23 @@ rpmlint /var/lib/mock/fedora-44-x86_64/result/*.rpm
 mock builds without network access, from the two tarballs only, and runs
 the unit tests (`make check`) in `%check`.
 
+This builds for Fedora 44. For Fedora 45 it does not yet: Odin
+`dev-2026-12` builds only with LLVM 22 or older, and Fedora 45's `llvm` is
+23 (its LLVM 22 is the `llvm22-devel` package).
+
+## Testing it in a VM
+
+On the Fedora machine the package was built for, in LAC's tree:
+
+```sh
+make vm-test-rpm RPMDIR=/var/lib/mock/fedora-44-x86_64/result
+```
+
+installs `lac` and `lac-selinux` in the throwaway guest of
+`make vm-test-service`, runs its tests of lacd as a service, and removes
+the packages; see [docs/building.md](../../docs/building.md#testing-in-a-vm)
+for what it does and does not cover.
+
 ## Another Odin release
 
 Odin compiles everything in the package, so `lac.spec` pins its source by
