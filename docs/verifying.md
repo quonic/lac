@@ -715,7 +715,14 @@ the challenge's, the activation is not valid:
 and it exits 1, as it does with `"problem":"secret does not match"` for a
 reply without the answer, `"malformed"` for one that is not an activation,
 and `"malformed ak"` or `"malformed endorsement key"` for an `--ak` or `--ek`
-it cannot read; `challenge` answers those two the same way. `--ak` and
+it cannot read; `challenge` answers those two the same way. `challenge`
+also refuses, with exit status 1, an EK of a kind lacd does not make (`not
+an endorsement key lac makes`: not one of the TCG's L-1, L-2 and H-3
+templates, or with a cipher other than AES in CFB mode), and says `no
+randomness` if it could not make the key it encrypts an ECC EK's challenge
+with. `secret of the wrong size` is for an answer that does not fit the
+EK's name hash, which cannot happen with the answers lac-verify makes and
+the EKs it takes; it is listed for completeness. `--ak` and
 `--ek` go together. Without them, lac-verify checks only that the reply
 holds the answer and prints `{"valid":true}`;
 which keys that was for is then the receiver's to keep with the answer and
@@ -849,7 +856,8 @@ With a state:
   is unmet only in a reply whose heartbeats count more, or one whose
   heartbeat could not read the count; see [dropped events](#dropped-events).
 - `attest --state` takes the report key from the state, so a report must have
-  been checked first, and the TPM key from the first attestation. The verdict
+  been checked first (otherwise the attestation is invalid with `no report
+  checked yet`), and the TPM key from the first attestation. The verdict
   adds `"activated"`: whether a challenge made with this state, for this TPM
   key and this attestation's EK (`ek.public`), was answered. An attestation
   with the same TPM key and another EK is `"activated":false`, and needs a
@@ -874,9 +882,12 @@ With a state:
 - `challenge --state` makes the challenge for the state's TPM key and the EK
   checked last, keeps the answer in the file, with that key and EK, and
   prints only
-  `{"challenge":"…"}`. `activation --state < reply` checks lacd's reply
-  against the challenges outstanding (the 8 newest, for 10 minutes) and
-  prints `{"valid":true,"ak":"04c4…"}`. An answer counts once, and for the
+  `{"challenge":"…"}`. Before an attestation with an EK has been checked
+  with the state, it prints `{"valid":false,"problem":"no attestation with
+  an endorsement key checked yet"}` and exits 1. `activation --state <
+  reply` checks lacd's reply against the challenges outstanding (the 8
+  newest, for 10 minutes) and prints `{"valid":true,"ak":"04c4…"}`; with
+  none outstanding, it is invalid with `no challenge outstanding`. An answer counts once, and for the
   TPM key and EK its challenge was made for.
 
 ## The event log
