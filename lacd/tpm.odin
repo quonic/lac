@@ -219,21 +219,27 @@ run_tpm_job :: proc(state: rawptr, job: ^Tpm_Job) -> Tpm_Reply {
 	defer delete(job.argument)
 	reply := ""
 	logs: Log_Updates
-	certificates: ^Certificates
+	// The TPM's chain is read when the device is opened: again only if it
+	// was closed (the TPM failed) and opened anew.
+	was_open := device.open
+	lists: bit_set[evidence.Certificate_List]
 	switch job.request {
 	case .Open:
 		tpm.open(device)
 		_, logs = update_runtime_logs(t, 0)
-		certificates = read_certificates(device)
+		lists = {.Chain, .Supplied, .Supplied_Chain}
 	case .Attest:
 		reply, logs = attest(t, job)
-		// Read each time, since the machine's may be fetched while lacd
+		// The machine's each time, since they may be fetched while lacd
 		// runs: lacd starts before the network is up.
-		certificates = read_certificates(device)
+		lists = {.Supplied, .Supplied_Chain}
 	case .Activate:
 		reply = activate(device, transmute([]u8)job.argument)
 	}
-	return {job.slot, strings.clone(reply), logs, certificates}
+	if !was_open && device.open {
+		lists += {.Chain}
+	}
+	return {job.slot, strings.clone(reply), logs, read_certificates(device, lists)}
 }
 
 @(private = "file")

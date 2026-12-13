@@ -73,7 +73,8 @@ package main
 // certificates "lac certificates" or lac_certificates() gave: those of the
 // TPM's chain, and those the machine keeps outside the TPM. If they cannot
 // be put together, the check is made without them, and "ek" says so as
-// "certificates_problem"; see evidence/certificates.odin.
+// "certificates_problem"; if they can, "ek" says as "certificates_given"
+// which lists there were pieces of. See evidence/certificates.odin.
 // The makers' authorities it checks against are built in (ekroots/);
 // --ek-roots names a directory of certificates to use instead, DER or PEM,
 // those that issued themselves as roots; --ek-roots-add names one to check
@@ -290,9 +291,14 @@ check_boot_and_ek :: proc(result: evidence.Attestation, sources: Sources) -> (bo
 	extra: evidence.Ek_Extra
 	chain: [][]u8
 	certificates_problem: string
+	certificates_given: Maybe(bit_set[evidence.Certificate_List])
 	if sources.has_certificates {
 		lists: [evidence.Certificate_List][][]u8
-		lists, certificates_problem = read_certificates(sources.certificates_path)
+		given: bit_set[evidence.Certificate_List]
+		lists, given, certificates_problem = read_certificates(sources.certificates_path)
+		if certificates_problem == "" {
+			certificates_given = given
+		}
 		chain = lists[.Chain]
 		extra.supplied = lists[.Supplied]
 		extra.supplied_chain = lists[.Supplied_Chain]
@@ -312,12 +318,20 @@ check_boot_and_ek :: proc(result: evidence.Attestation, sources: Sources) -> (bo
 		ek.roots_as_of = ekroots.as_of()
 	}
 	ek.certificates_problem = certificates_problem
+	ek.certificates_given = certificates_given
 	return
 }
 
 // The lists of certificates in the file at `path`, put together from the
-// pieces lacd sent; none if they cannot be, and why.
-read_certificates :: proc(path: string) -> (lists: [evidence.Certificate_List][][]u8, problem: string) {
+// pieces lacd sent, and which lists there were pieces of; none if they
+// cannot be, and why.
+read_certificates :: proc(
+	path: string,
+) -> (
+	lists: [evidence.Certificate_List][][]u8,
+	given: bit_set[evidence.Certificate_List],
+	problem: string,
+) {
 	text, err := os.read_entire_file(path, context.allocator)
 	if err != nil {
 		fmt.eprintfln("lac-verify: cannot read %s", path)
@@ -325,9 +339,9 @@ read_certificates :: proc(path: string) -> (lists: [evidence.Certificate_List][]
 	}
 	// In hex, with the rest of each piece.
 	if len(text) > 3 * len(evidence.Certificate_List) * evidence.MAX_CERTIFICATE_LIST {
-		return {}, "too large"
+		return {}, {}, "too large"
 	}
-	lists, _, problem = evidence.assemble_certificates(string(text))
+	lists, given, problem = evidence.assemble_certificates(string(text))
 	return
 }
 

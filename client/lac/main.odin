@@ -294,26 +294,72 @@ fetch_certificates_or_exit :: proc(list: string) {
 	}
 }
 
+// How many times a list is fetched anew if it changes while it is fetched,
+// before lac gives up.
+CERTIFICATE_ATTEMPTS :: 3
+
+// The pieces of one list of certificates, held until all have come: as
+// many as the largest list lacd sends takes (MAX_CERTIFICATE_LIST in
+// evidence/certificates.odin, 256 certificates of 8192 bytes) in pieces of
+// 30000 bytes, each a reply.
+list_buffer: [(256 * 8192 / 30000 + 1) * REPLY_MAX]u8
+
 // Prints every piece of one list of certificates, in order, each as lacd
-// sent it. A list with nothing in it is one piece.
+// sent it. A list with nothing in it is one piece. lacd reads the machine's
+// at every attestation, so a list can change between two pieces: then it is
+// fetched again from the start, and printed only once all its pieces are of
+// the same list.
 fetch_certificates :: proc(list: string) -> (problem: string) {
-	offset := 0
+	for _ in 0 ..< CERTIFICATE_ATTEMPTS {
+		pieces: string
+		changed: bool
+		if pieces, changed, problem = fetch_certificate_pieces(list); problem != "" {
+			return
+		}
+		if !changed {
+			print_reply(pieces)
+			return ""
+		}
+	}
+	return "the list changed each time it was fetched"
+}
+
+// The pieces of one list, one after another, or `changed` if the list
+// changed between two of them.
+fetch_certificate_pieces :: proc(list: string) -> (pieces: string, changed: bool, problem: string) {
+	offset, used := 0, 0
+	first_size, first_digest := 0, ""
 	for {
 		digits: [20]u8
 		reply: string
 		reply, problem = transact(2, "certificates ", list, " ", format_decimal(digits[:], offset))
+		if problem == "bad request" && offset > 0 {
+			// Past the end of a list that has become shorter.
+			return "", true, ""
+		}
 		if problem != "" {
 			return
 		}
 		size, has_size := number_field(reply, `"size":`)
+		digest, has_digest := string_field(reply, `"sha256":"`)
 		hex_length := string_field_length(reply, `"data":"`)
-		if !has_size || hex_length < 0 || hex_length % 2 != 0 || (hex_length == 0 && size > offset) {
-			return "lacd gave no usable answer"
+		if !has_size || !has_digest || hex_length < 0 || hex_length % 2 != 0 || (hex_length == 0 && size > offset) ||
+		   len(reply) > len(list_buffer) - used {
+			return "", false, "lacd gave no usable answer"
 		}
-		print_reply(reply)
+		if offset > 0 && (size != first_size || digest != first_digest) {
+			return "", true, ""
+		}
+		at := used
+		used += copy(list_buffer[used:], reply)
+		if offset == 0 {
+			// From the copy: the reply's buffer is used for the next.
+			first_size = size
+			first_digest, _ = string_field(string(list_buffer[at:used]), `"sha256":"`)
+		}
 		offset += hex_length / 2
 		if offset >= size {
-			return ""
+			return string(list_buffer[:used]), false, ""
 		}
 	}
 }
@@ -332,6 +378,17 @@ number_field :: proc(reply, name: string) -> (value: int, found: bool) {
 		found = true
 	}
 	return
+}
+
+// The string that starts after `name` in `reply`.
+string_field :: proc(reply, name: string) -> (value: string, found: bool) {
+	at := index(reply, name)
+	length := string_field_length(reply, name)
+	if at < 0 || length < 0 {
+		return "", false
+	}
+	start := at + len(name)
+	return reply[start:start + length], true
 }
 
 // How long the string that starts after `name` in `reply` is.

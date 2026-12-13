@@ -779,6 +779,18 @@ if [ -e /dev/tpmrm0 ]; then
 	check "an attestation verifies with them" \
 		eval 'attested --nonce "$nonce" --key "$key" --certificates "$work/certificates" <"$work/attestation" &&
 			! grep -q certificates_problem "$work/verdict"'
+	check "and the verdict names the lists it was given" \
+		grep -q '"certificates_given":\["chain","supplied","supplied_chain"\]' "$work/verdict"
+	grep '"list":"chain"' "$work/certificates" >"$work/certificates.chain"
+	check "a list not passed on is not named, though the machine sent it empty" \
+		eval 'attested --nonce "$nonce" --key "$key" --certificates "$work/certificates.chain" <"$work/attestation" &&
+			grep -q "\"certificates_given\":\[\"chain\"\]" "$work/verdict"'
+	: >"$work/certificates.none"
+	check "an empty --certificates file names none" \
+		eval 'attested --nonce "$nonce" --key "$key" --certificates "$work/certificates.none" <"$work/attestation" &&
+			grep -q "\"certificates_given\":\[\]" "$work/verdict"'
+	check "without --certificates, the verdict does not say" \
+		eval 'attested --nonce "$nonce" --key "$key" <"$work/attestation" && ! grep -q certificates_given "$work/verdict"'
 	head -n 1 "$work/certificates" | sed 's/"sha256":"0/"sha256":"1/; t; s/"sha256":"./"sha256":"0/' >"$work/certificates.changed"
 	tail -n +2 "$work/certificates" >>"$work/certificates.changed"
 	check "certificates that do not match their digest are noticed, and the attestation stays valid" \
@@ -786,6 +798,23 @@ if [ -e /dev/tpmrm0 ]; then
 			grep -q "\"certificates_problem\":\"does not match its digest\"" "$work/verdict"'
 	ask certificates chain 1 "$work/certificates.bad"
 	check "lacd refuses a piece past the end of a list" [ "$asked" = "failed EINVAL" ]
+	# A list that changes between its pieces, from a stand-in for lacd:
+	# lac fetches it again, and gives up if it keeps changing.
+	changing_lac() { # changing_lac <changes>: lac certificates supplied into $work/changing.out
+		"$build/changing" "$work/changing.sock" "$1" >"$work/changing.ready" &
+		local changing=$!
+		wait_for listening "$work/changing.ready"
+		LAC_SOCKET=$work/changing.sock "$build/lac" certificates supplied >"$work/changing.out" 2>"$work/changing.err"
+		local status=$?
+		kill "$changing"
+		wait "$changing" 2>/dev/null
+		return $status
+	}
+	check "lac certificates fetches a list again that changed between its pieces" \
+		eval 'changing_lac 1 && [ "$(grep -c "\"sha256\":\"1\{64\}\"" "$work/changing.out")" = 2 ] &&
+			[ "$(wc -l <"$work/changing.out")" = 2 ]'
+	check "and gives up, saying so, if it keeps changing" \
+		eval '! changing_lac 100 && [ ! -s "$work/changing.out" ] && grep -q "changed each time" "$work/changing.err"'
 
 	check "an attestation is not valid for another key" \
 		eval '! attested --nonce "$nonce" --key "$(new_nonce)$(new_nonce)" <"$work/attestation"'
@@ -1194,6 +1223,11 @@ if [ -e /dev/tpmrm0 ]; then
 		"${as_service[@]}" "$build/lacd" --socket "$work/big.sock" >"$work/big.out" 2>&1 &
 		big_lacd=$!
 		wait_for '"type":"ready"' "$work/big.out"
+		# Asked before lacd has read the chain (it makes the TPM's keys
+		# first), lacd says it is busy rather than that the list is empty.
+		LAC_SOCKET=$work/big.sock "$build/lac" run -- "$build/lac" certificates chain >"$work/big.early" 2>&1
+		check "lacd does not send the chain as empty before it has read it ($(head -c 100 "$work/big.early"))" \
+			eval '! grep -q "\"list\":\"chain\",\"offset\":0,\"size\":0," "$work/big.early"'
 		big_key=$(sed -n 's/.*"type":"key","alg":"ed25519","key":"\([0-9a-f]*\)".*/\1/p' "$work/big.out")
 		big_nonce=$(new_nonce)
 		LAC_SOCKET=$work/big.sock "$build/lac" run -- sh -c '"$1" attest "$2" >"$3" && "$1" certificates >"$4"' \

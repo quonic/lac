@@ -118,7 +118,15 @@ long lac_event_log_of(const char *socket_path, const char *log,
  * in it is one piece of size 0. "lac certificates" fetches every list and
  * prints every piece.
  *
- * Returns as lac_report() does.
+ * lacd reads the machine's lists again at every attestation, so a list can
+ * change between two of its pieces. This fetches one piece and does not
+ * notice: the caller checks that every piece of a list names the same
+ * "size" and "sha256", and if one does not, or a later piece's call returns
+ * -EINVAL because the list became shorter, fetches the list again from
+ * offset 0. "lac certificates" does this.
+ *
+ * Returns as lac_report() does, and -EBUSY if lacd has not read the list
+ * yet, just after it starts, in which case wait a second.
  */
 long lac_certificates(const char *socket_path, const char *list,
 		      uint64_t offset, char *reply, size_t size);

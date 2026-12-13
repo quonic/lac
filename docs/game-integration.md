@@ -214,7 +214,11 @@ machine's TPM and boot. A receiver that checks the TPM's EK certificate
 wants the certificates too: fetch every piece of each of the three lists
 right after the attestation, as with the event logs, and pass them all on.
 `lac certificates` does that and prints them, one per line; an empty list
-is one piece.
+is one piece. lacd reads the machine's lists again at every attestation, so
+a list can change between two of its pieces: every piece of a list must
+name the same `size` and `sha256`, and if one does not, fetch the list again
+from offset 0. `lac certificates` does this; a game that calls
+`lac_certificates()` itself has to.
 
 ## On the wire
 
@@ -239,7 +243,7 @@ lower-case hex digits. The reasons, and what `lac_client` returns for each:
 | `not registered` | `-EPERM` | The asking process is in no session |
 | `too many sessions` | `-EUSERS` | lacd already has as many as it allows |
 | `bad request`, `no such record` | `-EINVAL` | The request was malformed or asked past the end |
-| `busy` | `-EBUSY` | The TPM was asked less than a second ago, or is still busy with another request |
+| `busy` | `-EBUSY` | The TPM was asked less than a second ago, or is still busy with another request, or (for `certificates`) lacd has not read the list yet, just after it starts |
 | `no tpm` | `-ENODEV` | The machine has no usable TPM |
 | `tpm failed` | `-EIO` | The TPM did not do what it was asked |
 | `no event log` | `-ENOENT` | The machine has no such event log, or lacd has not read it yet |

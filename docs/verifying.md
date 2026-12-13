@@ -224,6 +224,7 @@ lac-verify attest … [--certificates <file>] [--ek-roots <directory>] [--ek-roo
 | `issuer_matched_by` | Where the chain verified, how the certificate's issuer was found: `name`, or `key_id` for a certificate the TPM holds (see below) |
 | `roots_as_of` | The date of the collection the built-in roots come from; absent with `--ek-roots` |
 | `certificates_problem` | Why the certificates given with `--certificates` were not used: `malformed`, `unsupported version`, `too large`, `pieces missing or out of order`, `pieces of different lists`, `does not match its digest`; absent if they were, or none were given |
+| `certificates_given` | Which lists the file given with `--certificates` held pieces of, such as `["chain","supplied"]`, or `[]` if it held none; absent without `--certificates`, or where `certificates_problem` is set. A list the machine has nothing in is still one piece, so a list missing here was not passed on: the machine may well have certificates in it |
 | `weak` | `sha1` if the chain verified only by accepting a signature made with SHA-1, or a revocation list signed with SHA-1 was relied on; absent otherwise |
 | `revocation` | Where the chain verified: `revoked`, `good` or `unknown`; see below |
 | `not_before`, `not_after` | The certificate's validity |
@@ -354,7 +355,19 @@ lacd reads the TPM's when it starts, and the machine's at every attestation,
 and serves what it read for the latest one. Each piece names the size and
 SHA-256 of the whole list, so a list that changed while it was fetched, or a
 piece changed or left out, is noticed: the check is then made without any of
-them, and the verdict's `ek` says why as `certificates_problem`.
+them, and the verdict's `ek` says why as `certificates_problem`. Otherwise
+`ek` names the lists there were pieces of as `certificates_given`, so that a
+check that fails for want of a certificate on a firmware TPM can be told
+apart: the machine has none (`supplied` is given, and empty), or the game
+did not pass them on (`supplied` is not given).
+
+If the game asks for a list before lacd has read it, just after lacd
+starts, lacd answers `busy`; the game waits a second and asks again.
+`lac certificates` fetches a list again from the start if it changes
+between two pieces (its `size` or `sha256` differ), at most three times,
+and prints it only once all its pieces are of one list; if it keeps
+changing, it says so and exits with status 1. A game that calls
+`lac_certificates()` itself does the same check.
 
 Nothing vouches for these certificates, any more than when they were in the
 attestation: the quote does not cover them. They count only as the next
