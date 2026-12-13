@@ -277,6 +277,7 @@ dist-bin: $(STATIC)/lacd $(STATIC)/lac $(STATIC)/lac-verify $(STATIC)/lac-ek-fet
 		$$($(ODIN) root)/core/unicode/generated.odin >$(DIST_BIN_DIR)/share/licenses/lac/odin/LICENSE-unicode.txt
 	tail -n 1 $(DIST_BIN_DIR)/share/licenses/lac/odin/LICENSE-unicode.txt | grep -q 'authorization of the copyright holder\.'
 	chmod 0644 $(DIST_BIN_DIR)/share/licenses/lac/odin/LICENSE-unicode.txt
+	install -D -m 0644 packaging/LICENSE-go.txt $(DIST_BIN_DIR)/share/licenses/lac/odin/LICENSE-go.txt
 	install -D -m 0644 packaging/static-licenses.md $(DIST_BIN_DIR)/share/licenses/lac/README.md
 	for d in $(STATIC_LICENSEDIRS); do \
 		install -D -m 0644 -t $(DIST_BIN_DIR)/share/licenses/lac/$$(basename $$d) $$d/* || exit 1; \

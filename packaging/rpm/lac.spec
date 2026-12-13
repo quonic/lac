@@ -45,7 +45,9 @@ Summary:        Linux Anti-Cheat: reports what touches a game, from the kernel
 #   Database, compiled into lacd, lac-verify and lac-ek-fetch
 # Unlicense: the part of Odin's sort from blitsort, compiled into lacd and
 #   lac-verify
-License:        AGPL-3.0-or-later AND GPL-2.0-only AND MPL-2.0 AND Zlib AND Apache-2.0 WITH LLVM-exception AND BSD-1-Clause AND BSL-1.0 AND Unicode-3.0 AND Unlicense
+# BSD-3-Clause: Odin's table of Latin-1 character properties, which follows
+#   Go's, compiled into lacd, lac-verify and lac-ek-fetch
+License:        AGPL-3.0-or-later AND GPL-2.0-only AND MPL-2.0 AND Zlib AND Apache-2.0 WITH LLVM-exception AND BSD-1-Clause AND BSL-1.0 AND Unicode-3.0 AND Unlicense AND BSD-3-Clause
 URL:            https://git.spyingwind.com/quonic/lac
 Source0:        %{url}/releases/download/v%{version}/lac-%{version}.tar.gz
 Source1:        https://github.com/odin-lang/Odin/archive/refs/tags/%{odin_version}.tar.gz#/Odin-%{odin_version}.tar.gz
@@ -120,6 +122,9 @@ cp -p Odin-%{odin_version}/core/compress/deflate/LICENSE-zlib-ng.md LICENSE.odin
 sed -n '/UNICODE LICENSE V3/,/authorization of the copyright holder\./{s/^\t//;p}' \
     Odin-%{odin_version}/core/unicode/generated.odin >LICENSE.odin-unicode
 tail -n 1 LICENSE.odin-unicode | grep -q 'authorization of the copyright holder\.'
+# Odin's table of Latin-1 character properties follows Go's and carries no
+# notice of its own; Go's license is shipped for it, to be safe.
+cp -p packaging/LICENSE-go.txt LICENSE.odin-go
 
 %build
 # Odin is only used to build LAC and is not shipped. build_odin.sh wants
@@ -164,7 +169,7 @@ fi
 %selinux_relabel_post -s %{selinuxtype}
 
 %files
-%license LICENSE LICENSE.bpf LICENSE.client LICENSE.odin LICENSE.odin-compiler-rt LICENSE.odin-zlib-ng LICENSE.odin-unicode
+%license LICENSE LICENSE.bpf LICENSE.client LICENSE.odin LICENSE.odin-compiler-rt LICENSE.odin-zlib-ng LICENSE.odin-unicode LICENSE.odin-go
 %doc README.md docs/*.md
 %{_bindir}/lacd
 %{_bindir}/lac
