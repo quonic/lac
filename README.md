@@ -13,8 +13,10 @@ as cheating.
 - **It sends nothing anywhere.** The game fetches signed reports and passes
   them on to its own server.
 
-**Status:** early. It is tested end to end in VMs, but has not yet been tried
-with a real game under Proton or Wine. See
+**Status:** early. It is tested end to end in VMs, including a Windows
+program of its own under Wine, but has not yet been tried with a real game
+under Proton or Wine. There is a Fedora package, and a tarball of static
+programs for other distributions; neither is published yet. See
 [known limits](docs/known-limits.md).
 
 ## What it reports
@@ -26,20 +28,26 @@ About a registered game and everything it starts:
 - every file mapped as executable, with its hash, executable memory that no
   file backs, and memory made executable after it was written;
 - performance counters, hardware breakpoints and probes aimed at it;
-- outside processes connecting to its unix sockets, such as Wine's server's.
+- changes to the files it has mapped as executable;
+- outside processes connecting to its unix sockets, such as Wine's server's,
+  and its own connections to processes outside it.
 
 About the whole machine, since kernel code can read any process:
 
 - kernel modules and eBPF programs loaded;
 - processes opening a way into kernel or physical memory, such as `/dev/mem`;
+- performance events on a whole CPU that can see into user space, and
+  user-space probes placed anywhere;
 - changes to the kernel's taint flags and lockdown mode;
 - whether an IOMMU keeps devices from reading memory directly.
 
 And about itself: it checks that its hooks still run, that what the kernel
 side sees matches `/proc` and `/sys`, and prints a heartbeat, so that
-silence can be told from being stopped.
+silence can be told from being stopped. Any other process that gets hold of
+its eBPF maps, programs or links, or of lacd itself, is reported too.
 
-Every record and field is described in [records](docs/records.md).
+Every record and field is described in [records](docs/records.md), and in
+JSON Schema in [docs/schema](docs/schema/).
 
 ## How it fits together
 
@@ -63,7 +71,9 @@ Every record and field is described in [records](docs/records.md).
 4. **The server** checks them with `lac-verify`. It can also have the
    machine's TPM vouch for lacd's key, check that the TPM is one its maker
    certified, and replay the TPM's event log to learn what the machine
-   booted.
+   booted. A firmware TPM's certificate, which its maker hands out online,
+   is fetched by the machine's owner with `lac-ek-fetch`, or by the server
+   with `lac-verify ek-url`.
 
 ## For game developers
 
@@ -102,30 +112,40 @@ own license. [Integrating a game](docs/game-integration.md) and
 ## Installing
 
 LAC needs Linux 6.12 or later with BTF and the BPF LSM active (`bpf` in
-`/sys/kernel/security/lsm`). To build and install it:
+`/sys/kernel/security/lsm`). There are three ways in, all described in
+[installing](docs/installing.md):
 
-```sh
-git submodule update --init
-make
-sudo make install
-sudo systemctl daemon-reload
-sudo systemctl enable --now lacd
-```
+- **On Fedora**, the RPM, which for now you build yourself
+  ([packaging/rpm](packaging/rpm/README.md)).
+- **Elsewhere**, a tarball of static programs, made with `make dist-bin`,
+  that unpacks into `/usr/local`.
+- **From the source**, with the tools [building](docs/building.md) lists:
+
+  ```sh
+  git submodule update --init
+  make
+  sudo make install
+  sudo systemctl daemon-reload
+  sudo systemctl enable --now lacd
+  ```
 
 ## Documentation
 
 | Document | For |
 |---|---|
-| [Building and testing](docs/building.md) | Build requirements, VM tests, checking a real machine's TPM |
-| [Installing and running lacd](docs/installing.md) | Installing, the service's privileges, SELinux |
+| [Building and testing](docs/building.md) | Build requirements, tarballs, VM tests, checking a real machine's TPM, refreshing the EK roots |
+| [Installing and running lacd](docs/installing.md) | The package, the tarball, the source, the service's privileges, EK certificates for firmware TPMs, IMA's log, SELinux |
 | [Integrating a game](docs/game-integration.md) | Registering, `lac run`, Proton and the Steam Linux Runtime, the socket protocol |
 | [Verifying evidence](docs/verifying.md) | Checking reports, attestations, the TPM's maker and the boot event log on a server |
 | [Records](docs/records.md) | Every record lacd prints and what its fields mean |
+| [Schemas](docs/schema/) | JSON Schemas of the records, of lac-verify's verdicts and of its state file |
 | [Known limits](docs/known-limits.md) | What LAC does not see or has not been tried with |
+| [Trying a real game under Proton](docs/real-game.md) | The checklist for a run with a real game and Steam |
+| [The Fedora package](packaging/rpm/README.md) | Building, testing and publishing the RPM |
 | [Source layout and licenses](docs/source-layout.md) | What each directory holds and its license |
 
 ## License
 
 `bpf/` is GPL-2.0-only, `client/` is MPL-2.0, and the rest is
-AGPL-3.0-or-later. See [source layout and licenses](docs/source-layout.md)
-for why.
+AGPL-3.0-or-later; the pinned libbpf in `third_party/` keeps its own. See
+[source layout and licenses](docs/source-layout.md) for why.

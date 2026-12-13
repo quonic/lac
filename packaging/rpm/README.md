@@ -2,9 +2,9 @@
 
 `lac.spec` builds LAC from a release tarball made with `make dist`, with the
 Odin release it names built from source first, and the distribution's
-libbpf. It makes three packages: `lac` (lacd, lac, lac-verify and the unit),
-`lac-devel` (the client's header and static library) and `lac-selinux` (the
-policy module, loaded by its scriptlets).
+libbpf. It makes three packages: `lac` (lacd, lac, lac-verify, lac-ek-fetch
+and the units), `lac-devel` (the client's header and static library) and
+`lac-selinux` (the policy module, loaded by its scriptlets).
 
 ## Building it
 
