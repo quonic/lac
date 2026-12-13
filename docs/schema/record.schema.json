@@ -27,13 +27,14 @@
   ],
   "$defs": {
     "version": {
-      "description": "The version of the record format. It changes only when a field of a record changes its meaning or type, or is taken away; see docs/records.md.",
+      "description": "The version of the record format. It changes only when a record changes in a way a receiver written for the old one would misread; see docs/records.md. Lists of values a field takes are open here (x-strict-enum, which a standard validator ignores, lists those lacd prints today), since a later lacd may add values without a new version.",
       "const": 1
     },
     "uint": {"type": "integer", "minimum": 0},
     "number": {
-      "description": "A number lacd takes from the kernel as it is: an inode, a device or a performance event's config, which can use all 64 bits.",
-      "type": "integer"
+      "description": "A number lacd takes from the kernel as it is: an inode, a device or a performance event's config, unsigned, which can use all 64 bits.",
+      "type": "integer",
+      "minimum": 0
     },
     "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
     "hex": {"type": "string", "pattern": "^[0-9a-f]*$"},
@@ -42,7 +43,7 @@
       "properties": {
         "sha256": {"oneOf": [{"$ref": "#/$defs/sha256"}, {"type": "null"}]},
         "hash_error": {
-          "enum": ["gone", "unreadable", "not a regular file", "too large", "memory-backed", "changed", "busy", "no file", "path-too-long"]
+          "type": "string", "x-strict-enum": ["gone", "unreadable", "not a regular file", "too large", "memory-backed", "changed", "busy", "no file", "path-too-long"]
         }
       },
       "required": ["sha256"]
@@ -55,7 +56,7 @@
     "key_names": {
       "oneOf": [{"type": "array", "items": {"$ref": "#/$defs/key_name"}}, {"type": "null"}]
     },
-    "lockdown": {"enum": ["none", "integrity", "confidentiality", null]},
+    "lockdown": {"type": ["string", "null"], "x-strict-enum": ["none", "integrity", "confidentiality", null]},
     "tainted": {"oneOf": [{"$ref": "#/$defs/uint"}, {"type": "null"}]},
     "iommu": {
       "description": "Whether devices reach memory through an IOMMU; null if lacd could not read the IOMMU directories.",
@@ -90,7 +91,7 @@
     },
     "prog_type": {
       "description": "enum bpf_prog_type of the kernel, without its prefix, or other for a number lacd has no name for.",
-      "enum": [
+      "type": "string", "x-strict-enum": [
         "unspec", "socket_filter", "kprobe", "sched_cls", "sched_act", "tracepoint", "xdp",
         "perf_event", "cgroup_skb", "cgroup_sock", "lwt_in", "lwt_out", "lwt_xmit", "sock_ops",
         "sk_skb", "cgroup_device", "sk_msg", "raw_tracepoint", "cgroup_sock_addr", "lwt_seg6local",
@@ -99,7 +100,7 @@
         "other"
       ]
     },
-    "socket_type": {"enum": ["stream", "dgram", "seqpacket", "other"]},
+    "socket_type": {"type": "string", "x-strict-enum": ["stream", "dgram", "seqpacket", "other"]},
     "actor_fields": {
       "description": "The process that caused an event.",
       "properties": {
@@ -160,7 +161,7 @@
       "properties": {
         "version": {"$ref": "#/$defs/version"},
         "type": {"const": "key"},
-        "alg": {"const": "ed25519"},
+        "alg": {"type": "string", "x-strict-enum": ["ed25519"]},
         "key": {"$ref": "#/$defs/sha256"},
         "in_tpm": {"type": "boolean"}
       },
@@ -258,7 +259,7 @@
         "session": {"$ref": "#/$defs/uint"},
         "tgid": {"$ref": "#/$defs/uint"},
         "uid": {"$ref": "#/$defs/uint"},
-        "role": {"enum": ["lacd", "game"]}
+        "role": {"type": "string", "x-strict-enum": ["lacd", "game"]}
       },
       "required": ["session", "tgid", "uid", "role"]
     },
@@ -394,7 +395,7 @@
         {
           "properties": {
             "check": {"const": "module"},
-            "problem": {"enum": ["not_in_proc_modules", "not_in_sysfs", "not_in_kernel_list", "loaded_but_unlisted"]},
+            "problem": {"type": "string", "x-strict-enum": ["not_in_proc_modules", "not_in_sysfs", "not_in_kernel_list", "loaded_but_unlisted"]},
             "name": {"type": "string"}
           },
           "required": ["check", "problem", "name"]
@@ -433,7 +434,7 @@
       "allOf": [{"$ref": "#/$defs/actor_fields"}],
       "properties": {
         "kind": {"const": "access_check"},
-        "access": {"enum": ["attach", "read"]},
+        "access": {"type": "string", "x-strict-enum": ["attach", "read"]},
         "mode": {"$ref": "#/$defs/uint"},
         "session": {"$ref": "#/$defs/uint"},
         "target_tgid": {"$ref": "#/$defs/uint"},
@@ -447,7 +448,7 @@
         "session": {"$ref": "#/$defs/uint"},
         "tgid": {"$ref": "#/$defs/uint"},
         "pid": {"$ref": "#/$defs/uint"},
-        "via": {"enum": ["mmap", "mprotect"]},
+        "via": {"type": "string", "x-strict-enum": ["mmap", "mprotect"]},
         "anonymous": {"type": "boolean"},
         "writable": {"type": "boolean"},
         "suppressed": {"$ref": "#/$defs/uint"}
@@ -458,7 +459,7 @@
       "properties": {
         "kind": {"const": "process"},
         "session": {"$ref": "#/$defs/uint"},
-        "change": {"enum": ["fork", "exec", "exit", "unknown"]},
+        "change": {"type": "string", "x-strict-enum": ["fork", "exec", "exit", "unknown"]},
         "tgid": {"$ref": "#/$defs/uint"},
         "parent_tgid": {"$ref": "#/$defs/uint"}
       },
@@ -511,7 +512,7 @@
       "properties": {
         "kind": {"const": "kernel_access"},
         "access": {
-          "enum": [
+          "type": "string", "x-strict-enum": [
             "dev_mem", "kcore", "msr", "ioport", "pci_access", "kexec", "unsigned_module", "kprobes",
             "bpf_read_kernel", "bpf_write_user", "debugger_read", "debugger_write", "acpi_tables", "mmiotrace",
             "other"
@@ -525,10 +526,10 @@
       "allOf": [{"$ref": "#/$defs/actor_fields"}],
       "properties": {
         "kind": {"const": "bpf_access"},
-        "object": {"enum": ["map", "prog", "link", "other"]},
+        "object": {"type": "string", "x-strict-enum": ["map", "prog", "link", "other"]},
         "id": {"$ref": "#/$defs/uint"},
         "name": {"type": ["string", "null"]},
-        "access": {"enum": ["open", "read", "write", "mmap", "pin", "info", "bind", "other"]},
+        "access": {"type": "string", "x-strict-enum": ["open", "read", "write", "mmap", "pin", "info", "bind", "other"]},
         "writable": {"type": "boolean"}
       },
       "required": ["object", "id", "name", "access", "writable"]
@@ -575,7 +576,7 @@
       "properties": {
         "kind": {"const": "mapped_file_write"},
         "session": {"$ref": "#/$defs/uint"},
-        "change": {"enum": ["open", "write", "truncate", "shared_mapping", "shared_mapping_before", "unknown"]},
+        "change": {"type": "string", "x-strict-enum": ["open", "write", "truncate", "shared_mapping", "shared_mapping_before", "unknown"]},
         "dev": {"$ref": "#/$defs/number"},
         "ino": {"$ref": "#/$defs/number"},
         "size": {"$ref": "#/$defs/number"},

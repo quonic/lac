@@ -200,13 +200,23 @@ attestation and the pieces of event logs and certificates lacd hands out;
 each changes on its own. The version is part of each record as printed, and
 so of what a report's signature covers, like every other field.
 
-The schema leaves records open to fields it does not list, so that a
-receiver that checks records against it accepts what a later lacd adds. A
-record whose `type` it does not list, or an event whose `kind` it does not
-list, does not meet it, nor does a value it does not list; a receiver that
-wants to accept those from a later lacd looks at `type` and `kind` first and
-checks the records it knows. The tests are stricter: a field the schema does
-not list fails them ([building.md](building.md#testing-in-a-vm)).
+The schema leaves records open to what a later lacd of the same version may
+add, so that a receiver that checks records against it, with any validator
+of draft 2020-12, accepts them:
+
+- A field it does not list.
+- A value it does not list, of a field whose values are a list (`access`,
+  `hash_error`, `prog_type` and the like). The schema gives such a field
+  only its type; the values lacd prints today are under `x-strict-enum`, a
+  keyword of LAC's own, which other validators ignore.
+
+A record whose `type` it does not list, or an event whose `kind` it does not
+list, does not meet it, nor does a `mismatch` whose `check` and `problem`
+it does not list for a process (they choose the fields as `kind` does). A
+receiver that wants to accept those from a later lacd looks at `type` and
+`kind` first and checks the records it knows. The tests are stricter: a
+field the schema does not list, or a value not under `x-strict-enum`, fails
+them ([building.md](building.md#testing-in-a-vm)).
 
 ## Events about the kernel
 

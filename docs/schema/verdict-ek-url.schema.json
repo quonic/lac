@@ -4,14 +4,17 @@
   "title": "What lac-verify ek-url prints",
   "description": "With --ek, where AMD and Intel would have the EK certificate; with --cert, where the certificate says its issuer's is. See docs/verifying.md.",
   "type": "object",
-  "anyOf": [
+  "oneOf": [
     {
+      "description": "With --ek. Intel's address is left out for an RSA key whose exponent is not the default one.",
       "properties": {
         "amd": {"type": "string"},
         "intel": {"type": "string"}
-      }
+      },
+      "required": ["amd"]
     },
     {
+      "description": "With --cert.",
       "properties": {
         "issuers": {"type": "array", "items": {"type": "string"}}
       },

@@ -220,3 +220,160 @@ one_of_needs_exactly_one :: proc(t: ^testing.T) {
 	testing.expect_value(t, validate_text(&s, "1.5"), "")
 	testing.expect(t, validate_text(&s, `"1"`) != "")
 }
+
+// A $ref must lead to a schema: not to some other value, nor to a map of
+// properties, whose names would never be checked as keywords.
+@(test)
+a_ref_must_lead_to_a_schema :: proc(t: ^testing.T) {
+	refused := [?]string {
+		`{"description":"d","$ref":"#/description"}`,
+		`{"$defs":{"a":{"enum":[1,2]}},"$ref":"#/$defs/a/enum"}`,
+		`{"properties":{"a":{"type":"integer"}},"$ref":"#/properties"}`,
+		`{"$defs":{"a":{"properties":{"b":true}}},"$ref":"#/$defs/a/properties"}`,
+	}
+	for text in refused {
+		_, problem := load(text, context.temp_allocator)
+		testing.expectf(t, strings.contains(problem, "does not lead to a schema"), "%s: %q", text, problem)
+	}
+	// A member of $defs is checked as a schema, $ref or not.
+	_, not_schema := load(`{"$defs":{"a":1},"$ref":"#/$defs/a"}`, context.temp_allocator)
+	testing.expect(t, strings.contains(not_schema, "a schema is an object or a boolean"), not_schema)
+	// A map of properties is not a schema, so it is not checked as one;
+	// what it holds is.
+	_, problem := load(`{"$defs":{"a":{"properties":{"zzz":{"zzz":1}}}}}`, context.temp_allocator)
+	testing.expect(t, strings.contains(problem, `keyword "zzz"`), problem)
+
+	accepted := [?]string {
+		`{"$ref":"#/$defs/a","$defs":{"a":{"type":"integer"}}}`,
+		`{"properties":{"a":{"type":"integer"}},"items":{"$ref":"#/properties/a"}}`,
+		`{"oneOf":[{"type":"integer"}],"items":{"$ref":"#/oneOf/0"}}`,
+		`{"$defs":{"a/b":{"type":"integer"}},"items":{"$ref":"#/$defs/a~1b"}}`,
+		`{"$defs":{"t":true},"items":{"$ref":"#/$defs/t"}}`,
+	}
+	for text in accepted {
+		s, loaded := load(text, context.temp_allocator)
+		testing.expectf(t, loaded == "", "%s: %q", text, loaded)
+		if loaded == "" && strings.contains(text, "integer") {
+			testing.expect(t, validate_text(&s, `["x"]`) != "", text)
+		}
+	}
+}
+
+// A $ref that comes back to where it started without going further into
+// the instance would be followed for ever; it is refused when loaded.
+@(test)
+a_ref_that_loops_in_place_is_refused :: proc(t: ^testing.T) {
+	looping := [?]string {
+		`{"$ref":"#"}`,
+		`{"$defs":{"a":{"$ref":"#/$defs/b"},"b":{"allOf":[{"$ref":"#/$defs/a"}]}},"$ref":"#/$defs/a"}`,
+		`{"anyOf":[{"type":"null"},{"$ref":"#"}]}`,
+	}
+	for text in looping {
+		_, problem := load(text, context.temp_allocator)
+		testing.expectf(t, strings.contains(problem, "leads back here"), "%s: %q", text, problem)
+	}
+	// Going further into the instance first is fine: a list of lists.
+	s, problem := load(`{"type":"array","items":{"oneOf":[{"type":"integer"},{"$ref":"#"}]}}`, context.temp_allocator)
+	testing.expect_value(t, problem, "")
+	testing.expect_value(t, validate_text(&s, `[1,[2,[3]]]`), "")
+	testing.expect(t, validate_text(&s, `[1,[2,["3"]]]`) != "")
+}
+
+// Integers of 2^63 and more do not wrap round; numbers in a schema that
+// could not be compared exactly are refused.
+@(test)
+large_integers_are_compared_as_they_are :: proc(t: ^testing.T) {
+	unsigned, problem := load(`{"type":"integer","minimum":0}`, context.temp_allocator)
+	testing.expect_value(t, problem, "")
+	testing.expect_value(t, validate_text(&unsigned, "18446744073709551615"), "")
+	testing.expect_value(t, validate_text(&unsigned, "9223372036854775808"), "")
+	testing.expect_value(t, validate_text(&unsigned, "100000000000000000000000"), "")
+	testing.expect(t, strings.contains(validate_text(&unsigned, "-9223372036854775809"), "is below 0"))
+	testing.expect(t, strings.contains(validate_text(&unsigned, "-1"), "-1 is below 0"))
+	testing.expect(t, strings.contains(validate_text(&unsigned, "1.5"), "is not of type"))
+
+	small: Schema
+	small, problem = load(`{"maximum":31}`, context.temp_allocator)
+	testing.expect_value(t, problem, "")
+	testing.expect(t, strings.contains(validate_text(&small, "18446744073709551616"), "is above 31"))
+	testing.expect(t, strings.contains(validate_text(&small, "18446744073709551615"), "is above 31"))
+	testing.expect_value(t, validate_text(&small, "31"), "")
+
+	// In a record: a config of 2^64 - 1 meets the schema, an inode of -1
+	// does not.
+	record := load_named(t, "record")
+	expect_valid(t, &record, GOOD_RECORDS[12])
+	expect_invalid(t, &record, replace(GOOD_RECORDS[16], `"ino":0`, `"ino":-1`), `/ino: -1 is below 0`)
+	expect_invalid(t, &record, replace(GOOD_RECORDS[10], `"seq":42`, `"seq":-42`), `/seq: -42 is below 0`)
+
+	for text in ([]string{`{"maximum":18446744073709551615}`, `{"minimum":-9007199254740992}`, `{"enum":[1,9007199254740993]}`, `{"const":{"a":[1e300]}}`}) {
+		_, problem = load(text, context.temp_allocator)
+		testing.expectf(t, strings.contains(problem, "too large a number"), "%s: %q", text, problem)
+	}
+}
+
+// Strict mode looks inside arrays whose schema says nothing of their items,
+// and inside values whose schema is true: an object there may have no
+// properties.
+@(test)
+strict_mode_looks_inside_what_the_schema_leaves_open :: proc(t: ^testing.T) {
+	s, problem := load(`{"properties":{"a":{"type":"array"},"b":true,"c":{"oneOf":[{"type":"array","items":{"properties":{"d":true}}},{"type":"null"}]}}}`, context.temp_allocator)
+	testing.expect_value(t, problem, "")
+	for text in ([]string{`{"a":[{"zzz":1}]}`, `{"a":[[{"zzz":1}]]}`, `{"b":{"zzz":1}}`, `{"b":[{"zzz":1}]}`, `{"c":[{"d":{"zzz":1}}]}`}) {
+		testing.expectf(t, validate_text(&s, text) == "", "%s is valid when not strict", text)
+		expect_invalid(t, &s, text, "zzz: not described by the schema")
+	}
+	// Items an "items" in an alternative describes count as described.
+	expect_valid(t, &s, `{"a":[1,"x",null,[]],"b":{},"c":[{"d":3}]}`)
+}
+
+// The lists of values a field of a record takes are open, so that a record
+// with a value a later lacd added meets the schema; strict mode, which the
+// tests use, holds them to the values listed.
+@(test)
+value_lists_are_closed_only_in_strict_mode :: proc(t: ^testing.T) {
+	s := load_named(t, "record")
+	event := GOOD_RECORDS[10]
+	newer := replace(event, `"access":"attach"`, `"access":"ptrace"`)
+	testing.expect_value(t, validate_text(&s, newer), "")
+	expect_invalid(t, &s, newer, `/access: "ptrace" is not one of ["attach","read"]`)
+	// Still of the type the list is of.
+	testing.expect(t, strings.contains(validate_text(&s, replace(event, `"access":"attach"`, `"access":1`)), "/access"))
+
+	platform := replace(GOOD_RECORDS[0], `"lockdown":"integrity"`, `"lockdown":"total"`)
+	testing.expect_value(t, validate_text(&s, platform), "")
+	expect_invalid(t, &s, platform, `/lockdown: "total" is not one of`)
+	expect_valid(t, &s, GOOD_RECORDS[1])
+
+	// A type or kind the schema does not list still fails without strict.
+	testing.expect(t, validate_text(&s, replace(HEARTBEAT, `"type":"heartbeat"`, `"type":"pulse"`)) != "")
+	testing.expect(t, validate_text(&s, replace(event, `"kind":"access_check"`, `"kind":"access_checked"`)) != "")
+
+	_, problem := load(`{"x-strict-enum":"a"}`, context.temp_allocator)
+	testing.expect(t, strings.contains(problem, "not an array"), problem)
+}
+
+// What lac-verify ek-url prints: addresses for an EK, issuers for a
+// certificate, or that the EK is malformed, and nothing else.
+@(test)
+ek_url_verdicts_are_one_of_three :: proc(t: ^testing.T) {
+	s := load_named(t, "verdict-ek-url")
+	for text in ([]string{
+		`{"amd":"https://ftpm.amd.com/pki/aia/a9f1"}`,
+		`{"amd":"https://ftpm.amd.com/pki/aia/a9f1","intel":"https://ekop.intel.com/ekcertservice/aowZ%3D"}`,
+		`{"issuers":["http://example.com/ca.crt"]}`,
+		`{"valid":false,"problem":"malformed endorsement key"}`,
+	}) {
+		expect_valid(t, &s, text)
+		testing.expect_value(t, validate_text(&s, text), "")
+	}
+	for text in ([]string{
+		`{"valid":false,"problem":"zzz","whatever":[1]}`,
+		`{}`,
+		`{"intel":"https://ekop.intel.com/ekcertservice/aowZ%3D"}`,
+		`{"amd":1}`,
+		`{"valid":true}`,
+	}) {
+		testing.expectf(t, validate_text(&s, text) != "", "%s meets the schema, without strict", text)
+	}
+}
