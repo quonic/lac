@@ -1011,6 +1011,31 @@ if [ -e /dev/tpmrm0 ]; then
 		"$build/lac-verify" activation --answer "$answer" <"$work/lac.activation"
 	check "an answer is not taken for another" \
 		eval '! "$build/lac-verify" activation --answer "$(new_nonce)$(new_nonce)" <"$work/activation" >/dev/null'
+	# lacd's reply names neither key. The receiver passes the activation the
+	# ak and ek.public of the attestation it is about to trust, and the
+	# answer says whether its challenge was made for those.
+	attested --nonce "$nonce" --key "$key" <"$work/attestation" || not_ok "fixture: attest"
+	trusted_public=$(sed -n 's/.*,"public":"\([0-9a-f]*\)","id":"spki:[0-9a-f]*"}.*/\1/p' "$work/verdict")
+	trusted_id=$(sed -n 's/.*,"public":"[0-9a-f]*","id":"\(spki:[0-9a-f]*\)"}.*/\1/p' "$work/verdict")
+	if [ -n "$trusted_public" ] && [ -n "$trusted_id" ]; then
+		activate "$ak" "$trusted_public" || not_ok "fixture: activate ($asked)"
+		activated() { "$build/lac-verify" activation --answer "$answer" "$@" <"$work/activation" >"$work/activated"; }
+		check "an activation for the attestation's ak and EK names them, and the EK's id" \
+			eval 'activated --ak "$ak" --ek "$trusted_public" &&
+				[ "$(cat "$work/activated")" = "{\"valid\":true,\"ak\":\"$ak\",\"ek\":{\"public\":\"$trusted_public\",\"id\":\"$trusted_id\"}}" ]'
+		digit=0
+		[ "${trusted_public:300:1}" = 0 ] && digit=1
+		check "it is not valid for another EK sent with the same ak" \
+			eval 'activated --ak "$ak" --ek "${trusted_public:0:300}$digit${trusted_public:301}"; [ $? = 1 ] &&
+				grep -q "^{\"valid\":false,\"problem\":\"answer is not for this ak and endorsement key\"}$" "$work/activated"'
+		check "nor for another ak with the same EK" \
+			eval 'activated --ak "04$(new_nonce)$(new_nonce)$(new_nonce)$(new_nonce)" --ek "$trusted_public"; [ $? = 1 ] &&
+				grep -q "\"problem\":\"answer is not for this ak and endorsement key\"" "$work/activated"'
+		check "--ak goes with --ek" \
+			eval 'activated --ak "$ak" 2>/dev/null; [ $? = 2 ]'
+	else
+		echo "skipped - activation for an attestation's EK (its verdict names no EK)"
+	fi
 	# A challenge for another signing key: a software TPM's, say, whose
 	# quotes a cheat wants taken for this TPM's.
 	activate "04$(new_nonce)$(new_nonce)$(new_nonce)$(new_nonce)" "$(ek_public L-1)"

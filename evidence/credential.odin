@@ -296,6 +296,48 @@ parse_challenge :: proc(data: []u8) -> (c: Challenge, ok: bool) {
 	return
 }
 
+// The secret a challenge is made with, for the AK with the point `ak` and
+// the EK with the public area `ek`: 16 random bytes, then the first 16 of
+// the SHA-256 of a label, those bytes, the AK and the EK. The TPM gives back
+// whatever it is handed; the second half lets a receiver that kept only the
+// answer tell, from it alone, which AK and EK it was made for (answer_is_for),
+// so that an answer is not counted for another EK sent with the same AK. The
+// machine never sees the answer before it answers, and 128 random bits are
+// more than it can guess.
+challenge_secret :: proc(ak, ek: []u8, allocator := context.allocator) -> []u8 {
+	secret := make([]u8, CREDENTIAL_SECRET_SIZE, allocator)
+	crypto.rand_bytes(secret[:CREDENTIAL_SECRET_SIZE / 2])
+	tag := answer_tag(secret[:CREDENTIAL_SECRET_SIZE / 2], ak, ek)
+	copy(secret[CREDENTIAL_SECRET_SIZE / 2:], tag[:])
+	return secret
+}
+
+// Whether `answer` is a secret challenge_secret made for this AK and EK.
+// One made otherwise, by a lac-verify from before it was bound to them say,
+// is not.
+answer_is_for :: proc(answer, ak, ek: []u8) -> bool {
+	if len(answer) != CREDENTIAL_SECRET_SIZE {
+		return false
+	}
+	tag := answer_tag(answer[:CREDENTIAL_SECRET_SIZE / 2], ak, ek)
+	return crypto.compare_constant_time(answer[CREDENTIAL_SECRET_SIZE / 2:], tag[:CREDENTIAL_SECRET_SIZE / 2]) == 1
+}
+
+@(private = "file")
+ANSWER_LABEL :: "lac activation answer"
+
+@(private = "file")
+answer_tag :: proc(random, ak, ek: []u8) -> (tag: Digest) {
+	ctx: hash.Context
+	hash.init(&ctx, .SHA256)
+	hash.update(&ctx, transmute([]u8)string(ANSWER_LABEL))
+	hash.update(&ctx, random)
+	hash.update(&ctx, ak)
+	hash.update(&ctx, ek)
+	hash.final(&ctx, tag[:])
+	return
+}
+
 // lacd's reply to "activate <challenge>".
 ACTIVATION_VERSION :: 1
 

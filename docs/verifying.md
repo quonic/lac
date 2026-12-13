@@ -425,10 +425,11 @@ proven twice over:
 So a receiver bans or remembers a TPM by `ek.id` only from a verdict with
 `"valid":true` and `"ek":{"verified":true,…}`, and, with
 [`--state`](#keeping-state), `"activated":true`; without a state, after
-an activation whose `ak` and `ek.public` it kept are both this verdict's
-(see [Activation](#activation)). Banning by an `id` without the
-activation would ban whichever TPM the machine named, perhaps another
-player's.
+`lac-verify activation` with this verdict's `ak` and `ek.public` as `--ak`
+and `--ek` said `"valid":true` (see [Activation](#activation)), or after
+one it remembers whose `ak` and `ek.public` are both this verdict's. Banning by
+an `id` without the activation would ban whichever TPM the machine named,
+perhaps another player's.
 
 `ek.certificate` names the certificate that was checked, not the TPM, and is
 not for this. The machine sends the certificate, and where it is signed with
@@ -544,20 +545,37 @@ long n = lac_activate(NULL, challenge, reply, sizeof(reply));
 and passes the reply back, for:
 
 ```sh
-lac-verify activation --answer <answer> < reply
+lac-verify activation --answer <answer> --ak <ak> --ek <ek public> < reply
 ```
 
-which prints `{"valid":true}` and exits 0 if the reply holds the answer.
+```json
+{"valid":true,"ak":"04c4…","ek":{"public":"0001000b…","id":"spki:9f2e…"}}
+```
+
+with the `ak` and `ek.public` of the attestation the receiver is about to
+trust. It exits 0 if the reply holds the answer and the answer's challenge
+was made for that `ak` and that EK, and names them, with the EK's `id`
+as the attestation's verdict gives it.
 
 An activation counts for the `ak` and the `ek.public` the challenge was made
-from, both, and for no other EK. The receiver keeps them with `answer`, and
-counts a later attestation as activated only if its verdict's `ak` and
-`ek.public` are both the ones it kept. The machine sends the EK unsigned
-with every attestation; one with the same `ak` and another EK is not
-activated, whatever its certificate says, and needs a challenge of its own.
-`lac-verify activation` checks only the reply against the answer; the
-comparison is the receiver's. With [`--state`](#keeping-state),
-lac-verify keeps and compares them itself.
+from, both, and for no other EK. The machine sends the EK unsigned with
+every attestation; one with the same `ak` and another EK is not activated,
+whatever its certificate says, and needs a challenge of its own. lacd's
+reply names neither key, only the answer, so lac-verify tells which keys a
+challenge was for from the answer: half of it is random, the other half is
+made from that half, the `ak` and the EK. With an `ak` or an EK other than
+the challenge's, the activation is not valid:
+
+```json
+{"valid":false,"problem":"answer is not for this ak and endorsement key"}
+```
+
+and it exits 1. `--ak` and `--ek` go together. Without them, lac-verify
+checks only that the reply holds the answer and prints `{"valid":true}`;
+which keys that was for is then the receiver's to keep with the answer and
+compare. An answer from a lac-verify older than this one is not made from
+the keys, and with `--ak` and `--ek` is never valid. With
+[`--state`](#keeping-state), lac-verify keeps and compares the keys itself.
 
 The challenge is the answer encrypted to the EK and bound to the signing
 key's name, as the TPM's `TPM2_MakeCredential` makes it. A TPM gives the
@@ -570,8 +588,9 @@ and a valid activation together say that a TPM its maker certified signed
 the quote.
 
 The signing key is the same every time on the same TPM, so a receiver that
-remembers which `ak` and `ek.public` it has activated together need not do
-it again while both stay the same. lacd makes it
+remembers which `ak` and `ek.public` it has activated together, from the
+verdict of `activation --ak --ek`, need not do it again while a later
+attestation's `ak` and `ek.public` are both the ones it remembers. lacd makes it
 under the TPM's endorsement hierarchy, or under the owner hierarchy where
 the endorsement hierarchy has a password lacd was not given; if both have
 passwords, it makes it under the null hierarchy, which no password locks but

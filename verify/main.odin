@@ -14,7 +14,7 @@ package main
 //                     [--ek-roots D] [--ek-roots-add D] [--ek-cert C]
 //                     [--ek-chain L] [--crl L] [--require R,...] < attestation
 //   lac-verify challenge --ak A --ek E
-//   lac-verify activation --answer S < reply
+//   lac-verify activation --answer S [--ak A --ek E] < reply
 //   lac-verify ek-url --ek E
 //   lac-verify ek-url --cert C
 //
@@ -103,9 +103,12 @@ package main
 // is kept, and "activation" checks lacd's reply against it. See
 // evidence/credential.odin. An activation counts for that AK and that EK
 // only: the machine sends the EK unsigned, and could send another TPM's
-// with the same AK. The receiver keeps both with the answer, and counts a
-// later attestation as activated only if its "ak" and "ek" "public" are
-// both the ones kept; with --state, lac-verify does.
+// with the same AK. The receiver passes "activation" the "ak" and "ek"
+// "public" of the attestation it is about to trust, with --ak and --ek;
+// the answer says which AK and EK its challenge was made for
+// (evidence.answer_is_for), and if they are others the activation is not
+// valid. A valid one's verdict then names them, and the EK's "id". With
+// --state, lac-verify keeps and compares them itself.
 //
 // "ek-url --ek" prints where AMD and Intel, which hand out their firmware
 // TPMs' EK certificates online, would have the certificate for an EK, from
@@ -115,7 +118,6 @@ package main
 // certificate says its issuer's certificate is, {"issuers":["<url>",...]},
 // to fetch for --ek-chain. See evidence/ek_url.odin.
 
-import "core:crypto"
 import "core:fmt"
 import "core:os"
 import "core:strings"
@@ -608,25 +610,39 @@ build_challenge :: proc(ak_text, ek_text: string) -> (challenge_hex, answer_hex:
 		fmt.println(`{"valid":false,"problem":"malformed endorsement key"}`)
 		os.exit(1)
 	}
-	secret: [evidence.CREDENTIAL_SECRET_SIZE]u8
-	crypto.rand_bytes(secret[:])
-	challenge, problem := evidence.make_credential(ek, evidence.ak_name(ak[:]), secret[:])
+	secret := evidence.challenge_secret(ak[:], ek)
+	challenge, problem := evidence.make_credential(ek, evidence.ak_name(ak[:]), secret)
 	if problem != "" {
 		fmt.printfln(`{{"valid":false,"problem":"%s"}}`, problem)
 		os.exit(1)
 	}
-	return evidence.to_hex(challenge), evidence.to_hex(secret[:])
+	return evidence.to_hex(challenge), evidence.to_hex(secret)
 }
 
-// Checks lacd's reply to a challenge, on standard input, against the answer.
+// Checks lacd's reply to a challenge, on standard input, against the answer,
+// and, with --ak and --ek, that the answer is for that AK and EK.
 check_activation :: proc(options: ^map[string]string) -> ! {
 	answer_text, has_answer := take_option(options, "answer")
-	if !has_answer || len(options^) != 0 {
+	ak_text, has_ak := take_option(options, "ak")
+	ek_text, has_ek := take_option(options, "ek")
+	if !has_answer || has_ak != has_ek || len(options^) != 0 {
 		usage()
 	}
 	answer := make([]u8, len(answer_text) / 2)
 	if len(answer) == 0 || !evidence.from_hex(answer_text, answer) {
 		usage()
+	}
+	ak: [evidence.AK_SIZE]u8
+	ek := make([]u8, len(ek_text) / 2)
+	if has_ak {
+		if !evidence.from_hex(ak_text, ak[:]) || ak[0] != 0x04 {
+			fmt.println(`{"valid":false,"problem":"malformed ak"}`)
+			os.exit(1)
+		}
+		if len(ek) == 0 || !evidence.from_hex(ek_text, ek) {
+			fmt.println(`{"valid":false,"problem":"malformed endorsement key"}`)
+			os.exit(1)
+		}
 	}
 	input := read_input()
 	valid, problem := evidence.check_activation(string(input), answer)
@@ -634,7 +650,21 @@ check_activation :: proc(options: ^map[string]string) -> ! {
 		fmt.printfln(`{{"valid":false,"problem":"%s"}}`, problem)
 		os.exit(1)
 	}
-	fmt.println(`{"valid":true}`)
+	if !has_ak {
+		fmt.println(`{"valid":true}`)
+		os.exit(0)
+	}
+	// The reply names neither key, only the secret; the answer says which
+	// AK and EK its challenge was made for.
+	if !evidence.answer_is_for(answer, ak[:], ek) {
+		fmt.println(`{"valid":false,"problem":"answer is not for this ak and endorsement key"}`)
+		os.exit(1)
+	}
+	id := evidence.ek_id(ek)
+	fmt.printfln(
+		`{{"valid":true,"ak":"%s","ek":{{"public":"%s","id":%s}}}}`,
+		evidence.to_hex(ak[:]), evidence.to_hex(ek), fmt.tprintf(`"%s"`, id) if id != "" else "null",
+	)
 	os.exit(0)
 }
 
@@ -652,7 +682,7 @@ usage :: proc() -> ! {
 	fmt.eprintln("                         [--require pcrs[=<registers>],replayed[=<registers>]] < attestation")
 	fmt.eprintln("       lac-verify challenge --ak <tpm key> --ek <endorsement key>")
 	fmt.eprintln("       lac-verify challenge --state <file>")
-	fmt.eprintln("       lac-verify activation --answer <answer> < reply")
+	fmt.eprintln("       lac-verify activation --answer <answer> [--ak <tpm key> --ek <endorsement key>] < reply")
 	fmt.eprintln("       lac-verify activation --state <file> < reply")
 	fmt.eprintln("       lac-verify nonce --state <file>")
 	fmt.eprintln("       lac-verify ek-url --ek <endorsement key>")
