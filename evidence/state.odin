@@ -16,7 +16,7 @@ import "core:encoding/json"
 import "core:fmt"
 import "core:strings"
 
-STATE_VERSION :: 1
+STATE_VERSION :: 2
 
 // Nonces and challenges handed out and not answered yet. Beyond these
 // limits the oldest is forgotten; past its lifetime one is refused.
@@ -66,8 +66,8 @@ State_Heartbeat :: struct {
 	uptime_ns:  i64,
 	// How often lacd says it sends one, 0 if it did not say.
 	interval_s: i64,
-	// When it was seen, on the receiver's clock (seconds since 1970).
-	seen:       i64,
+	// The most drops a heartbeat in this run of lacd has counted.
+	dropped:    i64,
 }
 
 State_Nonce :: struct {
@@ -152,9 +152,18 @@ Heartbeat_Facts :: struct {
 	// The longest time between two heartbeats seen one after the other,
 	// on lacd's clock and per heartbeat between them; -1 if fewer than two.
 	longest_ms:    i64,
-	// Seconds since the last heartbeat was seen, on the receiver's clock;
-	// -1 if none was.
+	// The time from the last heartbeat to when lacd built this reply, on
+	// lacd's clock, in milliseconds and in whole seconds; -1 if no
+	// heartbeat was seen, or if the reply stops short of lacd's newest
+	// record, which may be a later heartbeat.
+	since_ms:      i64,
 	seconds_since: i64,
+	// The most drops the heartbeats of this run of lacd have counted, each
+	// since lacd started; -1 if no heartbeat was seen.
+	dropped:       i64,
+	// Whether a heartbeat in this reply counts more drops than the ones
+	// seen before it, or could not read the count.
+	new_drops:     bool,
 }
 
 State_Report :: struct {
@@ -183,7 +192,8 @@ peek_statement :: proc(text: string) -> (statement: Statement, ok: bool) {
 // Checks a report against the state and, if it is valid, carries the state
 // on past it. `nonce` is the one the receiver says it sent, or "" to take
 // the one in the report, which must then be one the state handed out.
-// `now` is the receiver's clock, in seconds since 1970.
+// `now` is the receiver's clock, in seconds since 1970, which the nonces are
+// timed on; the heartbeats are timed on lacd's.
 //
 // A reply from another run of lacd, or another session of the game, is
 // followed from the start of its log: it is valid only as an answer to a
@@ -236,9 +246,12 @@ check_report :: proc(
 	forget_expired(state, now)
 
 	if new_log {
+		// A new session of the same lacd counts drops from the same start,
+		// so those already seen are not new; a new key is a new run.
+		dropped := state.heartbeat.dropped if result.key == state.key else 0
 		state.key = ""
 		state.iommu = ""
-		state.heartbeat = {}
+		state.heartbeat = {dropped = dropped}
 	}
 	before_iommu := state.iommu
 	state.key = result.key
@@ -259,22 +272,29 @@ check_report :: proc(
 		result.unmet += {.Iommu}
 	}
 
-	result.heartbeat = follow_heartbeats(state, result.records, now)
+	result.heartbeat = follow_heartbeats(state, result.report)
 	facts := result.heartbeat
-	limit := HEARTBEAT_TOLERANCE * facts.interval_s
-	if facts.count == 0 || facts.interval_s <= 0 || facts.seconds_since > limit || facts.longest_ms > limit * 1000 {
+	limit_ms := HEARTBEAT_TOLERANCE * facts.interval_s * 1000
+	if facts.count == 0 || facts.interval_s <= 0 || facts.since_ms > limit_ms || facts.longest_ms > limit_ms {
 		result.unmet += {.Heartbeat}
+	}
+	if facts.new_drops {
+		result.unmet += {.No_Drops}
 	}
 	result.unmet &= required
 	return
 }
 
-// Reads the heartbeat records of a valid reply into the state.
+// Reads the heartbeat records of a valid reply into the state, and measures
+// how long before the reply the last one came, on lacd's clock: the reply's
+// `uptime_ns` against the heartbeat's. That does not depend on when the
+// receiver fetches the reply, so a heartbeat that stopped shows in the
+// first reply built more than two intervals after the last one.
 @(private)
-follow_heartbeats :: proc(state: ^State, records: []string, now: i64) -> (facts: Heartbeat_Facts) {
+follow_heartbeats :: proc(state: ^State, report: Report) -> (facts: Heartbeat_Facts) {
 	facts.longest_ms = -1
 	previous := state.heartbeat
-	for record in records {
+	for record in report.records {
 		value, err := json.parse_string(record, .JSON, true, context.temp_allocator)
 		object, is_object := value.(json.Object)
 		if err != nil || !is_object {
@@ -298,12 +318,28 @@ follow_heartbeats :: proc(state: ^State, records: []string, now: i64) -> (facts:
 			facts.gap += between - 1
 			facts.longest_ms = max(facts.longest_ms, (i64(uptime) - previous.uptime_ns) / i64(between) / 1_000_000)
 		}
-		previous = {count = u64(count), uptime_ns = i64(uptime), interval_s = i64(interval), seen = now}
+		// The count of drops only goes up within a run, and a heartbeat
+		// counts those since lacd started, so a drop shows at the first
+		// heartbeat after it even if the ones in between are lost.
+		dropped := dropped_of(object)
+		facts.new_drops ||= dropped < 0 || dropped > previous.dropped
+		previous = {
+			count      = u64(count),
+			uptime_ns  = i64(uptime),
+			interval_s = i64(interval),
+			dropped    = max(previous.dropped, dropped),
+		}
 	}
 	state.heartbeat = previous
 	facts.count = previous.count
 	facts.interval_s = previous.interval_s
-	facts.seconds_since = max(now - previous.seen, 0) if previous.count > 0 else -1
+	facts.dropped = previous.dropped if previous.count > 0 else -1
+	facts.since_ms = -1
+	facts.seconds_since = -1
+	if previous.count > 0 && report.last == report.latest {
+		facts.since_ms = max(report.uptime_ns - previous.uptime_ns, 0) / 1_000_000
+		facts.seconds_since = facts.since_ms / 1000
+	}
 	return
 }
 
@@ -328,9 +364,14 @@ write_state_facts :: proc(b: ^strings.Builder, result: State_Report) {
 		strings.write_string(b, "null")
 	}
 	if facts.seconds_since >= 0 {
-		fmt.sbprintf(b, `,"seconds_since":%d}}`, facts.seconds_since)
+		fmt.sbprintf(b, `,"seconds_since":%d`, facts.seconds_since)
 	} else {
-		strings.write_string(b, `,"seconds_since":null}`)
+		strings.write_string(b, `,"seconds_since":null`)
+	}
+	if facts.dropped >= 0 {
+		fmt.sbprintf(b, `,"dropped":%d}}`, facts.dropped)
+	} else {
+		strings.write_string(b, `,"dropped":null}`)
 	}
 }
 

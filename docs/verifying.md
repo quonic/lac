@@ -30,7 +30,7 @@ text: the records, one per line (see [records.md](records.md)), then two
 lines from lacd:
 
 ```json
-{"type":"statement","version":1,"session":3,"after":74,"first":75,"last":80,"latest":80,"prev_chain":"172f…","chain":"bdd6…","nonce":"55fe…","key":"e104…"}
+{"type":"statement","version":2,"session":3,"after":74,"first":75,"last":80,"latest":80,"uptime_ns":845021337912,"prev_chain":"172f…","chain":"bdd6…","nonce":"55fe…","key":"e104…"}
 {"type":"signature","alg":"ed25519","sig":"48b9…"}
 ```
 
@@ -46,7 +46,7 @@ It prints a verdict, then the records if the reply is valid, and exits 0 only
 then:
 
 ```json
-{"valid":true,"session":3,"first":75,"last":80,"latest":80,"lost":0,"continuous":true,"checkpoint":false,"key":"e104…","chain":"bdd6…"}
+{"valid":true,"session":3,"first":75,"last":80,"latest":80,"lost":0,"continuous":true,"checkpoint":false,"key":"e104…","chain":"bdd6…","uptime_ns":845021337912}
 ```
 
 The receiver keeps `last`, `key` and `chain` and passes them as `--after`,
@@ -64,6 +64,16 @@ continue the earlier one. It asks again while `last` is below `latest`.
   every game has to register again.
 - `checkpoint` is true when the records reached a checkpoint from an
   attestation and agreed with it; see [below](#the-checkpoint).
+- `uptime_ns` is lacd's clock when it built the reply: nanoseconds since lacd
+  started, the clock its [heartbeats](records.md#heartbeats) give their
+  `uptime_ns` on. It is signed with the rest, so the time from the last
+  heartbeat to the reply can be told from the reply alone, whenever the
+  receiver gets it. The clock does not count time the machine was suspended.
+- A statement of version 1, from a lacd older than `uptime_ns`, is invalid
+  with `unsupported version`; lac-verify checks only the version lacd sends
+  now, so the two are updated together. A version 2 statement without
+  `uptime_ns`, or with one that is not above 0, is invalid with
+  `malformed`.
 
 A valid report says the records are what the holder of that key recorded,
 complete and in order. It does not say who holds the key.
@@ -82,24 +92,58 @@ status is 3 if there are any. The reply is still valid, and `last`, `key` and
 `chain` are still the ones to pass next time.
 
 ```json
-{"valid":true,"session":3,"first":1,"last":80,"latest":80,"lost":0,"continuous":true,"key":"e104…","chain":"bdd6…","unmet":["iommu"]}
+{"valid":true,"session":3,"first":1,"last":80,"latest":80,"lost":0,"continuous":true,"checkpoint":false,"key":"e104…","chain":"bdd6…","uptime_ns":845021337912,"unmet":["iommu"]}
 ```
 
 | Requirement | Met when |
 |---|---|
 | `iommu` | The machine has an IOMMU, every group of devices it has is translated (`DMA` or `DMA-FQ`), blocked or managed by a virtual machine, and none is in passthrough. |
 | `heartbeat` | lacd's heartbeats keep coming; needs [`--state`](#keeping-state), where it is described. |
+| `no-drops` | No heartbeat in the reply counts an event dropped since lacd started, or says lacd could not read the count (`"dropped":null`). With [`--state`](#keeping-state), only drops counted since the last heartbeat seen. See [dropped events](#dropped-events). |
 
 A requirement is unmet if any record in the reply says otherwise, which
 includes a `kernel_state` record from while the receiver was not asking, or if
 the reply starts at the beginning of the log and nothing in it says either
 way. A later reply that says nothing new leaves it met; the receiver has seen
-the state in the earlier ones.
+the state in the earlier ones. `no-drops` differs: a reply without a heartbeat
+leaves it met even from the beginning, since the next heartbeat counts every
+drop since lacd started.
 
 These are self-reported, like the platform record they read. They are one
 reading of the records, for receivers that want it: some machines put a
 device in passthrough on their own, often an integrated graphics chip, and a
 receiver that accepts that reads the `iommu` object itself.
+
+### Dropped events
+
+When events come faster than lacd takes them, for long enough to fill the
+kernel side's 1 MiB buffer, the kernel side drops the ones that do not fit
+and counts them. Every [heartbeat](records.md#heartbeats) gives that count,
+`dropped`, since lacd started; `null` if lacd could not read it. lacd does
+nothing else about a drop: what was dropped is not sent again, and what
+lacd only looks at after an event, such as a snapshot of a process's
+address space after it maps something, is not looked at for an event that was
+dropped. So a `dropped` above 0 means monitoring was incomplete from some
+time before that heartbeat: the records do not show everything that
+happened, and nothing says what is missing. It does not say who caused the
+drops; whatever came in that many events is in the records, as far as it
+was not dropped.
+
+A gap in `seq` means the same in the journal, which has every event. A
+report does not: it leaves out the events about other games, so its `seq`
+numbers have gaps anyway. A receiver goes by `dropped`.
+
+`--require no-drops` reads `dropped` for the receiver. Without a state, a
+reply with a heartbeat that counts any drop is unmet, and since every
+heartbeat counts from lacd's start, so is every later one with a heartbeat,
+until lacd is restarted. With a state, only the reply whose heartbeats count
+more than the last one seen before it is unmet, and the first reply of a run
+of lacd if its heartbeats count any. A new session of the same run (the game
+registered again) does not start the count again: drops counted before it
+began are not new. A reply without a heartbeat says
+nothing about drops and leaves it met. A drop shows at the first heartbeat
+after it, so up to one interval late, in the reply that carries that
+heartbeat; a heartbeat lost in between does not hide it.
 
 ## Attestation
 
@@ -523,7 +567,7 @@ sends both to the game, which asks lacd for the records after `after` with
 that nonce, and checks the reply with:
 
 ```sh
-lac-verify report --state <file> [--require iommu,heartbeat] < reply
+lac-verify report --state <file> [--require iommu,heartbeat,no-drops] < reply
 ```
 
 The file holds what the flags would otherwise carry from one call to the
@@ -537,7 +581,9 @@ same file take turns, and replaces it, by writing a new `<file>.tmp` and
 renaming it, only if the input was valid; the rename is on disk before the
 verdict is printed. Neither is opened through a symbolic link: a `<file>`
 that is one is refused, and a `<file>.tmp` left over is removed first. A
-file that cannot be read, locked or replaced is exit status 2.
+file that cannot be read, locked or replaced is exit status 2, and so is one
+that a lac-verify of another version wrote (`is not a lac-verify state`):
+the file says what version it is, and a new one is needed after an update.
 
 With a state:
 
@@ -560,7 +606,7 @@ With a state:
 - The verdict says what the heartbeats seen so far show:
 
   ```json
-  "heartbeat":{"count":42,"interval_s":10,"gap":0,"longest_ms":10003,"seconds_since":4}
+  "heartbeat":{"count":42,"interval_s":10,"gap":0,"longest_ms":10003,"seconds_since":4,"dropped":0}
   ```
 
   | Field | Meaning |
@@ -569,16 +615,34 @@ With a state:
   | `interval_s` | How often lacd says it sends one |
   | `gap` | Heartbeats missing since the one seen before this reply, because their records were lost |
   | `longest_ms` | The longest time between two heartbeats seen one after the other, on lacd's clock, per heartbeat between them; `null` with fewer than two |
-  | `seconds_since` | How long ago the last one was seen, on the receiver's clock |
+  | `seconds_since` | Whole seconds from the last one to when lacd built this reply, both on lacd's clock: the reply's `uptime_ns` less the heartbeat's. `null` if none was seen, or if the reply stops short of `latest`, since a later heartbeat may be in the records not fetched yet |
+  | `dropped` | The most events the heartbeats of this run of lacd have counted as dropped, each since lacd started; `null` if none was seen. See [dropped events](#dropped-events) |
 
 - `--require heartbeat`, which needs a state, is unmet if no heartbeat of
   this run of lacd has been seen, lacd did not say its interval, the last
-  one was seen more than two intervals ago, or two came more than two
-  intervals apart. A lacd that was paused or held up shows here. One that
+  one came more than two intervals before lacd built the reply, or two came
+  more than two intervals apart, all on lacd's clock. The receiver's clock
+  plays no part, so how often it asks does not change when a stall shows: a
+  heartbeat that stops while lacd still answers is unmet in the first reply
+  lacd builds more than two intervals after the last one. A reply that stops
+  short of `latest` does not judge the time since the last heartbeat; the
+  receiver asks again, and the reply that reaches `latest` does. A player can
+  make records faster than the receiver fetches them, without privileges,
+  for example by opening the game's memory from another process in a loop,
+  which is reported each time; while it
+  does, no reply reaches `latest` and the time since the last heartbeat is
+  not judged. A receiver must therefore set its own bound on how long it
+  goes without a reply that reaches `latest`, and treat passing it as a
+  failure. A lacd that
+  was paused or held up shows here too, as two heartbeats far apart. One that
   stopped answers nothing at all; the game then cannot fetch a report, which
-  the receiver notices by itself.
+  the receiver notices by itself. Without a state, the receiver can compare
+  a verdict's `uptime_ns` with the last heartbeat's itself.
 - `--require iommu` remembers what the last record about the IOMMU said: a
   later reply that says nothing new is unmet if that was.
+- `--require no-drops` remembers how many drops the heartbeats counted, and
+  is unmet only in a reply whose heartbeats count more, or one whose
+  heartbeat could not read the count; see [dropped events](#dropped-events).
 - `attest --state` takes the report key from the state, so a report must have
   been checked first, and the TPM key from the first attestation. The verdict
   adds `"activated"`, whether this TPM key has answered a challenge made with

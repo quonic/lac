@@ -10,6 +10,10 @@ import "core:testing"
 
 NONCE :: "00112233aabbccdd"
 
+// lacd's clock when it builds a report.
+@(private = "file")
+UPTIME_NS :: 7_000_000_000
+
 @(private = "file")
 Fixture :: struct {
 	private_key: ed25519.Private_Key,
@@ -31,7 +35,7 @@ make_fixture :: proc(f: ^Fixture, records: int, limit := 1 << 20) {
 
 @(private = "file")
 fetch :: proc(f: ^Fixture, after: u64, max_bytes := 1 << 16) -> string {
-	report, ok := build_report(&f.log, &f.private_key, after, NONCE, max_bytes, context.temp_allocator)
+	report, ok := build_report(&f.log, &f.private_key, after, NONCE, UPTIME_NS, max_bytes, context.temp_allocator)
 	assert(ok)
 	return report
 }
@@ -51,6 +55,23 @@ a_report_from_the_start_verifies :: proc(t: ^testing.T) {
 	testing.expect_value(t, report.lost, 0)
 	testing.expect_value(t, len(report.records), 5)
 	testing.expect_value(t, report.key, f.key)
+	testing.expect_value(t, report.uptime_ns, UPTIME_NS)
+}
+
+// A statement of the version before lacd's clock was in it, or without the
+// clock, is refused.
+@(test)
+a_statement_without_lacds_clock_is_refused :: proc(t: ^testing.T) {
+	f: Fixture
+	make_fixture(&f, 2)
+	text := fetch(&f, 0)
+	testing.expect(t, strings.contains(text, fmt.tprintf(`"version":2,"session":2,"after":0,"first":1,"last":2,"latest":2,"uptime_ns":%d,`, UPTIME_NS)))
+	older, _ := strings.replace(text, `"version":2,`, `"version":1,`, 1, context.temp_allocator)
+	testing.expect_value(t, verify_report(older, {nonce = NONCE}, context.temp_allocator).problem, "unsupported version")
+
+	unset, ok := build_report(&f.log, &f.private_key, 0, NONCE, 0, 1 << 16, context.temp_allocator)
+	testing.expect(t, ok)
+	testing.expect_value(t, verify_report(unset, {nonce = NONCE}, context.temp_allocator).problem, "malformed")
 }
 
 @(test)
@@ -99,7 +120,7 @@ a_report_with_nothing_new_verifies :: proc(t: ^testing.T) {
 asking_past_the_end_is_refused :: proc(t: ^testing.T) {
 	f: Fixture
 	make_fixture(&f, 3)
-	_, ok := build_report(&f.log, &f.private_key, 4, NONCE, 1 << 16, context.temp_allocator)
+	_, ok := build_report(&f.log, &f.private_key, 4, NONCE, UPTIME_NS, 1 << 16, context.temp_allocator)
 	testing.expect(t, !ok)
 }
 

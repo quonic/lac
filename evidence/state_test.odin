@@ -13,7 +13,10 @@ Run :: struct {
 	key:         string,
 	log:         Log,
 	heartbeats:  u64,
+	// lacd's clock: nanoseconds since it started.
 	uptime_ns:   i64,
+	// The most of the records one reply holds.
+	max_bytes:   int,
 }
 
 @(private = "file")
@@ -23,6 +26,8 @@ start_run :: proc(r: ^Run, session: u64 = 2) {
 	ed25519.private_key_public_bytes(&r.private_key, key[:])
 	r.key = strings.clone(to_hex(key[:]), context.temp_allocator)
 	log_init(&r.log, key[:], session, 1 << 20, context.temp_allocator)
+	r.uptime_ns = 1_000_000
+	r.max_bytes = 1 << 16
 }
 
 @(private = "file")
@@ -32,17 +37,30 @@ add :: proc(r: ^Run, records: ..string) {
 	}
 }
 
-// A heartbeat `seconds` after the last one, every second by lacd's word.
+// Time passing on lacd's clock, with no heartbeat.
 @(private = "file")
-beat :: proc(r: ^Run, seconds: i64 = 1, skip: u64 = 0) {
+wait :: proc(r: ^Run, ms: i64) {
+	r.uptime_ns += ms * 1_000_000
+}
+
+// A heartbeat `seconds` after the last one, every second by lacd's word,
+// counting `dropped` events dropped since lacd started.
+@(private = "file")
+beat :: proc(r: ^Run, seconds: i64 = 1, skip: u64 = 0, dropped: i64 = 0) {
 	r.heartbeats += 1 + skip
 	r.uptime_ns += seconds * 1_000_000_000
-	add(r, fmt.tprintf(`{{"type":"heartbeat","count":%d,"uptime_ns":%d,"interval_s":1,"last_seq":null}}`, r.heartbeats, r.uptime_ns))
+	add(
+		r,
+		fmt.tprintf(
+			`{{"type":"heartbeat","count":%d,"uptime_ns":%d,"interval_s":1,"last_seq":null,"dropped":%d}}`,
+			r.heartbeats, r.uptime_ns, dropped,
+		),
+	)
 }
 
 @(private = "file")
 reply :: proc(r: ^Run, after: u64, nonce: string) -> string {
-	text, ok := build_report(&r.log, &r.private_key, after, nonce, 1 << 16, context.temp_allocator)
+	text, ok := build_report(&r.log, &r.private_key, after, nonce, r.uptime_ns, r.max_bytes, context.temp_allocator)
 	assert(ok)
 	return text
 }
@@ -238,14 +256,16 @@ heartbeats_are_followed_across_reports :: proc(t: ^testing.T) {
 	testing.expect_value(t, steady.heartbeat.seconds_since, 0)
 	testing.expect_value(t, steady.unmet, Requirements{})
 
-	// Nothing new for a while, on the receiver's clock.
+	// Nothing new for a while, on lacd's clock.
 	add(&r, `{"type":"test"}`)
-	quiet := fetch_with(&state, &r, 1003 + HEARTBEAT_TOLERANCE, {.Heartbeat})
+	wait(&r, HEARTBEAT_TOLERANCE * 1000)
+	quiet := fetch_with(&state, &r, 1004, {.Heartbeat})
 	testing.expect_value(t, quiet.heartbeat.seconds_since, 2)
 	testing.expect_value(t, quiet.heartbeat.longest_ms, -1)
 	testing.expect_value(t, quiet.unmet, Requirements{})
 	add(&r, `{"type":"test"}`)
-	stopped := fetch_with(&state, &r, 1003 + HEARTBEAT_TOLERANCE + 1, {.Heartbeat})
+	wait(&r, 1000)
+	stopped := fetch_with(&state, &r, 1005, {.Heartbeat})
 	testing.expect_value(t, stopped.heartbeat.count, 3)
 	testing.expect_value(t, stopped.heartbeat.seconds_since, 3)
 	testing.expect_value(t, stopped.unmet, Requirements{.Heartbeat})
@@ -255,7 +275,7 @@ heartbeats_are_followed_across_reports :: proc(t: ^testing.T) {
 
 	// lacd was held up: the next one came 5 s after the one before, on
 	// its own clock, though it is here now.
-	beat(&r, 5)
+	beat(&r, 5 - HEARTBEAT_TOLERANCE - 1)
 	paused := fetch_with(&state, &r, 1011, {.Heartbeat})
 	testing.expect_value(t, paused.heartbeat.count, 4)
 	testing.expect_value(t, paused.heartbeat.longest_ms, 5000)
@@ -272,6 +292,183 @@ heartbeats_are_followed_across_reports :: proc(t: ^testing.T) {
 	testing.expect_value(t, skipped.unmet, Requirements{})
 }
 
+// lacd's heartbeats stop while it still answers: the first reply it builds
+// more than two intervals after the last heartbeat shows it, however soon
+// the receiver asks. The receiver's clock stands still here.
+@(test)
+a_stopped_heartbeat_is_unmet_in_the_first_reply_after_two_intervals :: proc(t: ^testing.T) {
+	r: Run
+	start_run(&r)
+	beat(&r)
+	beat(&r)
+	state := new_state()
+	testing.expect_value(t, fetch_with(&state, &r, 100, {.Heartbeat}).unmet, Requirements{})
+
+	add(&r, `{"type":"test"}`)
+	wait(&r, HEARTBEAT_TOLERANCE * 1000)
+	due := fetch_with(&state, &r, 100, {.Heartbeat})
+	testing.expect_value(t, due.heartbeat.since_ms, HEARTBEAT_TOLERANCE * 1000)
+	testing.expect_value(t, due.unmet, Requirements{})
+
+	// A millisecond later, in a reply with nothing new.
+	wait(&r, 1)
+	late := fetch_with(&state, &r, 100, {.Heartbeat})
+	testing.expect_value(t, late.first, late.last + 1)
+	testing.expect_value(t, late.heartbeat.count, 2)
+	testing.expect_value(t, late.heartbeat.since_ms, HEARTBEAT_TOLERANCE * 1000 + 1)
+	testing.expect_value(t, late.heartbeat.seconds_since, HEARTBEAT_TOLERANCE)
+	testing.expect_value(t, late.unmet, Requirements{.Heartbeat})
+	b := strings.builder_make(context.temp_allocator)
+	write_state_facts(&b, late)
+	testing.expect_value(t, strings.to_string(b), `,"heartbeat":{"count":2,"interval_s":1,"gap":0,"longest_ms":null,"seconds_since":2,"dropped":0}`)
+
+	// The heartbeat that comes at last says how late it was, and the one
+	// after it on time meets it again.
+	beat(&r, 0)
+	resumed := fetch_with(&state, &r, 100, {.Heartbeat})
+	testing.expect_value(t, resumed.heartbeat.seconds_since, 0)
+	testing.expect_value(t, resumed.heartbeat.longest_ms, HEARTBEAT_TOLERANCE * 1000 + 1)
+	testing.expect_value(t, resumed.unmet, Requirements{.Heartbeat})
+	beat(&r)
+	testing.expect_value(t, fetch_with(&state, &r, 100, {.Heartbeat}).unmet, Requirements{})
+}
+
+// A reply that stops short of lacd's newest record may leave out a later
+// heartbeat, so how long ago the last one came is only said of a reply that
+// reaches the newest record.
+@(test)
+a_reply_that_stops_short_does_not_say_how_long_ago :: proc(t: ^testing.T) {
+	r: Run
+	start_run(&r)
+	r.max_bytes = 4096
+	padding := strings.repeat("x", 500, context.temp_allocator)
+	for i in 0 ..< 60 {
+		add(&r, fmt.tprintf(`{{"type":"test","padding":"%s"}}`, padding))
+		if i % 5 == 4 {
+			beat(&r)
+		}
+	}
+	state := new_state()
+	replies := 0
+	for {
+		result := fetch_with(&state, &r, 100, {.Heartbeat})
+		testing.expect_value(t, result.problem, "")
+		replies += 1
+		if result.last < result.latest {
+			testing.expect_value(t, result.heartbeat.seconds_since, -1)
+			testing.expect_value(t, result.unmet, Requirements{})
+			continue
+		}
+		testing.expect_value(t, result.heartbeat.count, 12)
+		testing.expect_value(t, result.heartbeat.seconds_since, 0)
+		testing.expect_value(t, result.unmet, Requirements{})
+		break
+	}
+	testing.expect(t, replies > 2)
+}
+
+// Each heartbeat counts the events dropped since lacd started. With a
+// state, no-drops is unmet in the reply whose heartbeats count more than
+// the ones before, and met again after.
+@(test)
+a_drop_is_unmet_in_the_reply_that_shows_it :: proc(t: ^testing.T) {
+	r: Run
+	start_run(&r)
+	beat(&r)
+	state := new_state()
+	first := fetch_with(&state, &r, 10, {.No_Drops})
+	testing.expect_value(t, first.heartbeat.dropped, 0)
+	testing.expect_value(t, first.unmet, Requirements{})
+
+	beat(&r, dropped = 3)
+	beat(&r, dropped = 3)
+	dropped := fetch_with(&state, &r, 11, {.No_Drops, .Heartbeat})
+	testing.expect_value(t, dropped.heartbeat.dropped, 3)
+	testing.expect_value(t, dropped.unmet, Requirements{.No_Drops})
+	b := strings.builder_make(context.temp_allocator)
+	write_state_facts(&b, dropped)
+	testing.expect(t, strings.has_suffix(strings.to_string(b), `,"seconds_since":0,"dropped":3}`))
+
+	// No more since: met again, with a heartbeat and without one.
+	beat(&r, dropped = 3)
+	testing.expect_value(t, fetch_with(&state, &r, 12, {.No_Drops}).unmet, Requirements{})
+	add(&r, `{"type":"test"}`)
+	quiet := fetch_with(&state, &r, 13, {.No_Drops})
+	testing.expect_value(t, quiet.heartbeat.dropped, 3)
+	testing.expect_value(t, quiet.unmet, Requirements{})
+
+	// The heartbeat that counted them was lost; the next one still shows
+	// them, since it counts from lacd's start.
+	beat(&r, skip = 1, dropped = 5)
+	skipped := fetch_with(&state, &r, 14, {.No_Drops})
+	testing.expect_value(t, skipped.heartbeat.gap, 1)
+	testing.expect_value(t, skipped.unmet, Requirements{.No_Drops})
+
+	// A count lacd could not read may hide a drop.
+	r.heartbeats += 1
+	r.uptime_ns += 1_000_000_000
+	add(&r, fmt.tprintf(`{{"type":"heartbeat","count":%d,"uptime_ns":%d,"interval_s":1,"dropped":null}}`, r.heartbeats, r.uptime_ns))
+	testing.expect_value(t, fetch_with(&state, &r, 15, {.No_Drops}).unmet, Requirements{.No_Drops})
+	beat(&r, dropped = 5)
+	testing.expect_value(t, fetch_with(&state, &r, 16, {.No_Drops}).unmet, Requirements{})
+
+	// Without asking, it is only a fact.
+	beat(&r, dropped = 9)
+	unasked := fetch_with(&state, &r, 17)
+	testing.expect_value(t, unasked.heartbeat.dropped, 9)
+	testing.expect_value(t, unasked.unmet, Requirements{})
+}
+
+// The first reply of a run of lacd shows the drops since it started; a
+// restarted lacd counts from 0 again.
+@(test)
+drops_are_counted_from_the_start_of_a_run :: proc(t: ^testing.T) {
+	old: Run
+	start_run(&old)
+	beat(&old, dropped = 2)
+	state := new_state()
+	testing.expect_value(t, fetch_with(&state, &old, 10, {.No_Drops}).unmet, Requirements{.No_Drops})
+	testing.expect_value(t, state.heartbeat.dropped, 2)
+
+	restarted: Run
+	start_run(&restarted)
+	beat(&restarted, dropped = 1)
+	state.last = 0
+	result := fetch_with(&state, &restarted, 20, {.No_Drops})
+	testing.expect_value(t, result.previous_key, old.key)
+	testing.expect_value(t, result.heartbeat.dropped, 1)
+	testing.expect_value(t, result.unmet, Requirements{.No_Drops})
+	beat(&restarted, dropped = 1)
+	testing.expect_value(t, fetch_with(&state, &restarted, 21, {.No_Drops}).unmet, Requirements{})
+}
+
+// A new session of the same lacd sees the drops counted before it began in
+// its first heartbeat; they are not new.
+@(test)
+drops_before_a_new_session_of_the_same_run_are_not_new :: proc(t: ^testing.T) {
+	r: Run
+	start_run(&r, 2)
+	beat(&r, dropped = 5)
+	state := new_state()
+	testing.expect_value(t, fetch_with(&state, &r, 10, {.No_Drops}).unmet, Requirements{.No_Drops})
+
+	again := r
+	key: [KEY_SIZE]u8
+	from_hex(r.key, key[:])
+	log_init(&again.log, key[:], 5, 1 << 20, context.temp_allocator)
+	beat(&again, dropped = 5)
+	state.last = 0
+	result := fetch_with(&state, &again, 11, {.No_Drops})
+	testing.expect_value(t, result.problem, "")
+	testing.expect_value(t, result.previous_session, 2)
+	testing.expect_value(t, result.heartbeat.dropped, 5)
+	testing.expect_value(t, result.unmet, Requirements{})
+
+	// One more drop in the new session is.
+	beat(&again, dropped = 6)
+	testing.expect_value(t, fetch_with(&state, &again, 12, {.No_Drops}).unmet, Requirements{.No_Drops})
+}
+
 // lacd's count only goes up, so a heartbeat whose count does not is not
 // one lacd sent: it neither takes the state back nor counts as recent.
 @(test)
@@ -281,8 +478,9 @@ a_heartbeat_that_does_not_count_up_is_passed_over :: proc(t: ^testing.T) {
 	add(
 		&r,
 		`{"type":"heartbeat","count":5,"uptime_ns":5000000000,"interval_s":1}`,
-		`{"type":"heartbeat","count":3,"uptime_ns":9000000000,"interval_s":1}`,
+		`{"type":"heartbeat","count":3,"uptime_ns":6000000000,"interval_s":1}`,
 	)
+	r.uptime_ns = 6_000_000_000
 	state := new_state()
 	result := fetch_with(&state, &r, 100, {.Heartbeat})
 	testing.expect_value(t, result.problem, "")
@@ -291,8 +489,9 @@ a_heartbeat_that_does_not_count_up_is_passed_over :: proc(t: ^testing.T) {
 	testing.expect_value(t, state.heartbeat.uptime_ns, 5_000_000_000)
 
 	// Nor in a later reply, where it would make the heartbeat look fresh.
-	add(&r, `{"type":"heartbeat","count":5,"uptime_ns":9000000000,"interval_s":1}`)
-	later := fetch_with(&state, &r, 100 + HEARTBEAT_TOLERANCE + 1, {.Heartbeat})
+	add(&r, `{"type":"heartbeat","count":5,"uptime_ns":7000000000,"interval_s":1}`)
+	r.uptime_ns = (5 + HEARTBEAT_TOLERANCE + 1) * 1_000_000_000
+	later := fetch_with(&state, &r, 101, {.Heartbeat})
 	testing.expect_value(t, later.problem, "")
 	testing.expect_value(t, later.heartbeat.count, 5)
 	testing.expect_value(t, later.heartbeat.seconds_since, HEARTBEAT_TOLERANCE + 1)
@@ -485,6 +684,8 @@ the_state_keeps_an_attested_checkpoint_until_a_report_reaches_it :: proc(t: ^tes
 	forged: Run
 	forged.private_key = r.private_key
 	forged.key = r.key
+	forged.uptime_ns = r.uptime_ns
+	forged.max_bytes = r.max_bytes
 	key: [KEY_SIZE]u8
 	ed25519.private_key_public_bytes(&r.private_key, key[:])
 	log_init(&forged.log, key[:], 2, 1 << 20, context.temp_allocator)

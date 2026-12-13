@@ -658,6 +658,7 @@ check "and who did it" in_report "$poke_actor"
 
 # One more reply, to see that a changed one does not pass.
 nonce=$(new_nonce)
+last_beat=$(grep '"type":"heartbeat"' "$events" | tail -n 1 | sed 's/.*"uptime_ns":\([0-9]*\),.*/\1/')
 ask report "$before" "$nonce" "$work/reply" || not_ok "fixture: report"
 verify() { "$build/lac-verify" report "$@" >"$work/verdict"; }
 check "an unchanged reply verifies" verify --nonce "$nonce" --after "$before" <"$work/reply"
@@ -666,6 +667,15 @@ rejected() { # rejected <problem> <lac-verify arguments...>: reads the reply on 
 	shift
 	! verify "$@" && grep -q "\"valid\":false,\"problem\":\"$problem\"" "$work/verdict"
 }
+# The statement says when lacd built the reply, on the clock of its
+# heartbeats: after the last heartbeat lacd printed before it was asked.
+statement_uptime=$(sed -n 's/^{"type":"statement","version":2,.*,"uptime_ns":\([0-9]*\),.*/\1/p' "$work/reply")
+check "a reply's statement gives lacd's clock, after the heartbeat before it ($last_beat < $statement_uptime)" \
+	eval '[ -n "$statement_uptime" ] && [ -n "$last_beat" ] && [ "$statement_uptime" -gt "$last_beat" ]'
+check "and the verdict passes it on" [ "$(verdict uptime_ns)" = "$statement_uptime" ]
+sed '/^{"type":"statement"/s/"uptime_ns":/"uptime_ns":1/' "$work/reply" >"$work/changed"
+check "a reply whose clock was changed is rejected" \
+	rejected "bad signature" --nonce "$nonce" --after "$before" <"$work/changed"
 sed "s/\"actor_comm\":\"poke\"/\"actor_comm\":\"bash\"/" "$work/reply" >"$work/changed"
 check "a reply with a changed record is rejected" \
 	rejected "records do not match the signed chain" --nonce "$nonce" --after "$before" <"$work/changed"
@@ -1889,6 +1899,7 @@ wait_for '"type":"ready"' "$work/restarted.jsonl" || not_ok "fixture: lacd start
 new_key=$(sed -n 's/.*"type":"key","alg":"ed25519","key":"\([0-9a-f]*\)".*/\1/p' "$work/restarted.jsonl")
 coproc REPORTER { "$build/reporter" "$socket" 2>"$work/reporter.err"; }
 read -r -t 4 line <&"${REPORTER[0]}" || not_ok "fixture: the reporter registers again"
+rpid=$(tr ' ' '\n' <<<"$line" | sed -n 's/^pid=\([0-9]*\)$/\1/p')
 
 check "lacd states its heartbeat interval" \
 	wait_for '"type":"heartbeat","count":1,"uptime_ns":[0-9]*,"interval_s":1,' "$work/restarted.jsonl"
@@ -1922,7 +1933,7 @@ require_heartbeat() {
 wait_for '"type":"heartbeat","count":3,' "$work/restarted.jsonl"
 check "heartbeats that keep coming meet --require heartbeat" require_heartbeat 0
 check "and the verdict says what they were" \
-	grep -q '"heartbeat":{"count":[3-9],"interval_s":1,"gap":0,"longest_ms":[0-9]*,"seconds_since":[0-2]}' "$work/verdict"
+	grep -q '"heartbeat":{"count":[3-9],"interval_s":1,"gap":0,"longest_ms":[0-9]*,"seconds_since":[0-2],"dropped":0}' "$work/verdict"
 # lacd held up for longer than two of its intervals, and let go again.
 kill -STOP "$lacd"
 sleep 3.5
@@ -1934,6 +1945,43 @@ check "and the verdict names it, and says how far apart they came" \
 grep -o '"heartbeat":{[^}]*}' "$work/verdict"
 sleep 1.1
 check "and once they come again, it is met again" require_heartbeat 0
+
+# require_all <requirement>: fetches until the receiver has every record,
+# checking each reply with --require <requirement>, and leaves their exit
+# statuses in $statuses.
+require_all() {
+	statuses=
+	for _ in $(seq 50); do
+		request && ask report "$request_after" "$snonce" "$work/reply" || return 1
+		stateful report --require "$1" <"$work/reply"
+		statuses="$statuses $?"
+		[ "$(verdict valid)" = true ] || return 1
+		[ "$(verdict last)" = "$(verdict latest)" ] && return 0
+	done
+	return 1
+}
+met_in_all() { [ -n "$statuses" ] && [ -z "${statuses//[ 0]/}" ]; }
+check "heartbeats that count no dropped events meet --require no-drops" eval 'require_all no-drops && met_in_all'
+# Events that come while lacd is held up fill the kernel side's buffer, and
+# the ones after are dropped. Opening the game's memory is reported every
+# time.
+kill -STOP "$lacd"
+for _ in $(seq 20000); do : <"/proc/$rpid/mem"; done 2>/dev/null
+kill -CONT "$lacd"
+check "events that came while lacd was held up are dropped, and the next heartbeat counts them" \
+	wait_for '"type":"heartbeat",.*"dropped":[1-9]' "$work/restarted.jsonl"
+check "the reply with that heartbeat does not meet --require no-drops" \
+	eval 'require_all no-drops && [[ $statuses == *3* ]]'
+check "and the verdict says how many were dropped" grep -q '"seconds_since":[0-9]*,"dropped":[1-9][0-9]*}' "$work/verdict"
+grep -o '"heartbeat":{[^}]*}' "$work/verdict"
+after_drops=$(verdict last)
+sleep 1.1
+check "a later heartbeat that counts no more meets it again" eval 'require_all no-drops && met_in_all'
+nonce=$(new_nonce)
+ask report "$after_drops" "$nonce" "$work/reply" || not_ok "fixture: report"
+check "without a state, a reply whose heartbeat counts a drop since lacd started does not meet it" \
+	eval '"$build/lac-verify" report --nonce "$nonce" --after "$after_drops" --require no-drops <"$work/reply" >"$work/verdict"
+		[ $? = 3 ] && grep -q "\"unmet\":\[\"no-drops\"\]}$" "$work/verdict"'
 
 if [ -e /dev/tpmrm0 ]; then
 	request || not_ok "fixture: lac-verify nonce"
