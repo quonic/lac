@@ -8,9 +8,10 @@ directory. The source of LAC, which builds these programs again with
 
 | Program | LAC's code | Linked in |
 |---|---|---|
-| `lacd` | AGPL-3.0-or-later; its eBPF programs GPL-2.0-only | libbpf, libelf, zlib, zstd, the GNU C library, Odin's core library with its parts from compiler-rt and zlib-ng |
+| `lacd` | AGPL-3.0-or-later; its eBPF programs GPL-2.0-only | libbpf, libelf, zlib, zstd, the GNU C library, Odin's core library with its parts from compiler-rt, zlib-ng, fiat-crypto and BearSSL, fast_float and Zmij, the Unicode Character Database and blitsort |
 | `lac` | MPL-2.0 | Odin's core library (no C library) |
-| `lac-verify`, `lac-ek-fetch` | AGPL-3.0-or-later | the GNU C library, Odin's core library with its part from compiler-rt |
+| `lac-verify` | AGPL-3.0-or-later | the GNU C library, Odin's core library with its parts from compiler-rt, fiat-crypto and BearSSL, fast_float and Zmij, the Unicode Character Database and blitsort |
+| `lac-ek-fetch` | AGPL-3.0-or-later | the GNU C library, Odin's core library with its parts from compiler-rt, fast_float and Zmij, and the Unicode Character Database |
 | `liblac_client.a`, `lac_client.h` | MPL-2.0 | nothing |
 | `lac.pp`, the units | AGPL-3.0-or-later | nothing |
 
@@ -23,6 +24,10 @@ directory. The source of LAC, which builds these programs again with
 | Odin's core library | Zlib | `odin/LICENSE` |
 | The part of Odin's runtime from LLVM's compiler-rt (`runtime.fixuint` and `runtime.fixint`, which turn floats into 128-bit integers) | Apache-2.0 WITH LLVM-exception | `odin/LICENSE-compiler-rt.txt` |
 | The part of Odin's deflate from zlib-ng | Zlib | `odin/LICENSE-zlib-ng.md` |
+| The parts of Odin's `core:crypto` from fiat-crypto (field arithmetic) and BearSSL (big integers, RSA, AES, constant-time helpers) | BSD-1-Clause | none: it asks for its notice only in source, which Odin's files keep |
+| The parts of Odin's `core:strconv` from fast_float and Zmij (reading and writing floats) | BSL-1.0 | none: it asks for nothing in compiled programs |
+| Odin's Unicode tables, generated from the Unicode Character Database | Unicode-3.0 | `odin/LICENSE-unicode.txt`, taken from Odin's `core/unicode/generated.odin` |
+| The part of Odin's sort from blitsort | Unlicense | none: it asks for nothing |
 | libelf, from elfutils | GPL-2.0-or-later OR LGPL-3.0-or-later | `elfutils-libelf/`, from the building machine |
 | zstd | BSD-3-Clause OR GPL-2.0-only | `libzstd/`, from the building machine |
 | the GNU C library | LGPL-2.1-or-later, and the notices in its `LICENSES` | `glibc/`, from the building machine |

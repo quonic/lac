@@ -36,7 +36,16 @@ Summary:        Linux Anti-Cheat: reports what touches a game, from the kernel
 # Apache-2.0 WITH LLVM-exception: the part of Odin's runtime that comes from
 #   compiler-rt (its float to 128-bit integer conversions), compiled into
 #   lacd, lac-verify and lac-ek-fetch
-License:        AGPL-3.0-or-later AND GPL-2.0-only AND MPL-2.0 AND Zlib AND Apache-2.0 WITH LLVM-exception
+# BSD-1-Clause: the parts of Odin's core:crypto from fiat-crypto and BearSSL
+#   (field arithmetic, big integers, RSA, AES, constant-time helpers),
+#   compiled into lacd and lac-verify
+# BSL-1.0: Odin's float parsing and formatting (from fast_float and Zmij),
+#   compiled into lacd, lac-verify and lac-ek-fetch
+# Unicode-3.0: Odin's Unicode tables, generated from the Unicode Character
+#   Database, compiled into lacd, lac-verify and lac-ek-fetch
+# Unlicense: the part of Odin's sort from blitsort, compiled into lacd and
+#   lac-verify
+License:        AGPL-3.0-or-later AND GPL-2.0-only AND MPL-2.0 AND Zlib AND Apache-2.0 WITH LLVM-exception AND BSD-1-Clause AND BSL-1.0 AND Unicode-3.0 AND Unlicense
 URL:            https://git.spyingwind.com/quonic/lac
 Source0:        %{url}/releases/download/v%{version}/lac-%{version}.tar.gz
 Source1:        https://github.com/odin-lang/Odin/archive/refs/tags/%{odin_version}.tar.gz#/Odin-%{odin_version}.tar.gz
@@ -106,6 +115,11 @@ cp -p client/LICENSE LICENSE.client
 cp -p Odin-%{odin_version}/LICENSE LICENSE.odin
 cp -p Odin-%{odin_version}/base/runtime/LICENSE-compiler-rt.txt LICENSE.odin-compiler-rt
 cp -p Odin-%{odin_version}/core/compress/deflate/LICENSE-zlib-ng.md LICENSE.odin-zlib-ng
+# The Unicode license asks for its notice with every copy; Odin has it only
+# in the source its tables are in.
+sed -n '/UNICODE LICENSE V3/,/authorization of the copyright holder\./{s/^\t//;p}' \
+    Odin-%{odin_version}/core/unicode/generated.odin >LICENSE.odin-unicode
+tail -n 1 LICENSE.odin-unicode | grep -q 'authorization of the copyright holder\.'
 
 %build
 # Odin is only used to build LAC and is not shipped. build_odin.sh wants
@@ -150,7 +164,7 @@ fi
 %selinux_relabel_post -s %{selinuxtype}
 
 %files
-%license LICENSE LICENSE.bpf LICENSE.client LICENSE.odin LICENSE.odin-compiler-rt LICENSE.odin-zlib-ng
+%license LICENSE LICENSE.bpf LICENSE.client LICENSE.odin LICENSE.odin-compiler-rt LICENSE.odin-zlib-ng LICENSE.odin-unicode
 %doc README.md docs/*.md
 %{_bindir}/lacd
 %{_bindir}/lac
