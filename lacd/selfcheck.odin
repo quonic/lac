@@ -13,9 +13,9 @@ package main
 // lacd being interfered with by less than that, and plain breakage.
 //
 // lacd also lists its own maps, programs and links for the kernel side,
-// which then reports any other process that asks for one of them, or reads
-// or changes one of the maps: what root needs to do to change the kernel
-// side's state without loading code of its own.
+// which then reports any other process that gets or uses one of them: what
+// root needs to do to change the kernel side's state without loading code
+// of its own.
 
 import "base:intrinsics"
 import "core:fmt"

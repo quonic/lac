@@ -352,12 +352,20 @@ enum lac_bpf_access {
 	LAC_BPF_READ = 2,
 	/* Changed, deleted or froze a map's entries. */
 	LAC_BPF_WRITE = 3,
+	/* Mapped a map into its memory. */
+	LAC_BPF_MMAP = 4,
+	/* Pinned it in a BPF filesystem. */
+	LAC_BPF_PIN = 5,
+	/* Asked the kernel about it: its type, name, ids and so on. */
+	LAC_BPF_INFO = 6,
+	/* Bound a map to a program of its own. */
+	LAC_BPF_BIND = 7,
 };
 
 /*
  * A process other than lacd got a descriptor for one of lac's own maps,
- * programs or links, or used one to read or change a map. Sent once per
- * process, object and access. Followed by the actor's path.
+ * programs or links, or used one, once the kernel let it. Sent once per
+ * process, object, access and writability. Followed by the actor's path.
  */
 struct lac_bpf_access_event {
 	struct lac_event_header header;
@@ -365,7 +373,10 @@ struct lac_bpf_access_event {
 	__u32 object;
 	__u32 id;
 	__u32 access;
-	/* For LAC_BPF_OPEN of a map: 1 if the descriptor lets it be changed. */
+	/*
+	 * For LAC_BPF_OPEN of a map: 1 if the descriptor lets it be changed.
+	 * For LAC_BPF_MMAP: 1 if the memory is writable.
+	 */
 	__u32 writable;
 };
 

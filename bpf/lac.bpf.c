@@ -28,6 +28,7 @@ extern void *bpf_rdonly_cast(const void *obj__ign, __u32 btf_id__k) __ksym;
 #define ENOENT     2
 #define EOPNOTSUPP 95
 #define CAP_SYS_MODULE 16
+#define CAP_SYS_ADMIN 21
 /* From include/linux/ptrace.h. */
 #define PTRACE_MODE_ATTACH 0x02
 #define PROT_WRITE 0x2
@@ -319,12 +320,17 @@ struct {
 	__type(value, __u8);
 } own_objects SEC(".maps");
 
-/* Which process has already been reported for which access to which object. */
+/*
+ * Which process has already been reported for which access to which object,
+ * and whether that access could change it: a process that opened a map to
+ * read it and then to change it is reported for both.
+ */
 struct bpf_access_key {
 	__u32 tgid;
 	__u32 object;
 	__u32 id;
 	__u32 access;
+	__u32 writable;
 };
 
 struct {
@@ -574,6 +580,25 @@ static __always_inline void fill_actor_without_path(struct lac_actor *actor)
 		return;
 	fill_file_id(&actor->exe, exe->f_inode);
 	actor->exe_path_len = -EOPNOTSUPP;
+}
+
+/*
+ * fill_actor for a program that is not an LSM program, from the program an
+ * LSM program noted for the same call (lac_note_locked_down, lac_mmap_file);
+ * or if it did not, because the call was refused before it or the note was
+ * not for this call, the program's file without its path (-EOPNOTSUPP).
+ */
+static __always_inline void fill_noted_actor(struct lac_actor *actor,
+					     struct module_actor *noted, char *path)
+{
+	if (!noted) {
+		fill_actor_without_path(actor);
+		return;
+	}
+	fill_actor_task(actor);
+	actor->exe = noted->exe;
+	actor->exe_path_len = noted->path_len;
+	bpf_probe_read_kernel(path, LAC_PATH_LEN, noted->path);
 }
 
 static __always_inline void process_event(__u64 session, __u32 change,
@@ -896,7 +921,12 @@ static __always_inline void exec_map_event(__u32 flags, struct file *file,
 	}
 }
 
-/* A new executable mapping: a library being loaded, or memory for new code. */
+static __always_inline void note_map_mmap(struct file *file, unsigned long prot);
+
+/*
+ * A new executable mapping: a library being loaded, or memory for new code.
+ * Also one of lac's maps being mapped, by a process other than lacd.
+ */
 SEC("lsm/mmap_file")
 int BPF_PROG(lac_mmap_file, struct file *file, unsigned long reqprot,
 	     unsigned long prot, unsigned long flags, int ret)
@@ -915,6 +945,8 @@ int BPF_PROG(lac_mmap_file, struct file *file, unsigned long reqprot,
 		file = NULL;
 	if (file && (prot & PROT_WRITE) && (flags & MAP_SHARED))
 		file_change(file->f_inode, LAC_FILE_SHARED_MAPPING);
+	if (file && (flags & MAP_SHARED))
+		note_map_mmap(file, prot);
 	if (!(prot & PROT_EXEC))
 		return ret;
 	if (!file)
@@ -1460,9 +1492,16 @@ int BPF_PROG(lac_kernel_load_data, enum kernel_load_data_id id, bool contents,
 	return ret;
 }
 
+static __always_inline void confirm_bpf_access(__u32 cmd);
+
 /*
  * Notes the program of a thread that the kernel lets load or remove a
  * module: init_module, finit_module and delete_module all ask first.
+ *
+ * Also reports a link of lac's that a process other than lacd asked for by
+ * its id, once the kernel lets it have one: it asks for CAP_SYS_ADMIN
+ * first. A program on this hook only runs if the capability module, which
+ * always comes first, granted the capability.
  */
 SEC("lsm/capable")
 int BPF_PROG(lac_capable, const struct cred *cred, struct user_namespace *ns,
@@ -1472,6 +1511,8 @@ int BPF_PROG(lac_capable, const struct cred *cred, struct user_namespace *ns,
 	struct module_actor *noted;
 	struct file *exe;
 
+	if (cap == CAP_SYS_ADMIN)
+		confirm_bpf_access(BPF_LINK_GET_FD_BY_ID);
 	if (cap != CAP_SYS_MODULE)
 		return ret;
 	task = bpf_get_current_task_btf();
@@ -1594,47 +1635,65 @@ int BPF_PROG(lac_bpf_prog_load, struct bpf_prog *prog, union bpf_attr *attr)
 }
 
 /*
+ * Reserves a bpf_access event for the calling process and fills in all but
+ * its actor, or returns NULL: for lacd itself, for an object that is not
+ * lac's, and for what was reported for this process already. `key` gets the
+ * caller's tgid, `start_ns` its start time, for mark_reported.
+ */
+static __always_inline struct lac_bpf_access_event *
+reserve_bpf_access(struct bpf_access_key *key, __u64 *start_ns,
+		   struct path_event_space **space)
+{
+	struct lac_own_object own = { .kind = key->object, .id = key->id };
+	struct lac_bpf_access_event *ev;
+
+	if (!bpf_map_lookup_elem(&own_objects, &own))
+		return NULL;
+	key->tgid = bpf_get_current_pid_tgid() >> 32;
+	if (is_lacd(key->tgid))
+		return NULL;
+	*start_ns = bpf_get_current_task_btf()->group_leader->start_boottime;
+	if (reported_before(&bpf_access_seen, key, *start_ns))
+		return NULL;
+
+	ev = reserve_path_event(LAC_EVENT_BPF_ACCESS, sizeof(*ev), space);
+	if (!ev)
+		return NULL;
+	ev->object = key->object;
+	ev->id = key->id;
+	ev->access = key->access;
+	ev->writable = key->writable;
+	return ev;
+}
+
+/*
  * Reports the calling process for an access to one of lac's own objects,
- * once per process, object and access. lacd itself and objects that are not
- * lac's are left out.
+ * once per process, object, access and writability. Only for LSM programs,
+ * and only for what the kernel has let the process do.
  */
 static __always_inline void bpf_access_event(__u32 object, __u32 id, __u32 access,
 					     __u32 writable)
 {
-	struct lac_own_object own = { .kind = object, .id = id };
-	struct bpf_access_key key = {};
+	struct bpf_access_key key = {
+		.object = object, .id = id, .access = access, .writable = writable,
+	};
 	struct path_event_space *space;
 	struct lac_bpf_access_event *ev;
 	__u64 start_ns;
 
-	if (!bpf_map_lookup_elem(&own_objects, &own))
-		return;
-	key.tgid = bpf_get_current_pid_tgid() >> 32;
-	if (is_lacd(key.tgid))
-		return;
-	key.object = object;
-	key.id = id;
-	key.access = access;
-	start_ns = bpf_get_current_task_btf()->group_leader->start_boottime;
-	if (reported_before(&bpf_access_seen, &key, start_ns))
-		return;
-
-	ev = reserve_path_event(LAC_EVENT_BPF_ACCESS, sizeof(*ev), &space);
+	ev = reserve_bpf_access(&key, &start_ns, &space);
 	if (!ev)
 		return;
 	fill_actor(&ev->actor, (char *)(ev + 1));
-	ev->object = object;
-	ev->id = id;
-	ev->access = access;
-	ev->writable = writable;
 	if (submit_path_event(ev, sizeof(*ev), ev->actor.exe_path_len, space))
 		mark_reported(&bpf_access_seen, &key, &start_ns);
 }
 
 /*
  * A descriptor being made for a map: asked for by the map's id, taken from
- * where the map was pinned, or for a map just created. Every way of reading
- * or changing a map from user space starts with one.
+ * where the map was pinned, or for a map just created. The kernel has
+ * checked by now that the process may have it. Every way of reading or
+ * changing a map from user space starts with one.
  */
 SEC("lsm/bpf_map")
 int BPF_PROG(lac_bpf_map, struct bpf_map *map, fmode_t fmode, int ret)
@@ -1651,51 +1710,220 @@ int BPF_PROG(lac_bpf_prog, struct bpf_prog *prog, int ret)
 	return ret;
 }
 
-/* What the kernel names the files of map descriptors. */
-#define BPF_MAP_FILE_NAME "bpf-map"
+/*
+ * The names the kernel gives the files of descriptors for eBPF objects. A
+ * link has two: one for the descriptor made with the link, one for those
+ * made for it later. Compared over BPF_FILE_NAME_LEN bytes, the map's with
+ * the zero that ends it.
+ */
+#define BPF_FILE_NAME_LEN 8
+#define BPF_MAP_FILE_NAME  "bpf-map"
+#define BPF_PROG_FILE_NAME "bpf-prog"
+#define BPF_LINK_FILE_NAME "bpf-link"
+#define BPF_NEW_LINK_FILE_NAME "bpf_link"
+
+static __always_inline bool file_name_is(const char *name, const char *want)
+{
+	int i;
+
+	for (i = 0; i < BPF_FILE_NAME_LEN; i++)
+		if (name[i] != want[i])
+			return false;
+	return true;
+}
 
 /*
- * The id of the map that the calling process's descriptor `fd` is for, or 0
- * if it is not a map's. A descriptor for a map is an anonymous file of that
- * name, which, as for a perf event, only the kernel can make.
+ * Which eBPF object `file` is a descriptor for: its kind and id go to
+ * `object`, and false if it is none. Such a descriptor is an anonymous file
+ * of one of the names above, which, as for a perf event, only the kernel can
+ * make.
  */
-static __always_inline __u32 map_id_of_fd(__u32 fd)
+static __always_inline bool object_of_file(struct file *file, struct lac_own_object *object)
+{
+	char name[BPF_FILE_NAME_LEN] = {};
+	struct dentry *dentry;
+	void *private;
+	__u32 len;
+
+	if (BPF_CORE_READ(file, f_inode, i_sb, s_magic) != ANON_INODE_FS_MAGIC)
+		return false;
+	dentry = BPF_CORE_READ(file, f_path.dentry);
+	if (!dentry)
+		return false;
+	len = BPF_CORE_READ(dentry, d_name.len);
+	if (len != BPF_FILE_NAME_LEN - 1 && len != BPF_FILE_NAME_LEN)
+		return false;
+	/* Names end in a zero, so the map's 7 bytes can be read as 8. */
+	if (bpf_probe_read_kernel(name, BPF_FILE_NAME_LEN, BPF_CORE_READ(dentry, d_name.name)))
+		return false;
+
+	private = BPF_CORE_READ(file, private_data);
+	if (file_name_is(name, BPF_MAP_FILE_NAME)) {
+		object->kind = LAC_BPF_MAP;
+		object->id = BPF_CORE_READ((struct bpf_map *)private, id);
+	} else if (file_name_is(name, BPF_PROG_FILE_NAME)) {
+		object->kind = LAC_BPF_PROG;
+		object->id = BPF_CORE_READ((struct bpf_prog *)private, aux, id);
+	} else if (file_name_is(name, BPF_LINK_FILE_NAME) ||
+		   file_name_is(name, BPF_NEW_LINK_FILE_NAME)) {
+		object->kind = LAC_BPF_LINK;
+		object->id = BPF_CORE_READ((struct bpf_link *)private, id);
+	} else {
+		return false;
+	}
+	return true;
+}
+
+/*
+ * The file of the calling process's descriptor `fd`, or NULL. It is looked
+ * up here, before the kernel looks it up itself; see docs/known-limits.md.
+ */
+static __always_inline struct file *file_of_fd(__u32 fd)
 {
 	struct task_struct *task = bpf_get_current_task_btf();
-	char name[sizeof(BPF_MAP_FILE_NAME)] = {};
 	struct file *file = NULL;
-	struct dentry *dentry;
 	struct fdtable *fdt;
-	struct bpf_map *map;
 	struct file **fds;
-	int i;
 
 	fdt = BPF_CORE_READ(task, files, fdt);
 	if (!fdt || fd >= BPF_CORE_READ(fdt, max_fds))
-		return 0;
+		return NULL;
 	fds = BPF_CORE_READ(fdt, fd);
-	if (bpf_probe_read_kernel(&file, sizeof(file), &fds[fd]) || !file)
-		return 0;
-	if (BPF_CORE_READ(file, f_inode, i_sb, s_magic) != ANON_INODE_FS_MAGIC)
-		return 0;
-	dentry = BPF_CORE_READ(file, f_path.dentry);
-	if (!dentry || BPF_CORE_READ(dentry, d_name.len) != sizeof(BPF_MAP_FILE_NAME) - 1)
-		return 0;
-	if (bpf_probe_read_kernel(name, sizeof(BPF_MAP_FILE_NAME) - 1,
-				  BPF_CORE_READ(dentry, d_name.name)))
-		return 0;
-	for (i = 0; i < sizeof(BPF_MAP_FILE_NAME) - 1; i++)
-		if (name[i] != BPF_MAP_FILE_NAME[i])
-			return 0;
-	map = BPF_CORE_READ(file, private_data);
-	return BPF_CORE_READ(map, id);
+	if (bpf_probe_read_kernel(&file, sizeof(file), &fds[fd]))
+		return NULL;
+	return file;
+}
+
+/* From include/linux/fs.h and include/uapi/linux/magic.h. */
+#define FMODE_CAN_READ  (1 << 17)
+#define FMODE_CAN_WRITE (1 << 18)
+#define BPF_FS_MAGIC    0xcafe4a11
+
+/*
+ * Whether the kernel lets the calling process read (`mode` FMODE_CAN_READ),
+ * change (FMODE_CAN_WRITE), or both, the map that `file` is a descriptor
+ * for, as map_get_sys_perms in kernel/bpf/syscall.c decides: by how the
+ * descriptor was opened, and never change a frozen map.
+ */
+static __always_inline bool map_allows(struct file *file, __u32 mode)
+{
+	__u32 allowed = BPF_CORE_READ(file, f_mode);
+	struct bpf_map *map = BPF_CORE_READ(file, private_data);
+
+	if (BPF_CORE_READ(map, frozen))
+		allowed &= ~FMODE_CAN_WRITE;
+	return (allowed & mode) == mode;
+}
+
+/*
+ * The system call numbers of bpf(): native, and on x86 those of 32-bit and
+ * x32 programs, on arm64 that of 32-bit ones.
+ */
+static __always_inline bool in_bpf_call(void)
+{
+	struct pt_regs *regs = (struct pt_regs *)bpf_task_pt_regs(bpf_get_current_task_btf());
+	long nr;
+
+#if defined(__TARGET_ARCH_x86)
+	nr = BPF_CORE_READ(regs, orig_ax);
+	return nr == 321 || nr == 357 || nr == (321 | 0x40000000);
+#elif defined(__TARGET_ARCH_arm64)
+	nr = BPF_CORE_READ(regs, syscallno);
+	return nr == 280 || nr == 386;
+#else
+#error "no bpf() system call numbers for this architecture"
+#endif
+}
+
+/*
+ * An access that lac_bpf saw being asked for and that the kernel has yet to
+ * check, made in the bpf() call `cmd`. Reported once the kernel lets it
+ * through, from the hook that sees that: a refused attempt changes nothing,
+ * and any user may make one.
+ */
+struct bpf_access_pending {
+	__u32 cmd;
+	__u32 object;
+	__u32 id;
+	__u32 access;
+	__u32 writable;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_TASK_STORAGE);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, int);
+	__type(value, struct bpf_access_pending);
+} bpf_access_pending SEC(".maps");
+
+static __always_inline void note_bpf_access(__u32 cmd, struct lac_own_object *object,
+					    __u32 access)
+{
+	struct bpf_access_pending *pending;
+
+	if (!bpf_map_lookup_elem(&own_objects, object))
+		return;
+	pending = bpf_task_storage_get(&bpf_access_pending, bpf_get_current_task_btf(), 0,
+				       BPF_LOCAL_STORAGE_GET_F_CREATE);
+	if (!pending)
+		return;
+	pending->cmd = cmd;
+	pending->object = object->kind;
+	pending->id = object->id;
+	pending->access = access;
+	pending->writable = 0;
+}
+
+/*
+ * The kernel let the calling thread past the check that comes last before
+ * it carries out the bpf() call `cmd`: report what lac_bpf noted for it. A
+ * note is only ever for the bpf() call under way, as lac_bpf drops it at the
+ * start of each.
+ */
+static __always_inline void confirm_bpf_access(__u32 cmd)
+{
+	struct task_struct *task = bpf_get_current_task_btf();
+	struct bpf_access_pending *pending;
+	__u32 object, id, access;
+
+	pending = bpf_task_storage_get(&bpf_access_pending, task, 0, 0);
+	if (!pending || pending->cmd != cmd || !in_bpf_call())
+		return;
+	object = pending->object;
+	id = pending->id;
+	access = pending->access;
+	bpf_task_storage_delete(&bpf_access_pending, task);
+	bpf_access_event(object, id, access, 0);
+}
+
+/*
+ * A file being made in a directory: for a BPF filesystem, an object being
+ * pinned there, after the kernel has checked that the process may write to
+ * the directory.
+ */
+SEC("lsm/inode_create")
+int BPF_PROG(lac_inode_create, struct inode *dir, struct dentry *dentry, umode_t mode,
+	     int ret)
+{
+	if (dir->i_sb->s_magic == BPF_FS_MAGIC)
+		confirm_bpf_access(BPF_OBJ_PIN);
+	return ret;
 }
 
 /*
  * Every bpf() call, before the kernel acts on it. This sees a link being
- * asked for by its id, which no other hook does, and a map being read or
- * changed through a descriptor, including one the process did not ask for
- * itself but was handed or inherited.
+ * asked for by its id, which no other hook does, and an object being used
+ * through a descriptor, including one the process did not ask for itself
+ * but was handed or inherited: a map's entries being read or changed, an
+ * object being pinned in a BPF filesystem, the kernel being asked about it,
+ * or a map being bound to a program.
+ *
+ * The kernel has not checked anything yet. What only a check in the
+ * kernel's own code decides, whether the process may have a link and
+ * whether it may pin an object there, is noted here and reported from the
+ * hook that runs once the check has passed (lac_capable, lac_inode_create).
+ * Whether it may read or change a map depends on the descriptor alone,
+ * which is looked at here as the kernel would.
  *
  * Returns 0 instead of the verdict, as lac_bpf_prog_load does, and for the
  * same reason.
@@ -1703,43 +1931,175 @@ static __always_inline __u32 map_id_of_fd(__u32 fd)
 SEC("lsm/bpf")
 int BPF_PROG(lac_bpf, int cmd, union bpf_attr *attr)
 {
-	__u32 access, fd, id;
+	struct lac_own_object object, prog;
+	__u32 access, fd, mode;
+	struct file *file;
+
+	/* lacd uses its maps all the time; no need to look at the descriptor. */
+	if (is_lacd(bpf_get_current_pid_tgid() >> 32))
+		return 0;
+	/* A note is for one bpf() call only. */
+	bpf_task_storage_delete(&bpf_access_pending, bpf_get_current_task_btf());
 
 	switch (cmd) {
 	case BPF_LINK_GET_FD_BY_ID:
-		bpf_access_event(LAC_BPF_LINK, attr->link_id, LAC_BPF_OPEN, 0);
+		/* Allowed only with CAP_SYS_ADMIN; see lac_capable. */
+		object.kind = LAC_BPF_LINK;
+		object.id = attr->link_id;
+		note_bpf_access(cmd, &object, LAC_BPF_OPEN);
+		return 0;
+	case BPF_OBJ_PIN:
+		file = file_of_fd(attr->bpf_fd);
+		if (file && object_of_file(file, &object))
+			note_bpf_access(cmd, &object, LAC_BPF_PIN);
+		return 0;
+	case BPF_OBJ_GET_INFO_BY_FD:
+		/* Any descriptor for the object will do. */
+		file = file_of_fd(attr->info.bpf_fd);
+		if (file && object_of_file(file, &object))
+			bpf_access_event(object.kind, object.id, LAC_BPF_INFO, 0);
+		return 0;
+	case BPF_PROG_BIND_MAP:
+		if (attr->prog_bind_map.flags)
+			return 0;
+		file = file_of_fd(attr->prog_bind_map.prog_fd);
+		if (!file || !object_of_file(file, &prog) || prog.kind != LAC_BPF_PROG)
+			return 0;
+		file = file_of_fd(attr->prog_bind_map.map_fd);
+		if (file && object_of_file(file, &object) && object.kind == LAC_BPF_MAP)
+			bpf_access_event(LAC_BPF_MAP, object.id, LAC_BPF_BIND, 0);
 		return 0;
 	case BPF_MAP_LOOKUP_ELEM:
 	case BPF_MAP_GET_NEXT_KEY:
 		access = LAC_BPF_READ;
+		mode = FMODE_CAN_READ;
 		fd = attr->map_fd;
 		break;
 	case BPF_MAP_UPDATE_ELEM:
 	case BPF_MAP_DELETE_ELEM:
-	case BPF_MAP_LOOKUP_AND_DELETE_ELEM:
 	case BPF_MAP_FREEZE:
 		access = LAC_BPF_WRITE;
+		mode = FMODE_CAN_WRITE;
+		fd = attr->map_fd;
+		break;
+	case BPF_MAP_LOOKUP_AND_DELETE_ELEM:
+		access = LAC_BPF_WRITE;
+		mode = FMODE_CAN_READ | FMODE_CAN_WRITE;
 		fd = attr->map_fd;
 		break;
 	case BPF_MAP_LOOKUP_BATCH:
 		access = LAC_BPF_READ;
+		mode = FMODE_CAN_READ;
 		fd = attr->batch.map_fd;
 		break;
-	case BPF_MAP_LOOKUP_AND_DELETE_BATCH:
 	case BPF_MAP_UPDATE_BATCH:
 	case BPF_MAP_DELETE_BATCH:
 		access = LAC_BPF_WRITE;
+		mode = FMODE_CAN_WRITE;
+		fd = attr->batch.map_fd;
+		break;
+	case BPF_MAP_LOOKUP_AND_DELETE_BATCH:
+		access = LAC_BPF_WRITE;
+		mode = FMODE_CAN_READ | FMODE_CAN_WRITE;
 		fd = attr->batch.map_fd;
 		break;
 	default:
 		return 0;
 	}
-	/* lacd uses its maps all the time; no need to look at the descriptor. */
-	if (is_lacd(bpf_get_current_pid_tgid() >> 32))
-		return 0;
-	id = map_id_of_fd(fd);
-	if (id)
-		bpf_access_event(LAC_BPF_MAP, id, access, 0);
+	file = file_of_fd(fd);
+	if (file && object_of_file(file, &object) && object.kind == LAC_BPF_MAP &&
+	    map_allows(file, mode))
+		bpf_access_event(LAC_BPF_MAP, object.id, access, 0);
+	return 0;
+}
+
+/*
+ * The calling thread's program, noted by lac_mmap_file when the thread maps
+ * one of lac's maps, for lac_bpf_map_mmap, which cannot ask for it itself.
+ */
+struct map_mmap_actor {
+	__u32 id;
+	__u32 pad;
+	struct module_actor actor;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_TASK_STORAGE);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, int);
+	__type(value, struct map_mmap_actor);
+} map_mmap_actors SEC(".maps");
+
+/* For lac_mmap_file: `file` being mapped, if it is a descriptor for one of lac's maps. */
+static __always_inline void note_map_mmap(struct file *file, unsigned long prot)
+{
+	struct bpf_access_key key = { .object = LAC_BPF_MAP, .access = LAC_BPF_MMAP };
+	struct lac_own_object object;
+	struct map_mmap_actor *noted;
+	struct task_struct *task;
+	struct file *exe;
+
+	if (!object_of_file(file, &object) || object.kind != LAC_BPF_MAP ||
+	    !bpf_map_lookup_elem(&own_objects, &object))
+		return;
+	key.tgid = bpf_get_current_pid_tgid() >> 32;
+	if (is_lacd(key.tgid))
+		return;
+	key.id = object.id;
+	key.writable = (prot & PROT_WRITE) != 0;
+	task = bpf_get_current_task_btf();
+	if (reported_before(&bpf_access_seen, &key, task->group_leader->start_boottime))
+		return;
+
+	noted = bpf_task_storage_get(&map_mmap_actors, task, 0, BPF_LOCAL_STORAGE_GET_F_CREATE);
+	if (!noted)
+		return;
+	noted->id = object.id;
+	noted->actor.path_len = -ENOENT;
+	__builtin_memset(&noted->actor.exe, 0, sizeof(noted->actor.exe));
+	exe = bpf_get_task_exe_file(task);
+	if (!exe)
+		return;
+	fill_file_id(&noted->actor.exe, exe->f_inode);
+	noted->actor.path_len = bpf_path_d_path(&exe->f_path, noted->actor.path,
+						sizeof(noted->actor.path));
+	bpf_put_file(exe);
+}
+
+/*
+ * One of lac's maps being mapped into a process's memory, once the kernel
+ * has let it: a ring buffer's position, or an array's entries, that the
+ * process can then read, or change if `writable`. Only maps made to be
+ * mapped can be; of lac's, that is the ring buffer `events`.
+ */
+SEC("fexit/bpf_map_mmap")
+int BPF_PROG(lac_bpf_map_mmap, struct file *file, struct vm_area_struct *vma, int ret)
+{
+	struct bpf_access_key key = { .object = LAC_BPF_MAP, .access = LAC_BPF_MMAP };
+	struct task_struct *task = bpf_get_current_task_btf();
+	struct path_event_space *space;
+	struct lac_bpf_access_event *ev;
+	struct map_mmap_actor *noted;
+	struct bpf_map *map;
+	__u64 start_ns;
+
+	/* Noted for this call only; it must not be taken for a later one. */
+	noted = bpf_task_storage_get(&map_mmap_actors, task, 0, 0);
+	if (ret)
+		goto out;
+	map = BPF_CORE_READ(file, private_data);
+	key.id = BPF_CORE_READ(map, id);
+	key.writable = (vma->vm_flags & VM_WRITE) != 0;
+	ev = reserve_bpf_access(&key, &start_ns, &space);
+	if (!ev)
+		goto out;
+	fill_noted_actor(&ev->actor, noted && noted->id == key.id ? &noted->actor : NULL,
+			 (char *)(ev + 1));
+	if (submit_path_event(ev, sizeof(*ev), ev->actor.exe_path_len, space))
+		mark_reported(&bpf_access_seen, &key, &start_ns);
+out:
+	if (noted)
+		bpf_task_storage_delete(&map_mmap_actors, task);
 	return 0;
 }
 
@@ -1827,25 +2187,6 @@ int BPF_PROG(lac_note_locked_down, enum lockdown_reason what, int ret)
 	return ret;
 }
 
-/*
- * fill_actor for lac_locked_down: the program lac_note_locked_down noted, or
- * if it did not run, because the operation was refused before it, the
- * program's file without its path (-EOPNOTSUPP).
- */
-static __always_inline void fill_kernel_access_actor(struct lac_actor *actor,
-						     struct module_actor *noted,
-						     char *path)
-{
-	if (!noted) {
-		fill_actor_without_path(actor);
-		return;
-	}
-	fill_actor_task(actor);
-	actor->exe = noted->exe;
-	actor->exe_path_len = noted->path_len;
-	bpf_probe_read_kernel(path, LAC_PATH_LEN, noted->path);
-}
-
 SEC("fexit/security_locked_down")
 int BPF_PROG(lac_locked_down, enum lockdown_reason what, int ret)
 {
@@ -1874,7 +2215,7 @@ int BPF_PROG(lac_locked_down, enum lockdown_reason what, int ret)
 	ev = reserve_path_event(LAC_EVENT_KERNEL_ACCESS, sizeof(*ev), &space);
 	if (!ev)
 		goto out;
-	fill_kernel_access_actor(&ev->actor, noted, (char *)(ev + 1));
+	fill_noted_actor(&ev->actor, noted, (char *)(ev + 1));
 	ev->access = key.access;
 	ev->refused = key.refused;
 	if (submit_path_event(ev, sizeof(*ev), ev->actor.exe_path_len, space))
@@ -2037,7 +2378,12 @@ int lac_dump_modules(struct bpf_iter__ksym *ctx)
 	}
 	if (same)
 		return 0;
-	__builtin_memcpy(last->name, record.name, sizeof(last->name));
+	/*
+	 * A whole new value rather than a change to this one, which the map
+	 * could have handed to another reading meanwhile if it had to push
+	 * this one out.
+	 */
+	bpf_map_update_elem(&module_readings, &reading, &record, BPF_ANY);
 	bpf_seq_write(seq, &record, sizeof(record));
 	return 0;
 }

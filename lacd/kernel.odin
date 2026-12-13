@@ -239,6 +239,10 @@ Bpf_Access :: enum u32 {
 	Open  = 1,
 	Read  = 2,
 	Write = 3,
+	Mmap  = 4,
+	Pin   = 5,
+	Info  = 6,
+	Bind  = 7,
 }
 
 Bpf_Access_Event :: struct {

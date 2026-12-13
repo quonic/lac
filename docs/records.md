@@ -38,7 +38,7 @@ dropped. Their `kind` is one of:
 | `module_free` | A kernel module was removed | `name`, `actor_*` |
 | `bpf_prog` | An eBPF program was loaded | `prog_type`, `attach_type`, `name`, `actor_*` |
 | `kernel_access` | A process opened a way into kernel or physical memory, or tried to | `access`, `allowed`, `actor_*` |
-| `bpf_access` | A process other than lacd asked for one of LAC's own eBPF maps, programs or links, or read or changed one of its maps | `object`, `id`, `name`, `access`, `writable`, `actor_*` |
+| `bpf_access` | A process other than lacd got one of LAC's own eBPF maps, programs or links, or used one | `object`, `id`, `name`, `access`, `writable`, `actor_*` |
 | `uprobe` | A user-space probe was placed on a file | `session`, `dev`, `ino`, `offset`, `path`, `actor_*` |
 | `connect` | A process from outside a session connected to a unix socket that a process of the session listens on, or sent a datagram to a unix socket that a process of the session made | `session`, `listener_tgid`, `actor_session`, `socket_type`, `actor_*` |
 | `connect_out` | A process of a session connected to a unix socket that a process outside the session listens on | `session`, `listener_tgid`, `listener_session`, `listener_comm`, `socket_type`, `actor_*` |
@@ -205,24 +205,48 @@ programs as a matter of routine.
   `/dev/mem`, show up as refused. `unsigned_module` means a module without
   a valid signature was offered to the kernel; with `allowed` true, the
   kernel accepted it.
-- **`bpf_access`.** A process other than lacd asked the kernel for one of
-  LAC's own eBPF objects, or read or changed one of its maps. Root can, and
-  so change what the kernel side reports: put its own process in
-  `lac_config` as lacd's, for one (see [known limits](known-limits.md)).
-  `object` is `map`, `prog` or `link`, `id` the kernel's number for it, and
-  `name` the name LAC gave it, which `bpftool` shows cut to 15 bytes; a link
-  has its program's. `access` is `open` for getting a descriptor for the
-  object, by its id or from where it was pinned in a BPF filesystem, with
-  `writable` true if the descriptor lets the map be changed; `read` for
-  looking up a map's entries or keys; and `write` for changing, deleting or
-  freezing them. A process that was handed a descriptor, or inherited one,
-  is reported when it reads or changes a map, without an `open`. One event
-  is sent per process, object and `access`. `bpftool prog` and `bpftool
-  map` without an id ask for every object there is, LAC's among them, and
-  so are reported once for each of LAC's; asking for objects that are not
-  LAC's is not reported. LAC's objects are known by their ids, which lacd
-  tells the kernel side once it has loaded them: another copy of LAC, or
-  anything else, can give its own the same names.
+- **`bpf_access`.** A process other than lacd got a descriptor for one of
+  LAC's own eBPF objects, or used one. Root can, and so change what the
+  kernel side reports: put its own process in `lac_config` as lacd's, for
+  one (see [known limits](known-limits.md)). `object` is `map`, `prog` or
+  `link`, `id` the kernel's number for it, and `name` the name LAC gave it,
+  which `bpftool` shows cut to 15 bytes; a link has its program's. `access`
+  is one of:
+  - `open`: got a descriptor for the object, by its id or from where it was
+    pinned in a BPF filesystem; for a map, `writable` is true if the
+    descriptor lets the map be changed.
+  - `read`: looked up a map's entries or keys.
+  - `write`: changed, deleted or froze a map's entries.
+  - `mmap`: mapped a map into its memory, with `writable` true if it can
+    write there. Of LAC's maps only the ring buffer `events` can be mapped;
+    whoever can write its first page can make lacd skip events.
+  - `pin`: pinned the object in a BPF filesystem, from where others can
+    take it.
+  - `info`: asked the kernel about the object: its type, name, ids and so
+    on.
+  - `bind`: bound a map to an eBPF program, which keeps the map for as long
+    as the program is there.
+
+  `writable` is false for the others. Each is reported once the kernel has
+  let the process do it: an attempt that the kernel refuses is not reported,
+  since it changes nothing, any user may make one, and it would otherwise
+  put a record in every game's report. Asking for a link by its id needs
+  CAP_SYS_ADMIN, and pinning needs leave to write in the directory; a map's
+  entries can be read or changed through a descriptor that allows it, and
+  never changed if the map is frozen. A `read` or `write` is still reported
+  if the map then cannot do it, such as looking up an entry of the ring
+  buffer, which has none, or if the entry was not there. All but `open`
+  are reported for any process that has a descriptor, including one that
+  was handed it or inherited it and so has no `open`. One event is sent
+  per process, object, `access` and `writable`, so a process that opened a
+  map read-only and then to change it is reported twice. `bpftool prog`
+  and `bpftool map` without an id ask for every object there is, LAC's
+  among them, and so are reported with an `open` and an `info` for each of
+  LAC's; asking for objects that are not LAC's is not reported. LAC's
+  objects are known by their ids, which lacd tells the kernel side once it
+  has loaded them: another copy of LAC, or anything else, can give its own
+  the same names. What is not seen is listed in
+  [known limits](known-limits.md).
 
 ## Heartbeats
 
@@ -246,7 +270,7 @@ programs as a matter of routine.
 
 Before each heartbeat lacd does something harmless that must reach a hook,
 such as mapping a page nothing can use, and asks the kernel side whether its
-program ran. Five of the twenty-eight hooks can be set off this way:
+program ran. Five of the thirty hooks can be set off this way:
 `ptrace_access_check`, `mmap_file`, `file_mprotect`, `perf_event_alloc` and
 `bpf_prog_load`. The rest would need a process to be started or a module to
 be loaded, and are only covered by `links_lost`.

@@ -154,7 +154,7 @@ check "lacd's own program is reported with its hash" \
 	wait_for "\"type\":\"mapping\",\"session\":1,\"tgid\":$lacd,\"path\":\"[^\"]*/lacd\",.*\"sha256\":\"$(sha256 "$build/lacd")\""
 check "lacd prints heartbeats" wait_for '"type":"heartbeat","count":3,'
 check "a heartbeat says that the hooks and the lists were checked" \
-	seen '"type":"heartbeat",.*"hooks_checked":5,"hooks_silent":\[\],"links_checked":2[0-9],"links_lost":\[\],"processes_checked":true,"modules_checked":true,"mismatches":0}'
+	seen '"type":"heartbeat",.*"hooks_checked":5,"hooks_silent":\[\],"links_checked":[23][0-9],"links_lost":\[\],"processes_checked":true,"modules_checked":true,"mismatches":0}'
 
 # --- Access from other processes ---
 
@@ -1690,8 +1690,8 @@ rm -f "$work/large"
 # none of it is anything to report.
 check "lacd's own use of its maps and programs is not reported" eval '! seen "\"kind\":\"bpf_access\""'
 
-bpf_access() { # bpf_access <object> <id> <name> <access> <actor pid>
-	echo "\"kind\":\"bpf_access\",\"object\":\"$1\",\"id\":$2,\"name\":\"$3\",\"access\":\"$4\",\"writable\":[a-z]*,\"actor_tgid\":$5,"
+bpf_access() { # bpf_access <object> <id> <name> <access> <actor pid> [<writable>]
+	echo "\"kind\":\"bpf_access\",\"object\":\"$1\",\"id\":$2,\"name\":\"$3\",\"access\":\"$4\",\"writable\":${6:-[a-z]*},\"actor_tgid\":$5,"
 }
 # The ids of lacd's maps and links, from its descriptors, which root can read
 # without asking the kernel for the objects themselves.
@@ -1707,9 +1707,11 @@ for id in $(own_ids map_id); do
 		config_id=$id config_shower=$shower
 	elif grep -q ' name counters ' "$work/bpftool.out"; then
 		counters_id=$id
+	elif grep -q ' name events ' "$work/bpftool.out"; then
+		events_id=$id
 	fi
 done
-if [ -n "$config_id" ] && [ -n "${counters_id:-}" ]; then
+if [ -n "$config_id" ] && [ -n "${counters_id:-}" ] && [ -n "${events_id:-}" ]; then
 	check "a process asking for one of lacd's maps by its id is reported, and the map named" \
 		wait_for "$(bpf_access map "$config_id" lac_config open "$config_shower")"
 
@@ -1763,9 +1765,59 @@ if [ -n "$config_id" ] && [ -n "${counters_id:-}" ]; then
 	sleep 0.3
 	check "a map that is not lacd's is not reported, by id or pinned" \
 		eval '! seen "\"kind\":\"bpf_access\",.*\"actor_tgid\":\($other\|$other_by_id\),"'
+
+	# Through a descriptor it inherited: asking the kernel about the map,
+	# binding it to a program, pinning it. The first pin is where the map
+	# is pinned already, which the kernel refuses.
+	used=$("$build/poke" mapuse "$config_id" "$bpffs/config")
+	user=$(echo "$used" | sed -n 's/^reader=\([0-9]*\) .*/\1/p')
+	check "asking the kernel about a map through an inherited descriptor is reported" \
+		wait_for "$(bpf_access map "$config_id" lac_config info "${user:-none}")"
+	check "and so is binding it to a program" \
+		wait_for "$(bpf_access map "$config_id" lac_config bind "${user:-none}")"
+	check "a pin the kernel refused is not reported ($used)" \
+		eval '[ "${used##* pin=}" = EEXIST ] && ! seen "$(bpf_access map "$config_id" lac_config pin "${user:-none}")"'
+	used=$("$build/poke" mapuse "$config_id" "$bpffs/again")
+	user=$(echo "$used" | sed -n 's/^reader=\([0-9]*\) .*/\1/p')
+	check "one it carried out is ($used)" \
+		wait_for "$(bpf_access map "$config_id" lac_config pin "${user:-none}")"
 	umount "$bpffs"
+
+	# Read-only first, as "bpftool map show" asks for a map, then to change
+	# it. The change tried through the read-only descriptor is refused.
+	"$build/poke" mapopen "$counters_id" &
+	opener=$!
+	wait "$opener" || not_ok "fixture: poke mapopen"
+	check "a process asking for a map read-only is reported so" \
+		wait_for "$(bpf_access map "$counters_id" counters open "$opener" false)"
+	check "and again once it asks for it to change it" \
+		wait_for "$(bpf_access map "$counters_id" counters open "$opener" true)"
+	check "a change the kernel refused is not reported" \
+		eval '! seen "$(bpf_access map "$counters_id" counters write "$opener")"'
+
+	# The ring buffer's first page holds how far lacd has read; a process
+	# that can write it can make lacd skip events.
+	refused=$("$build/poke" mapmmap "$events_id" whole | sed -n 's/^mapper=//p')
+	mapper=$("$build/poke" mapmmap "$events_id" page | sed -n 's/^mapper=//p')
+	check "mapping the ring buffer's first page writable is reported, through an inherited descriptor too" \
+		wait_for "$(bpf_access map "$events_id" events mmap "${mapper:-none}" true)"
+	# Its first record, so the actor record comes with it.
+	check "with the program that did it" \
+		wait_for "\"type\":\"actor\",\"tgid\":${mapper:-none},.*\"exe\":\"[^\"]*/poke\",\"sha256\":\"$(sha256 "$build/poke")\""
+	check "a mapping the kernel refused is not reported" \
+		eval '[ -n "$refused" ] && ! seen "$(bpf_access map "$events_id" events mmap "$refused")"'
+
+	# The same through lacd's own descriptor, taken from lacd.
+	events_fd=$(grep -l "^map_id:[[:space:]]*$events_id\$" /proc/"$lacd"/fdinfo/* | head -n 1)
+	"$build/poke" getfd "$lacd" "${events_fd##*/}" &
+	thief=$!
+	wait "$thief" || not_ok "fixture: poke getfd"
+	check "a process mapping the ring buffer through lacd's descriptor is reported" \
+		wait_for "$(bpf_access map "$events_id" events mmap "$thief" true)"
+	check "and taking the descriptor from lacd, as an access to lacd" \
+		wait_for "\"access\":\"attach\",\"mode\":[0-9]*,\"session\":1,\"target_tgid\":$lacd,\"actor_session\":0,\"actor_tgid\":$thief,"
 else
-	not_ok "fixture: find lacd's maps lac_config and counters (${config_id:-none}, ${counters_id:-none})"
+	not_ok "fixture: find lacd's maps lac_config, counters and events (${config_id:-none}, ${counters_id:-none}, ${events_id:-none})"
 fi
 
 link_id=$(own_ids link_id | head -n 1)
@@ -1774,6 +1826,14 @@ linker=$!
 wait "$linker"
 check "a process asking for one of lacd's links by its id is reported" \
 	wait_for "$(bpf_access link "$link_id" 'lac_[a-z_]*' open "$linker")"
+# Any user may ask; only one with CAP_SYS_ADMIN gets the link.
+refused=$(setpriv --reuid 65534 --regid 65534 --clear-groups "$build/poke" linkget "$link_id")
+allowed=$("$build/poke" linkget "$link_id")
+check "a user without the capability is refused the link ($refused)" [ "${refused##* result=}" = EPERM ]
+check "root is not ($allowed), and is reported" \
+	wait_for "$(bpf_access link "$link_id" 'lac_[a-z_]*' open "$(echo "$allowed" | sed -n 's/^pid=\([0-9]*\) .*/\1/p')")"
+check "the refused attempt is not reported" \
+	eval '! seen "\"kind\":\"bpf_access\",.*\"actor_tgid\":$(echo "$refused" | sed -n "s/^pid=\([0-9]*\) .*/\1/p"),"'
 
 # Others reading lacd's list of modules while lacd does: four processes, on
 # a link each, through lacd's own program, which they find by asking for

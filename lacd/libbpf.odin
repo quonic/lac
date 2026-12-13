@@ -59,6 +59,7 @@ Bpf_Info :: struct {
 BPF_PROG_TYPE_SOCKET_FILTER :: 1
 // enum bpf_attach_type
 BPF_TRACE_FENTRY :: 24
+BPF_TRACE_FEXIT :: 25
 
 Ring_Buffer_Sample_Fn :: #type proc "c" (ctx: rawptr, data: rawptr, size: c.size_t) -> c.int
 

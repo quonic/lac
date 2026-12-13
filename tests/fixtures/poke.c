@@ -63,8 +63,26 @@
  * never asked for it, look up an entry through the descriptor it inherits;
  * it prints the child's id as "reader=<pid>".
  *
+ * "mapopen" asks for the map read-only, tries to change it through that
+ * descriptor, which the kernel refuses, then asks for it to read and write.
+ * "mapmmap" asks for the ring buffer with that id and has a child process
+ * map it through the descriptor it inherits: "whole" writable, which the
+ * kernel refuses, "page" its first page writable, as its reader does; it
+ * prints "mapper=<pid>".
+ * "getfd" takes descriptor <fd> of process <pid> and maps it as "mapmmap
+ * page" does. "mapuse" asks for the map and has a child process ask the
+ * kernel about it, bind it to a program of its own, and pin it at <path>
+ * through the descriptor it inherits; it prints "reader=<pid> pin=<result>".
+ * "linkget" asks for the link with that id and prints "pid=<pid>
+ * result=<result>". A result is "ok" or the name of the error.
+ *
  *   poke modlist <readers> <passes>
  *   poke mapread <map id>
+ *   poke mapopen <map id>
+ *   poke mapmmap <map id> whole|page
+ *   poke getfd <pid> <fd>
+ *   poke mapuse <map id> <path>
+ *   poke linkget <link id>
  *
  * It can also stand in for a process trying to keep games from registering:
  *
@@ -462,6 +480,202 @@ static int do_mapread(unsigned int id)
 	return 0;
 }
 
+static int map_fd_by_id(unsigned int id, unsigned int flags)
+{
+	union bpf_attr attr;
+
+	memset(&attr, 0, sizeof(attr));
+	attr.map_id = id;
+	attr.open_flags = flags;
+	return syscall(SYS_bpf, BPF_MAP_GET_FD_BY_ID, &attr, sizeof(attr));
+}
+
+static const char *result(int rc)
+{
+	static char other[16];
+
+	if (rc >= 0)
+		return "ok";
+	switch (errno) {
+	case EPERM:
+		return "EPERM";
+	case EACCES:
+		return "EACCES";
+	case EEXIST:
+		return "EEXIST";
+	}
+	snprintf(other, sizeof(other), "%d", errno);
+	return other;
+}
+
+static int do_mapopen(unsigned int id)
+{
+	union bpf_attr attr;
+	int ro, rw;
+
+	ro = map_fd_by_id(id, BPF_F_RDONLY);
+	if (ro < 0) {
+		perror("poke: map by id, read-only");
+		return 1;
+	}
+	/*
+	 * No key: were the change let through, it would fail on that, and the
+	 * map stays as it was either way.
+	 */
+	memset(&attr, 0, sizeof(attr));
+	attr.map_fd = ro;
+	if (syscall(SYS_bpf, BPF_MAP_UPDATE_ELEM, &attr, sizeof(attr)) == 0 || errno != EPERM) {
+		fprintf(stderr, "poke: a read-only descriptor was let change the map (%s)\n",
+			result(-1));
+		return 1;
+	}
+	rw = map_fd_by_id(id, 0);
+	if (rw < 0) {
+		perror("poke: map by id");
+		return 1;
+	}
+	return 0;
+}
+
+/* Maps the ring buffer `fd` is for, as do_mapmmap says. */
+static int map_ring(int fd, const char *how)
+{
+	long page = sysconf(_SC_PAGESIZE);
+	void *p;
+
+	if (!strcmp(how, "whole")) {
+		p = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+		if (p != MAP_FAILED) {
+			fprintf(stderr, "poke: the whole ring buffer was mapped writable\n");
+			return 1;
+		}
+		return 0;
+	}
+	p = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (p == MAP_FAILED) {
+		perror("poke: mmap");
+		return 1;
+	}
+	return 0;
+}
+
+static int do_mapmmap(unsigned int id, const char *how)
+{
+	int fd = map_fd_by_id(id, 0), status;
+	pid_t child;
+
+	if (fd < 0) {
+		perror("poke: map by id");
+		return 1;
+	}
+	child = fork();
+	if (child < 0) {
+		perror("fork");
+		return 1;
+	}
+	if (child == 0)
+		_exit(map_ring(fd, how));
+	waitpid(child, &status, 0);
+	printf("mapper=%d\n", child);
+	return !WIFEXITED(status) || WEXITSTATUS(status) != 0;
+}
+
+static int do_getfd(pid_t pid, int target)
+{
+	int pidfd, fd;
+
+	pidfd = syscall(SYS_pidfd_open, pid, 0);
+	if (pidfd < 0) {
+		perror("poke: pidfd_open");
+		return 1;
+	}
+	fd = syscall(SYS_pidfd_getfd, pidfd, target, 0);
+	if (fd < 0) {
+		perror("poke: pidfd_getfd");
+		return 1;
+	}
+	return map_ring(fd, "page");
+}
+
+/* A program that does nothing, to bind a map to; -1 if it cannot be loaded. */
+static int load_nothing(void)
+{
+	struct bpf_insn insns[] = {
+		{ .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_0, .imm = 0 },
+		{ .code = BPF_JMP | BPF_EXIT },
+	};
+	union bpf_attr attr;
+
+	memset(&attr, 0, sizeof(attr));
+	attr.prog_type = BPF_PROG_TYPE_SOCKET_FILTER;
+	attr.insns = (uintptr_t)insns;
+	attr.insn_cnt = sizeof(insns) / sizeof(insns[0]);
+	attr.license = (uintptr_t)"GPL";
+	return syscall(SYS_bpf, BPF_PROG_LOAD, &attr, sizeof(attr));
+}
+
+static int do_mapuse(unsigned int id, const char *path)
+{
+	int fd, prog, pipefd[2], status;
+	struct bpf_map_info info;
+	union bpf_attr attr;
+	char pinned[16] = "";
+	pid_t child;
+
+	fd = map_fd_by_id(id, 0);
+	if (fd < 0 || pipe(pipefd) < 0) {
+		perror("poke: map by id");
+		return 1;
+	}
+	child = fork();
+	if (child < 0) {
+		perror("fork");
+		return 1;
+	}
+	if (child == 0) {
+		memset(&info, 0, sizeof(info));
+		memset(&attr, 0, sizeof(attr));
+		attr.info.bpf_fd = fd;
+		attr.info.info_len = sizeof(info);
+		attr.info.info = (uintptr_t)&info;
+		if (syscall(SYS_bpf, BPF_OBJ_GET_INFO_BY_FD, &attr, sizeof(attr)) < 0)
+			_exit(1);
+		prog = load_nothing();
+		if (prog < 0)
+			_exit(1);
+		memset(&attr, 0, sizeof(attr));
+		attr.prog_bind_map.prog_fd = prog;
+		attr.prog_bind_map.map_fd = fd;
+		if (syscall(SYS_bpf, BPF_PROG_BIND_MAP, &attr, sizeof(attr)) < 0)
+			_exit(1);
+		memset(&attr, 0, sizeof(attr));
+		attr.pathname = (uintptr_t)path;
+		attr.bpf_fd = fd;
+		snprintf(pinned, sizeof(pinned), "%s",
+			 result(syscall(SYS_bpf, BPF_OBJ_PIN, &attr, sizeof(attr))));
+		if (write(pipefd[1], pinned, strlen(pinned)) < 0)
+			_exit(1);
+		_exit(0);
+	}
+	close(pipefd[1]);
+	if (read(pipefd[0], pinned, sizeof(pinned) - 1) < 0)
+		pinned[0] = 0;
+	waitpid(child, &status, 0);
+	printf("reader=%d pin=%s\n", child, pinned);
+	return !WIFEXITED(status) || WEXITSTATUS(status) != 0;
+}
+
+static int do_linkget(unsigned int id)
+{
+	union bpf_attr attr;
+
+	memset(&attr, 0, sizeof(attr));
+	attr.link_id = id;
+	printf("pid=%d result=%s\n", getpid(),
+	       result(syscall(SYS_bpf, BPF_LINK_GET_FD_BY_ID, &attr, sizeof(attr))));
+	return 0;
+}
+
 static int do_initmod(const char *module, const char *decoy)
 {
 	struct stat st;
@@ -657,6 +871,16 @@ int main(int argc, char **argv)
 		return do_modlist(atoi(argv[2]), atoi(argv[3]));
 	if (argc == 3 && !strcmp(argv[1], "mapread"))
 		return do_mapread(strtoul(argv[2], NULL, 0));
+	if (argc == 3 && !strcmp(argv[1], "mapopen"))
+		return do_mapopen(strtoul(argv[2], NULL, 0));
+	if (argc == 4 && !strcmp(argv[1], "mapmmap"))
+		return do_mapmmap(strtoul(argv[2], NULL, 0), argv[3]);
+	if (argc == 4 && !strcmp(argv[1], "getfd"))
+		return do_getfd(atoi(argv[2]), atoi(argv[3]));
+	if (argc == 4 && !strcmp(argv[1], "mapuse"))
+		return do_mapuse(strtoul(argv[2], NULL, 0), argv[3]);
+	if (argc == 3 && !strcmp(argv[1], "linkget"))
+		return do_linkget(strtoul(argv[2], NULL, 0));
 	linger = argc == 4 && !strcmp(argv[3], "linger");
 	if ((argc != 3 && !linger) || (pid = atoi(argv[2])) <= 0) {
 		fprintf(stderr, "usage: poke vmread|procmem|ptrace|perf|watch <pid> [linger]\n"
@@ -668,6 +892,11 @@ int main(int argc, char **argv)
 				"       poke finitmod <module>\n"
 				"       poke modlist <readers> <passes>\n"
 				"       poke mapread <map id>\n"
+				"       poke mapopen <map id>\n"
+				"       poke mapmmap <map id> whole|page\n"
+				"       poke getfd <pid> <fd>\n"
+				"       poke mapuse <map id> <path>\n"
+				"       poke linkget <link id>\n"
 				"       poke connect <socket>\n"
 				"       poke send <socket>\n"
 				"       poke idle <socket>\n"

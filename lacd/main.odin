@@ -185,20 +185,14 @@ main :: proc() {
 	if libbpf_find_vmlinux_btf_id("uprobe_register", BPF_TRACE_FENTRY) < 0 {
 		bpf_program__set_autoload(uprobe_register, false)
 	}
+	// Mapping one of lac's maps is seen where the kernel maps it, a function
+	// of its own that a kernel could do without. Where there is none, such
+	// a mapping is not reported (see docs/known-limits.md).
+	if libbpf_find_vmlinux_btf_id("bpf_map_mmap", BPF_TRACE_FEXIT) < 0 {
+		bpf_program__set_autoload(find_program(obj, "lac_bpf_map_mmap"), false)
+	}
 	if rc := bpf_object__load(obj); rc < 0 {
 		die_code("load BPF object", rc)
-	}
-
-	d.tasks_fd = find_map(obj, "protected_tasks")
-	d.counters_fd = find_map(obj, "counters")
-	d.vma_iterator = find_program(obj, "lac_dump_exec_vmas")
-	d.task_iterator = find_program(obj, "lac_dump_tasks")
-	d.prog_iterator = find_program(obj, "lac_dump_bpf_progs")
-	d.module_iterator = find_program(obj, "lac_dump_modules")
-	d.perf_iterator = find_program(obj, "lac_dump_perf_events")
-	d.ring = ring_buffer__new(find_map(obj, "events"), handle_event, &d, nil)
-	if d.ring == nil {
-		die_errno("open ring buffer")
 	}
 
 	// Looking at a game's mappings and at an actor's executable goes through
@@ -216,31 +210,47 @@ main :: proc() {
 		die_code("write config", rc)
 	}
 
-	// Once the hooks are attached, a process other than lacd that asks for
-	// one of these, or for one of the programs and links below, is reported.
+	// From the time the hooks below are attached, a process other than lacd
+	// that asks for one of these maps or programs, or for one of the links
+	// made for them, is reported. Until then nothing is: that is as short
+	// as lacd can make it, which is why this comes before anything else.
 	d.own_objects_fd = find_map(obj, "own_objects")
 	for m := bpf_object__next_map(obj, nil); m != nil; m = bpf_object__next_map(obj, m) {
 		add_own_object(&d, .Map, map_id(m), bpf_map__name(m))
 	}
+	for prog := bpf_object__next_program(obj, nil); prog != nil; prog = bpf_object__next_program(obj, prog) {
+		if bpf_program__autoload(prog) {
+			id := program_id(prog)
+			d.own_programs[id] = {}
+			add_own_object(&d, .Prog, id, bpf_program__name(prog))
+		}
+	}
+
+	d.tasks_fd = find_map(obj, "protected_tasks")
+	d.counters_fd = find_map(obj, "counters")
+	d.vma_iterator = find_program(obj, "lac_dump_exec_vmas")
+	d.task_iterator = find_program(obj, "lac_dump_tasks")
+	d.prog_iterator = find_program(obj, "lac_dump_bpf_progs")
+	d.module_iterator = find_program(obj, "lac_dump_modules")
+	d.perf_iterator = find_program(obj, "lac_dump_perf_events")
 
 	// The links stay open until the process exits; the kernel detaches then.
-	// The iterators are attached per use.
+	// The iterators are attached per use. The hooks that see lac's own
+	// objects being used go first, for the reason above.
+	for name in ([]cstring{"lac_bpf_map", "lac_bpf_prog", "lac_bpf", "lac_capable", "lac_inode_create", "lac_mmap_file", "lac_bpf_map_mmap"}) {
+		attach_program(&d, find_program(obj, name))
+	}
 	for prog := bpf_object__next_program(obj, nil); prog != nil; prog = bpf_object__next_program(obj, prog) {
-		if !bpf_program__autoload(prog) {
-			continue
-		}
-		id := program_id(prog)
-		d.own_programs[id] = {}
-		add_own_object(&d, .Prog, id, bpf_program__name(prog))
 		if prog == d.vma_iterator || prog == d.task_iterator || prog == d.prog_iterator || prog == d.module_iterator ||
 		   prog == d.perf_iterator {
 			continue
 		}
-		link := bpf_program__attach(prog)
-		if link == nil {
-			die_errno(fmt.tprintf("attach %s", bpf_program__name(prog)))
-		}
-		remember_link(&d, prog, link)
+		attach_program(&d, prog)
+	}
+
+	d.ring = ring_buffer__new(find_map(obj, "events"), handle_event, &d, nil)
+	if d.ring == nil {
+		die_errno("open ring buffer")
 	}
 	programs := len(d.attached)
 
@@ -351,6 +361,24 @@ find_program :: proc(obj: ^Bpf_Object, name: cstring) -> ^Bpf_Program {
 		die_errno(fmt.tprintf("find program %s", name))
 	}
 	return prog
+}
+
+// Attaches one of the kernel side's programs, unless it was left out or is
+// attached already, and keeps the link.
+attach_program :: proc(d: ^Daemon, prog: ^Bpf_Program) {
+	if !bpf_program__autoload(prog) {
+		return
+	}
+	for attached in d.attached {
+		if attached.name == bpf_program__name(prog) {
+			return
+		}
+	}
+	link := bpf_program__attach(prog)
+	if link == nil {
+		die_errno(fmt.tprintf("attach %s", bpf_program__name(prog)))
+	}
+	remember_link(d, prog, link)
 }
 
 // Makes lacd itself the first session, so that a process reaching into lacd

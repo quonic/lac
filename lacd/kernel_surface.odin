@@ -122,7 +122,7 @@ on_bpf_prog_event :: proc(d: ^Daemon, ev: ^Bpf_Prog_Event, exe: string) {
 }
 
 // A process other than lacd asked for one of lac's own maps, programs or
-// links, or read or changed one of its maps. Root can, and so change what
+// links, or used one, and the kernel let it. Root can, and so change what
 // the kernel side reports without loading anything; this tells every game
 // that it happened, and which process did it.
 on_bpf_access_event :: proc(d: ^Daemon, ev: ^Bpf_Access_Event, exe: string) {
@@ -143,6 +143,14 @@ on_bpf_access_event :: proc(d: ^Daemon, ev: ^Bpf_Access_Event, exe: string) {
 		access = "read"
 	case .Write:
 		access = "write"
+	case .Mmap:
+		access = "mmap"
+	case .Pin:
+		access = "pin"
+	case .Info:
+		access = "info"
+	case .Bind:
+		access = "bind"
 	}
 
 	b := strings.builder_make(context.temp_allocator)

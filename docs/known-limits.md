@@ -83,11 +83,35 @@
   itself.
 - Root can change the kernel side's maps and programs, and with them what it
   reports: put its own process in `lac_config` as lacd's, for one, so that
-  what it does passes for lacd's and is not reported. Getting a descriptor
-  for one of LAC's maps, programs or links, and reading or changing a map
-  through one, is reported as a `bpf_access` event, by a kernel side that
-  has not been changed yet; using a program or link through a descriptor
-  that another process got for it is not. The checks lacd runs on itself
+  what it does passes for lacd's and is not reported. A process other than
+  lacd that gets a descriptor for one of LAC's maps, programs or links, or
+  uses one, is reported as a `bpf_access` event, by a kernel side that has
+  not been changed yet (see [records](records.md)). Not seen:
+  - Anything done in the moment between lacd loading the kernel side and
+    attaching the hooks that see it, a few milliseconds at startup.
+  - A link taken from where it was pinned in a BPF filesystem. Pinning it
+    needs a descriptor for it, and is reported.
+  - Using one of LAC's programs or links through a descriptor other than by
+    pinning it or asking the kernel about it: running it, attaching it
+    elsewhere, making an iterator from it, updating or detaching a link.
+  - Which of LAC's maps an eBPF program uses: loading the program is
+    reported (`bpf_prog`), but not that a map's descriptor was given to it,
+    and not an iterator made over a map's entries.
+  - Mapping one of LAC's maps into memory, on a kernel without the function
+    `bpf_map_mmap`, where lacd leaves that hook out. Of LAC's maps only the
+    ring buffer `events` can be mapped. What a process does with a mapping
+    it has is not seen either, only that it was made.
+  - A read or change of a map by a thread that puts a descriptor for it in
+    place of another, with `dup2` from a second thread, between the kernel
+    side looking at the descriptor and the kernel's own look; done the
+    other way round, the record names a map of LAC's that was not the one
+    used. Either way the thread needs a descriptor for the map already,
+    which some process got in one of the ways reported.
+
+  A descriptor taken from lacd itself, with `pidfd_getfd` or `ptrace`, is
+  reported as an attach-level `access_check` on lacd (session 1), from the
+  time lacd has registered itself, shortly after it starts; what the taker
+  then does with it is reported as above. The checks lacd runs on itself
   notice a hook that no longer fires or is no longer attached, not an entry
   of a map that was changed. Root can also change the kernel side's memory
   without a descriptor, from a module or an eBPF program of its own; loading
