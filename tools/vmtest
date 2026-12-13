@@ -6,11 +6,13 @@
 # so nothing it does reaches the host. No host privileges are needed beyond
 # access to /dev/kvm.
 #
-# usage: tools/vmtest [service]
+# usage: tools/vmtest [service|rpm]
 #
 # With "service", systemd is in charge of the guest, and the tests are those
 # of lacd installed and run as the service it is packaged as; "make
-# vm-test-service" prepares what that needs. The guest then starts the
+# vm-test-service" prepares what that needs. "rpm" is the same with LAC
+# installed from the Fedora packages in build/rpms instead, which "make
+# vm-test-rpm" copies there. The guest then starts the
 # services of this machine as well, because its files are this machine's, and
 # virtme-ng calls the mode experimental: expect this to depend on the
 # machine more than the plain tests do.
@@ -121,13 +123,20 @@ if command -v swtpm >/dev/null; then
 	fi
 fi
 
-if [ "$mode" = service ]; then
+if [ "$mode" = service ] || [ "$mode" = rpm ]; then
 	# SELinux refuses nothing, since no file in the guest has a label for
 	# it to go by. The boot goes to the usual target whatever this machine
 	# has planned for its own next boot.
-	run+=(--systemd --disable-microvm --memory 2G --append enforcing=0
+	run+=(--systemd --disable-microvm --append enforcing=0
 		--append systemd.unit=multi-user.target --append ima_policy=tcb)
-	script="tests/vm/service.sh build"
+	# rpm writes to this machine's package database, which the guest
+	# copies into its memory first; that can be hundreds of MB.
+	if [ "$mode" = rpm ]; then
+		run+=(--memory 4G)
+	else
+		run+=(--memory 2G)
+	fi
+	script="tests/vm/service.sh build $mode"
 elif [ -z "$mode" ]; then
 	# An Intel IOMMU, which needs the q35 machine type and, in distribution
 	# kernels, the kernel to be told to use it; and a PCI device no driver
@@ -150,7 +159,7 @@ elif [ -z "$mode" ]; then
 	fi
 	script="tests/vm/guest.sh build $(printf %q "$steam") $(printf %q "$ek_roots")"
 else
-	echo "usage: tools/vmtest [service]" >&2
+	echo "usage: tools/vmtest [service|rpm]" >&2
 	exit 2
 fi
 

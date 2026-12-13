@@ -8,7 +8,7 @@ policy module, loaded by its scriptlets).
 
 ## Building it
 
-On Fedora 44, as a user in the `mock` group:
+On Fedora, as a user in the `mock` group:
 
 ```sh
 sudo dnf install rpm-build rpmdevtools rpmlint mock copr-cli
@@ -22,12 +22,40 @@ spectool -g -s 1 -C ~/rpmbuild/SOURCES packaging/rpm/lac.spec   # Odin's source
 
 rpmlint packaging/rpm/lac.spec
 rpmbuild -bs packaging/rpm/lac.spec
-mock -r fedora-44-x86_64 --rebuild ~/rpmbuild/SRPMS/lac-0.1.0-1.fc44.src.rpm
-rpmlint /var/lib/mock/fedora-44-x86_64/result/*.rpm
+mock -r fedora-44-x86_64 --rebuild ~/rpmbuild/SRPMS/lac-0.1.0-1.*.src.rpm
+mock -r fedora-45-x86_64 --rebuild ~/rpmbuild/SRPMS/lac-0.1.0-1.*.src.rpm
+rpmlint /var/lib/mock/fedora-4[45]-x86_64/result/*.rpm
 ```
 
 mock builds without network access, from the two tarballs only, and runs
-the unit tests (`make check`) in `%check`.
+the unit tests (`make check`) in `%check`. It leaves the packages in
+`/var/lib/mock/fedora-<release>-x86_64/result`.
+
+It builds for Fedora 44 and 45. Odin `dev-2026-12` builds only with LLVM 22
+or older; Fedora 44's `llvm` is 22, and Fedora 45's is 23, so there the
+spec has Odin built with `llvm22-devel` instead. LAC's own C and eBPF code
+is built with the release's `clang` either way.
+
+## Testing it in a VM
+
+In LAC's tree, on a Fedora machine with the packages for its own release
+built:
+
+```sh
+make vm-test-rpm
+```
+
+installs `lac` and `lac-selinux` in the throwaway guest of
+`make vm-test-service`, runs its tests of lacd as a service, and removes
+the packages; see [docs/building.md](../../docs/building.md#testing-in-a-vm)
+for what it does and does not cover. virtme-ng's guest runs this machine's
+own files, with this machine's kernel, so the packages must install on
+the machine's release; `RPMDIR` names those built for it by default.
+
+It has passed so on a Fedora 45 machine, with the `fc45` packages, and
+with the `fc44` packages as well, which install there; that is Fedora 44's
+package in Fedora 45's userland and kernel, not on Fedora 44 itself, which
+has not been tried.
 
 ## Another Odin release
 
