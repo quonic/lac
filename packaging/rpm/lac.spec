@@ -25,8 +25,8 @@ Summary:        Linux Anti-Cheat: reports what touches a game, from the kernel
 # AGPL-3.0-or-later: lacd, lac-verify, everything not named below
 # GPL-2.0-only: the eBPF programs (bpf/), built into lacd
 # MPL-2.0: the client library and the lac program (client/)
-# BSD-3-Clause: Odin's core library, compiled into the programs
-License:        AGPL-3.0-or-later AND GPL-2.0-only AND MPL-2.0 AND BSD-3-Clause
+# Zlib: Odin's core library, compiled into the programs
+License:        AGPL-3.0-or-later AND GPL-2.0-only AND MPL-2.0 AND Zlib
 URL:            https://git.spyingwind.com/quonic/lac
 Source0:        %{url}/releases/download/v%{version}/lac-%{version}.tar.gz
 Source1:        https://github.com/odin-lang/Odin/archive/refs/tags/%{odin_version}.tar.gz#/Odin-%{odin_version}.tar.gz
