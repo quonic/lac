@@ -10,6 +10,22 @@ names one ([keeping state](#keeping-state)); otherwise that is up to the
 receiver. It checks signatures and that everything matches; it does not
 judge. What counts as cheating is the receiver's decision.
 
+What it prints is described in JSON Schema (draft 2020-12) in
+[schema/](schema/): `verdict-report.schema.json`, `verdict-attest.schema.json`,
+`verdict-challenge.schema.json`, `verdict-activation.schema.json`,
+`verdict-nonce.schema.json` and `verdict-ek-url.schema.json` for what each
+command prints, `state.schema.json` for the state file, and
+[record.schema.json](schema/record.schema.json) for the records a valid
+report's verdict is followed by. This page says what they mean. The VM tests
+check everything lac-verify prints in them against the schemas, and nothing
+checks this page, so where the two disagree about which fields there are or
+what values they take, the schemas are right. Verdicts have no version: the
+schemas describe the lac-verify built from the same source, which the
+receiver runs itself. The state file has one (`"version"`), and lac-verify
+refuses a file of another (see [keeping state](#keeping-state)). As for
+records, the schemas leave verdicts open to fields they do not list, so that
+a receiver accepts what a later lac-verify adds.
+
 ## Reports
 
 lacd keeps a log for each session: the records about that session, and the
@@ -608,9 +624,10 @@ lac-verify ek-url --ek <ek public>
 {"amd":"https://ftpm.amd.com/pki/aia/a9f1…","intel":"https://ekop.intel.com/ekcertservice/aowZ…%3D"}
 ```
 
-with `public` from the verdict's `ek`. The attestation does not say who made
-the TPM; the other maker's address finds nothing, so the receiver tries
-both. What comes back, DER, PEM or Intel's JSON, is passed with `--ek-cert`
+with `public` from the verdict's `ek`; one that cannot be read gives
+`{"valid":false,"problem":"malformed endorsement key"}` and exit status 1.
+The attestation does not say who made the TPM; the other maker's address
+finds nothing, so the receiver tries both. What comes back, DER, PEM or Intel's JSON, is passed with `--ek-cert`
 as it is. If the certificate's issuer is not among the roots and
 intermediates lac-verify has, the certificate says where to fetch it:
 
@@ -679,8 +696,12 @@ the challenge's, the activation is not valid:
 {"valid":false,"problem":"answer is not for this ak and endorsement key"}
 ```
 
-and it exits 1. `--ak` and `--ek` go together. Without them, lac-verify
-checks only that the reply holds the answer and prints `{"valid":true}`;
+and it exits 1, as it does with `"problem":"secret does not match"` for a
+reply without the answer, `"malformed"` for one that is not an activation,
+and `"malformed ak"` or `"malformed endorsement key"` for an `--ak` or `--ek`
+it cannot read; `challenge` answers those two the same way. `--ak` and
+`--ek` go together. Without them, lac-verify checks only that the reply
+holds the answer and prints `{"valid":true}`;
 which keys that was for is then the receiver's to keep with the answer and
 compare. An answer from a lac-verify older than this one is not made from
 the keys, and with `--ak` and `--ek` is never valid. With

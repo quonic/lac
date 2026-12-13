@@ -166,6 +166,7 @@ check: $(BUILD)/lac.bpf.o
 dist: $(BUILD)/vmlinux.h
 	rm -rf $(BUILD)/dist
 	mkdir -p $(BUILD)/dist
+	$(ODIN) test tools/schema -out:$(BUILD)/schema-test -vet
 	git archive --format=tar --prefix=lac-$(VERSION)/ HEAD | tar -x -C $(BUILD)/dist
 	cp $(BUILD)/vmlinux.h $(BUILD)/dist/lac-$(VERSION)/bpf/vmlinux.h
 	tar -C $(BUILD)/dist --sort=name --owner=0 --group=0 --numeric-owner \

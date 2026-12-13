@@ -1,0 +1,595 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$comment": "SPDX-License-Identifier: AGPL-3.0-or-later",
+  "title": "A record lacd prints",
+  "description": "One line of what lacd prints, and of a report's records. Records of version 1. See docs/records.md.",
+  "type": "object",
+  "required": ["version", "type"],
+  "oneOf": [
+    {"$ref": "#/$defs/platform"},
+    {"$ref": "#/$defs/key"},
+    {"$ref": "#/$defs/existing_bpf_prog"},
+    {"$ref": "#/$defs/existing_bpf_progs"},
+    {"$ref": "#/$defs/existing_module"},
+    {"$ref": "#/$defs/existing_modules"},
+    {"$ref": "#/$defs/existing_perf"},
+    {"$ref": "#/$defs/existing_perf_events"},
+    {"$ref": "#/$defs/ready"},
+    {"$ref": "#/$defs/session"},
+    {"$ref": "#/$defs/event"},
+    {"$ref": "#/$defs/actor"},
+    {"$ref": "#/$defs/mapping"},
+    {"$ref": "#/$defs/anon_exec"},
+    {"$ref": "#/$defs/module"},
+    {"$ref": "#/$defs/kernel_state"},
+    {"$ref": "#/$defs/heartbeat"},
+    {"$ref": "#/$defs/mismatch"}
+  ],
+  "$defs": {
+    "version": {
+      "description": "The version of the record format. It changes only when a field of a record changes its meaning or type, or is taken away; see docs/records.md.",
+      "const": 1
+    },
+    "uint": {"type": "integer", "minimum": 0},
+    "number": {
+      "description": "A number lacd takes from the kernel as it is: an inode, a device or a performance event's config, which can use all 64 bits.",
+      "type": "integer"
+    },
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "hex": {"type": "string", "pattern": "^[0-9a-f]*$"},
+    "digest": {
+      "description": "A file's SHA-256, or null, with hash_error saying why, if it was not hashed.",
+      "properties": {
+        "sha256": {"oneOf": [{"$ref": "#/$defs/sha256"}, {"type": "null"}]},
+        "hash_error": {
+          "enum": ["gone", "unreadable", "not a regular file", "too large", "memory-backed", "changed", "busy", "no file", "path-too-long"]
+        }
+      },
+      "required": ["sha256"]
+    },
+    "key_name": {
+      "description": "An entry of a list of EFI signatures: x509: and the SHA-256 of a certificate, sha256: and the hash of one allowed binary, other: and the signature type's GUID, or malformed where the list ended in the middle of an entry.",
+      "type": "string",
+      "pattern": "^(x509:[0-9a-f]{64}|sha256:[0-9a-f]*|other:[0-9a-f]{32}|malformed)$"
+    },
+    "key_names": {
+      "oneOf": [{"type": "array", "items": {"$ref": "#/$defs/key_name"}}, {"type": "null"}]
+    },
+    "lockdown": {"enum": ["none", "integrity", "confidentiality", null]},
+    "tainted": {"oneOf": [{"$ref": "#/$defs/uint"}, {"type": "null"}]},
+    "iommu": {
+      "description": "Whether devices reach memory through an IOMMU; null if lacd could not read the IOMMU directories.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "units": {"type": "array", "items": {"type": "string"}},
+            "groups": {
+              "description": "How many IOMMU groups have each domain type, as the kernel names it (DMA, DMA-FQ, identity, blocked, unknown), or unreadable.",
+              "type": "object",
+              "additionalProperties": {"$ref": "#/$defs/uint"}
+            },
+            "passthrough": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "device": {"type": "string"},
+                  "id": {"oneOf": [{"type": "string", "pattern": "^[0-9a-f]+:[0-9a-f]+$"}, {"type": "null"}]},
+                  "class": {"type": ["string", "null"]}
+                },
+                "required": ["device", "id", "class"]
+              }
+            },
+            "dma_protection": {"type": ["boolean", "null"]}
+          },
+          "required": ["units", "groups", "passthrough", "dma_protection"]
+        },
+        {"type": "null"}
+      ]
+    },
+    "prog_type": {
+      "description": "enum bpf_prog_type of the kernel, without its prefix, or other for a number lacd has no name for.",
+      "enum": [
+        "unspec", "socket_filter", "kprobe", "sched_cls", "sched_act", "tracepoint", "xdp",
+        "perf_event", "cgroup_skb", "cgroup_sock", "lwt_in", "lwt_out", "lwt_xmit", "sock_ops",
+        "sk_skb", "cgroup_device", "sk_msg", "raw_tracepoint", "cgroup_sock_addr", "lwt_seg6local",
+        "lirc_mode2", "sk_reuseport", "flow_dissector", "cgroup_sysctl", "raw_tracepoint_writable",
+        "cgroup_sockopt", "tracing", "struct_ops", "ext", "lsm", "sk_lookup", "syscall", "netfilter",
+        "other"
+      ]
+    },
+    "socket_type": {"enum": ["stream", "dgram", "seqpacket", "other"]},
+    "actor_fields": {
+      "description": "The process that caused an event.",
+      "properties": {
+        "actor_tgid": {"$ref": "#/$defs/uint"},
+        "actor_pid": {"$ref": "#/$defs/uint"},
+        "actor_uid": {"$ref": "#/$defs/uint"},
+        "actor_start_ns": {"$ref": "#/$defs/uint"},
+        "actor_comm": {"type": "string"}
+      },
+      "required": ["actor_tgid", "actor_pid", "actor_uid", "actor_start_ns", "actor_comm"]
+    },
+    "perf_kind": {
+      "description": "What a performance event is and what it can see.",
+      "properties": {
+        "pmu": {"type": "string"},
+        "pmu_type": {"$ref": "#/$defs/uint"},
+        "config": {"$ref": "#/$defs/number"},
+        "bp_type": {"$ref": "#/$defs/uint"},
+        "cpu": {"type": "integer", "minimum": -1},
+        "sample_type": {"$ref": "#/$defs/uint"},
+        "exclude_user": {"type": "boolean"},
+        "aux": {"type": "boolean"}
+      },
+      "required": ["pmu", "pmu_type", "config", "bp_type", "cpu", "sample_type", "exclude_user", "aux"]
+    },
+
+    "platform": {
+      "description": "What the machine says about its boot chain. First in every log.",
+      "properties": {
+        "version": {"$ref": "#/$defs/version"},
+        "type": {"const": "platform"},
+        "secure_boot": {"type": ["boolean", "null"]},
+        "setup_mode": {"type": ["boolean", "null"]},
+        "lockdown": {"$ref": "#/$defs/lockdown"},
+        "tainted": {"$ref": "#/$defs/tainted"},
+        "tainted_modules": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {"name": {"type": "string"}, "taint": {"type": "string"}},
+                "required": ["name", "taint"]
+              }
+            },
+            {"type": "null"}
+          ]
+        },
+        "tpm_version": {"oneOf": [{"$ref": "#/$defs/uint"}, {"type": "null"}]},
+        "iommu": {"$ref": "#/$defs/iommu"},
+        "db": {"$ref": "#/$defs/key_names"},
+        "mok": {"$ref": "#/$defs/key_names"}
+      },
+      "required": ["secure_boot", "setup_mode", "lockdown", "tainted", "tainted_modules", "tpm_version", "iommu", "db", "mok"]
+    },
+    "key": {
+      "description": "The key this run of lacd signs reports with.",
+      "properties": {
+        "version": {"$ref": "#/$defs/version"},
+        "type": {"const": "key"},
+        "alg": {"const": "ed25519"},
+        "key": {"$ref": "#/$defs/sha256"},
+        "in_tpm": {"type": "boolean"}
+      },
+      "required": ["alg", "key", "in_tpm"]
+    },
+    "existing_bpf_prog": {
+      "description": "An eBPF program loaded before lacd started.",
+      "properties": {
+        "version": {"$ref": "#/$defs/version"},
+        "type": {"const": "existing_bpf_prog"},
+        "id": {"$ref": "#/$defs/uint"},
+        "prog_type": {"$ref": "#/$defs/prog_type"},
+        "prog_type_number": {"$ref": "#/$defs/uint"},
+        "attach_type": {"$ref": "#/$defs/uint"},
+        "name": {"type": "string"},
+        "uid": {"$ref": "#/$defs/uint"},
+        "loaded_boot_ns": {"$ref": "#/$defs/uint"}
+      },
+      "required": ["id", "prog_type", "prog_type_number", "attach_type", "name", "uid", "loaded_boot_ns"]
+    },
+    "existing_bpf_progs": {
+      "description": "After the existing_bpf_prog records: whether lacd could list them, and how many there were.",
+      "properties": {
+        "version": {"$ref": "#/$defs/version"},
+        "type": {"const": "existing_bpf_progs"}
+      },
+      "oneOf": [
+        {"properties": {"listed": {"const": true}, "count": {"$ref": "#/$defs/uint"}}, "required": ["listed", "count"]},
+        {"properties": {"listed": {"const": false}}, "required": ["listed"]}
+      ]
+    },
+    "existing_module": {
+      "description": "A module loaded before lacd started.",
+      "allOf": [{"$ref": "#/$defs/digest"}],
+      "properties": {
+        "version": {"$ref": "#/$defs/version"},
+        "type": {"const": "existing_module"},
+        "name": {"type": "string"},
+        "taint": {"type": "string"},
+        "build_id": {"oneOf": [{"type": "string", "pattern": "^[0-9a-f]+$"}, {"type": "null"}]},
+        "path": {"type": ["string", "null"]},
+        "build_id_matches": {"type": ["boolean", "null"]}
+      },
+      "required": ["name", "taint", "build_id", "path", "build_id_matches"]
+    },
+    "existing_modules": {
+      "description": "After the existing_module records: whether lacd could list them, and how many there were.",
+      "properties": {
+        "version": {"$ref": "#/$defs/version"},
+        "type": {"const": "existing_modules"}
+      },
+      "oneOf": [
+        {"properties": {"listed": {"const": true}, "count": {"$ref": "#/$defs/uint"}}, "required": ["listed", "count"]},
+        {"properties": {"listed": {"const": false}}, "required": ["listed"]}
+      ]
+    },
+    "existing_perf": {
+      "description": "A performance event on a whole CPU that sees into user space, already open when a game registered.",
+      "allOf": [{"$ref": "#/$defs/perf_kind"}, {"$ref": "#/$defs/actor_fields"}],
+      "properties": {
+        "version": {"$ref": "#/$defs/version"},
+        "type": {"const": "existing_perf"},
+        "session": {"$ref": "#/$defs/uint"}
+      },
+      "required": ["session"]
+    },
+    "existing_perf_events": {
+      "description": "After the existing_perf records: whether lacd could list them, and how many there were.",
+      "properties": {
+        "version": {"$ref": "#/$defs/version"},
+        "type": {"const": "existing_perf_events"},
+        "session": {"$ref": "#/$defs/uint"}
+      },
+      "required": ["session"],
+      "oneOf": [
+        {"properties": {"listed": {"const": true}, "count": {"$ref": "#/$defs/uint"}}, "required": ["listed", "count"]},
+        {"properties": {"listed": {"const": false}}, "required": ["listed"]}
+      ]
+    },
+    "ready": {
+      "description": "The hooks are attached and the socket is open.",
+      "properties": {
+        "version": {"$ref": "#/$defs/version"},
+        "type": {"const": "ready"},
+        "programs": {"$ref": "#/$defs/uint"},
+        "socket": {"type": "string"}
+      },
+      "required": ["programs", "socket"]
+    },
+    "session": {
+      "description": "lacd started, or a game registered.",
+      "properties": {
+        "version": {"$ref": "#/$defs/version"},
+        "type": {"const": "session"},
+        "session": {"$ref": "#/$defs/uint"},
+        "tgid": {"$ref": "#/$defs/uint"},
+        "uid": {"$ref": "#/$defs/uint"},
+        "role": {"enum": ["lacd", "game"]}
+      },
+      "required": ["session", "tgid", "uid", "role"]
+    },
+    "actor": {
+      "description": "A process that did something that is reported, the first time it did.",
+      "allOf": [{"$ref": "#/$defs/digest"}],
+      "properties": {
+        "version": {"$ref": "#/$defs/version"},
+        "type": {"const": "actor"},
+        "tgid": {"$ref": "#/$defs/uint"},
+        "start_ns": {"$ref": "#/$defs/uint"},
+        "comm": {"type": "string"},
+        "exe_dev": {"$ref": "#/$defs/number"},
+        "exe_ino": {"$ref": "#/$defs/number"},
+        "exe": {"type": ["string", "null"]},
+        "ancestors": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "allOf": [{"$ref": "#/$defs/digest"}],
+            "properties": {
+              "tgid": {"$ref": "#/$defs/uint"},
+              "exe": {"type": ["string", "null"]}
+            },
+            "required": ["tgid", "exe"]
+          }
+        }
+      },
+      "required": ["tgid", "start_ns", "comm", "exe_dev", "exe_ino", "exe", "ancestors"]
+    },
+    "mapping": {
+      "description": "A file newly mapped as executable in a game process.",
+      "allOf": [{"$ref": "#/$defs/digest"}],
+      "properties": {
+        "version": {"$ref": "#/$defs/version"},
+        "type": {"const": "mapping"},
+        "session": {"$ref": "#/$defs/uint"},
+        "tgid": {"$ref": "#/$defs/uint"},
+        "path": {"type": ["string", "null"]},
+        "dev": {"$ref": "#/$defs/number"},
+        "ino": {"$ref": "#/$defs/number"},
+        "deleted": {"type": "boolean"},
+        "memory_backed": {"type": "boolean"},
+        "writable": {"type": "boolean"},
+        "unmapped": {"type": "boolean"}
+      },
+      "required": ["session", "tgid", "path", "dev", "ino", "deleted", "memory_backed", "writable", "unmapped"]
+    },
+    "anon_exec": {
+      "description": "A game process's executable memory without a file changed.",
+      "properties": {
+        "version": {"$ref": "#/$defs/version"},
+        "type": {"const": "anon_exec"},
+        "session": {"$ref": "#/$defs/uint"},
+        "tgid": {"$ref": "#/$defs/uint"},
+        "regions": {"$ref": "#/$defs/uint"},
+        "bytes": {"$ref": "#/$defs/uint"},
+        "writable_regions": {"$ref": "#/$defs/uint"}
+      },
+      "required": ["session", "tgid", "regions", "bytes", "writable_regions"]
+    },
+    "module": {
+      "description": "The file of a module that was loaded, after its module_load event.",
+      "allOf": [{"$ref": "#/$defs/digest"}],
+      "properties": {
+        "version": {"$ref": "#/$defs/version"},
+        "type": {"const": "module"},
+        "name": {"type": "string"},
+        "path": {"type": ["string", "null"]}
+      },
+      "required": ["name", "path"]
+    },
+    "kernel_state": {
+      "description": "The taint flags, the lockdown mode or the IOMMU groups changed.",
+      "properties": {
+        "version": {"$ref": "#/$defs/version"},
+        "type": {"const": "kernel_state"},
+        "tainted": {"$ref": "#/$defs/tainted"},
+        "lockdown": {"$ref": "#/$defs/lockdown"},
+        "iommu": {"$ref": "#/$defs/iommu"}
+      },
+      "required": ["tainted", "lockdown", "iommu"]
+    },
+    "heartbeat": {
+      "description": "Sent at startup and at every interval.",
+      "properties": {
+        "version": {"$ref": "#/$defs/version"},
+        "type": {"const": "heartbeat"},
+        "count": {"$ref": "#/$defs/uint"},
+        "uptime_ns": {"$ref": "#/$defs/uint"},
+        "interval_s": {"$ref": "#/$defs/uint"},
+        "last_seq": {"oneOf": [{"$ref": "#/$defs/uint"}, {"type": "null"}]},
+        "dropped": {"oneOf": [{"$ref": "#/$defs/uint"}, {"type": "null"}]},
+        "hooks_checked": {"$ref": "#/$defs/uint"},
+        "hooks_silent": {"type": "array", "items": {"type": "string"}},
+        "links_checked": {"$ref": "#/$defs/uint"},
+        "links_lost": {"type": "array", "items": {"type": "string"}},
+        "links_left_out": {"type": "array", "items": {"type": "string"}},
+        "processes_checked": {"type": "boolean"},
+        "modules_checked": {"type": "boolean"},
+        "mismatches": {"$ref": "#/$defs/uint"}
+      },
+      "required": [
+        "count", "uptime_ns", "interval_s", "last_seq", "dropped", "hooks_checked", "hooks_silent",
+        "links_checked", "links_lost", "links_left_out", "processes_checked", "modules_checked", "mismatches"
+      ]
+    },
+    "mismatch": {
+      "description": "Two lists of the same thing kept disagreeing.",
+      "properties": {
+        "version": {"$ref": "#/$defs/version"},
+        "type": {"const": "mismatch"}
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "check": {"const": "process"},
+            "problem": {"const": "not_in_proc"},
+            "tgid": {"$ref": "#/$defs/uint"},
+            "start_ns": {"$ref": "#/$defs/uint"},
+            "reachable": {"type": "boolean"}
+          },
+          "required": ["check", "problem", "tgid", "start_ns", "reachable"]
+        },
+        {
+          "properties": {
+            "check": {"const": "process"},
+            "problem": {"const": "not_in_kernel_list"},
+            "tgid": {"$ref": "#/$defs/uint"}
+          },
+          "required": ["check", "problem", "tgid"]
+        },
+        {
+          "properties": {
+            "check": {"const": "module"},
+            "problem": {"enum": ["not_in_proc_modules", "not_in_sysfs", "not_in_kernel_list", "loaded_but_unlisted"]},
+            "name": {"type": "string"}
+          },
+          "required": ["check", "problem", "name"]
+        }
+      ]
+    },
+
+    "event": {
+      "description": "What the kernel side saw, keyed on kind.",
+      "properties": {
+        "version": {"$ref": "#/$defs/version"},
+        "type": {"const": "event"},
+        "seq": {"$ref": "#/$defs/uint"},
+        "ts_boot_ns": {"$ref": "#/$defs/uint"},
+        "kind": {"type": "string"}
+      },
+      "required": ["seq", "ts_boot_ns", "kind"],
+      "oneOf": [
+        {"$ref": "#/$defs/access_check"},
+        {"$ref": "#/$defs/exec_map"},
+        {"$ref": "#/$defs/process"},
+        {"$ref": "#/$defs/perf"},
+        {"$ref": "#/$defs/module_load"},
+        {"$ref": "#/$defs/module_free"},
+        {"$ref": "#/$defs/bpf_prog"},
+        {"$ref": "#/$defs/kernel_access"},
+        {"$ref": "#/$defs/bpf_access"},
+        {"$ref": "#/$defs/uprobe"},
+        {"$ref": "#/$defs/connect"},
+        {"$ref": "#/$defs/connect_out"},
+        {"$ref": "#/$defs/mapped_file_write"},
+        {"$ref": "#/$defs/unknown_event"}
+      ]
+    },
+    "access_check": {
+      "allOf": [{"$ref": "#/$defs/actor_fields"}],
+      "properties": {
+        "kind": {"const": "access_check"},
+        "access": {"enum": ["attach", "read"]},
+        "mode": {"$ref": "#/$defs/uint"},
+        "session": {"$ref": "#/$defs/uint"},
+        "target_tgid": {"$ref": "#/$defs/uint"},
+        "actor_session": {"$ref": "#/$defs/uint"}
+      },
+      "required": ["access", "mode", "session", "target_tgid", "actor_session"]
+    },
+    "exec_map": {
+      "properties": {
+        "kind": {"const": "exec_map"},
+        "session": {"$ref": "#/$defs/uint"},
+        "tgid": {"$ref": "#/$defs/uint"},
+        "pid": {"$ref": "#/$defs/uint"},
+        "via": {"enum": ["mmap", "mprotect"]},
+        "anonymous": {"type": "boolean"},
+        "writable": {"type": "boolean"},
+        "suppressed": {"$ref": "#/$defs/uint"}
+      },
+      "required": ["session", "tgid", "pid", "via", "anonymous", "writable", "suppressed"]
+    },
+    "process": {
+      "properties": {
+        "kind": {"const": "process"},
+        "session": {"$ref": "#/$defs/uint"},
+        "change": {"enum": ["fork", "exec", "exit", "unknown"]},
+        "tgid": {"$ref": "#/$defs/uint"},
+        "parent_tgid": {"$ref": "#/$defs/uint"}
+      },
+      "required": ["session", "change", "tgid", "parent_tgid"]
+    },
+    "perf": {
+      "allOf": [{"$ref": "#/$defs/perf_kind"}, {"$ref": "#/$defs/actor_fields"}],
+      "properties": {
+        "kind": {"const": "perf"},
+        "session": {"$ref": "#/$defs/uint"},
+        "target_tgid": {"$ref": "#/$defs/uint"},
+        "actor_session": {"$ref": "#/$defs/uint"}
+      },
+      "required": ["session", "target_tgid", "actor_session"]
+    },
+    "module_load": {
+      "allOf": [{"$ref": "#/$defs/actor_fields"}],
+      "properties": {
+        "kind": {"const": "module_load"},
+        "name": {"type": "string"},
+        "taints": {"$ref": "#/$defs/uint"},
+        "from_file": {"type": "boolean"},
+        "path": {"type": ["string", "null"]},
+        "file_ino": {"$ref": "#/$defs/number"},
+        "file_size": {"$ref": "#/$defs/number"}
+      },
+      "required": ["name", "taints", "from_file", "path", "file_ino", "file_size"]
+    },
+    "module_free": {
+      "allOf": [{"$ref": "#/$defs/actor_fields"}],
+      "properties": {
+        "kind": {"const": "module_free"},
+        "name": {"type": "string"}
+      },
+      "required": ["name"]
+    },
+    "bpf_prog": {
+      "allOf": [{"$ref": "#/$defs/actor_fields"}],
+      "properties": {
+        "kind": {"const": "bpf_prog"},
+        "prog_type": {"$ref": "#/$defs/prog_type"},
+        "prog_type_number": {"$ref": "#/$defs/uint"},
+        "attach_type": {"$ref": "#/$defs/uint"},
+        "name": {"type": "string"}
+      },
+      "required": ["prog_type", "prog_type_number", "attach_type", "name"]
+    },
+    "kernel_access": {
+      "allOf": [{"$ref": "#/$defs/actor_fields"}],
+      "properties": {
+        "kind": {"const": "kernel_access"},
+        "access": {
+          "enum": [
+            "dev_mem", "kcore", "msr", "ioport", "pci_access", "kexec", "unsigned_module", "kprobes",
+            "bpf_read_kernel", "bpf_write_user", "debugger_read", "debugger_write", "acpi_tables", "mmiotrace",
+            "other"
+          ]
+        },
+        "allowed": {"type": "boolean"}
+      },
+      "required": ["access", "allowed"]
+    },
+    "bpf_access": {
+      "allOf": [{"$ref": "#/$defs/actor_fields"}],
+      "properties": {
+        "kind": {"const": "bpf_access"},
+        "object": {"enum": ["map", "prog", "link", "other"]},
+        "id": {"$ref": "#/$defs/uint"},
+        "name": {"type": ["string", "null"]},
+        "access": {"enum": ["open", "read", "write", "mmap", "pin", "info", "bind", "other"]},
+        "writable": {"type": "boolean"}
+      },
+      "required": ["object", "id", "name", "access", "writable"]
+    },
+    "uprobe": {
+      "allOf": [{"$ref": "#/$defs/actor_fields"}],
+      "properties": {
+        "kind": {"const": "uprobe"},
+        "session": {"$ref": "#/$defs/uint"},
+        "dev": {"$ref": "#/$defs/number"},
+        "ino": {"$ref": "#/$defs/number"},
+        "offset": {"$ref": "#/$defs/number"},
+        "path": {"type": ["string", "null"]},
+        "actor_session": {"$ref": "#/$defs/uint"}
+      },
+      "required": ["session", "dev", "ino", "offset", "path", "actor_session"]
+    },
+    "connect": {
+      "allOf": [{"$ref": "#/$defs/actor_fields"}],
+      "properties": {
+        "kind": {"const": "connect"},
+        "session": {"$ref": "#/$defs/uint"},
+        "listener_tgid": {"$ref": "#/$defs/uint"},
+        "actor_session": {"$ref": "#/$defs/uint"},
+        "socket_type": {"$ref": "#/$defs/socket_type"}
+      },
+      "required": ["session", "listener_tgid", "actor_session", "socket_type"]
+    },
+    "connect_out": {
+      "allOf": [{"$ref": "#/$defs/actor_fields"}],
+      "properties": {
+        "kind": {"const": "connect_out"},
+        "session": {"$ref": "#/$defs/uint"},
+        "listener_tgid": {"$ref": "#/$defs/uint"},
+        "listener_session": {"$ref": "#/$defs/uint"},
+        "socket_type": {"$ref": "#/$defs/socket_type"},
+        "listener_start_ns": {"$ref": "#/$defs/uint"},
+        "listener_comm": {"type": "string"}
+      },
+      "required": ["session", "listener_tgid", "listener_session", "socket_type", "listener_start_ns", "listener_comm"]
+    },
+    "mapped_file_write": {
+      "allOf": [{"$ref": "#/$defs/actor_fields"}],
+      "properties": {
+        "kind": {"const": "mapped_file_write"},
+        "session": {"$ref": "#/$defs/uint"},
+        "change": {"enum": ["open", "write", "truncate", "shared_mapping", "shared_mapping_before", "unknown"]},
+        "dev": {"$ref": "#/$defs/number"},
+        "ino": {"$ref": "#/$defs/number"},
+        "size": {"$ref": "#/$defs/number"},
+        "actor_session": {"$ref": "#/$defs/uint"}
+      },
+      "required": ["session", "change", "dev", "ino", "size", "actor_session"]
+    },
+    "unknown_event": {
+      "description": "An event of a kind this lacd has no name for, printed so that seq stays complete.",
+      "properties": {
+        "kind": {"const": "unknown"},
+        "kind_number": {"$ref": "#/$defs/uint"}
+      },
+      "required": ["kind_number"]
+    }
+  }
+}

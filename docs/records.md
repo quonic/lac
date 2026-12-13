@@ -2,6 +2,9 @@
 
 lacd prints one JSON object per line, to the journal when it runs as a
 service. A game's [reports](verifying.md#reports) carry the same records.
+Each starts with the version of the record format and its `type`
+([below](#the-format-and-its-version)); the tables name the notable fields,
+and [schema/record.schema.json](schema/record.schema.json) lists them all.
 
 | `type` | When | Notable fields |
 |---|---|---|
@@ -45,6 +48,12 @@ so a gap there means nothing; the heartbeats' `dropped` counts the drops (see
 | `connect` | A process from outside a session connected to a unix socket that a process of the session listens on, or sent a datagram to a unix socket that a process of the session made | `session`, `listener_tgid`, `actor_session`, `socket_type`, `actor_*` |
 | `connect_out` | A process of a session connected to a unix socket that a process outside the session listens on | `session`, `listener_tgid`, `listener_session`, `listener_comm`, `socket_type`, `actor_*` |
 | `mapped_file_write` | A file that a process of the session mapped executable is being changed | `session`, `change`, `dev`, `ino`, `size`, `actor_session`, `actor_*` |
+| `unknown` | The kernel side sent a kind this lacd has no name for, which only a kernel side and a lacd of different builds can do; printed so that `seq` stays complete | `kind_number` |
+
+A value the kernel side gives that lacd has no name for is printed as
+`other`: in `access` of a `kernel_access`, `object` and `access` of a
+`bpf_access`, `prog_type`, `socket_type` and `pmu`. `change` of a `process`
+or `mapped_file_write` is `unknown` instead.
 
 In an `access_check`, `actor_session` is 0 unless the actor is itself part of
 a registered game; when it equals `session`, the game is touching its own
@@ -105,7 +114,7 @@ own session and the records about the machine:
 | Records | Go to |
 |---|---|
 | `platform`, `key`, `existing_bpf_prog(s)`, `existing_module(s)`, `ready`, `kernel_state`, `heartbeat`, `mismatch` | Every game |
-| `module_load`, `module_free`, `bpf_prog`, `kernel_access`, `bpf_access` events, and `module` | Every game |
+| `module_load`, `module_free`, `bpf_prog`, `kernel_access`, `bpf_access` and `unknown` events, and `module` | Every game |
 | A `perf` event for a probe placed anywhere, or for an event opened on a whole CPU | Every game |
 | `access_check`, `connect`, `connect_out`, `perf` on a process, `exec_map`, `process`, `mapping`, `anon_exec` | The session they are about |
 | `mapped_file_write` | Each session that mapped the file, in a record of its own |
@@ -151,6 +160,45 @@ otherwise `hash_error` is `gone` or `changed`. After an `mprotect` the event
 has no path, and such a record has `"path":null` and
 `"hash_error":"unreadable"`. Mappings that lacd found in the kernel's list
 have `"unmapped":false`.
+
+## The format and its version
+
+Every record starts with `version`, the version of the record format, then
+`type`:
+
+```json
+{"version":1,"type":"session","session":3,"tgid":4211,"uid":1000,"role":"game"}
+```
+
+[schema/record.schema.json](schema/record.schema.json) describes every
+record type and event kind in JSON Schema (draft 2020-12): each field, its
+type and the values it can take. This page says what they mean. The VM
+tests check every record lacd prints against the schema, and nothing checks
+this page, so where the two disagree about which fields a record has or what
+values they take, the schema is right.
+
+The version changes when a record changes in a way that a receiver written
+for the old one would misread: a field is taken away or renamed, its type
+changes, or it, or one of its values, comes to mean something else. It does
+not change when lacd adds a record type, an event kind, a field, or a value
+a field can take, such as a new `access`. A receiver ignores a field it does
+not know, and skips a record whose `type`, or event whose `kind`, it does
+not know. The schema changes with each of these, and keys on `version`: a
+record of another version does not meet it.
+
+The version is the records' own. A report's
+[statement](verifying.md#reports) has its own `version`, as do the
+attestation and the pieces of event logs and certificates lacd hands out;
+each changes on its own. The version is part of each record as printed, and
+so of what a report's signature covers, like every other field.
+
+The schema leaves records open to fields it does not list, so that a
+receiver that checks records against it accepts what a later lacd adds. A
+record whose `type` it does not list, or an event whose `kind` it does not
+list, does not meet it, nor does a value it does not list; a receiver that
+wants to accept those from a later lacd looks at `type` and `kind` first and
+checks the records it knows. The tests are stricter: a field the schema does
+not list fails them ([building.md](building.md#testing-in-a-vm)).
 
 ## Events about the kernel
 
@@ -267,7 +315,7 @@ programs as a matter of routine.
 ## Heartbeats
 
 ```json
-{"type":"heartbeat","count":6,"uptime_ns":5072843346,"interval_s":10,"last_seq":42,"dropped":0,
+{"version":1,"type":"heartbeat","count":6,"uptime_ns":5072843346,"interval_s":10,"last_seq":42,"dropped":0,
  "hooks_checked":5,"hooks_silent":[],"links_checked":32,"links_lost":[],"links_left_out":[],
  "processes_checked":true,"modules_checked":true,"mismatches":0}
 ```
@@ -277,8 +325,9 @@ programs as a matter of routine.
 | `count` | Goes up by one each time; a missing number means a missing record |
 | `uptime_ns` | Nanoseconds since lacd started, on a clock that does not count time the machine was suspended; a report's statement gives its own `uptime_ns` on the same clock |
 | `interval_s` | How often lacd sends a heartbeat, in seconds (`--heartbeat`) |
-| `last_seq` | `seq` of the last event lacd printed, so events cut off the end show |
+| `last_seq` | `seq` of the last event lacd printed, so events cut off the end show; `null` if it has printed none |
 | `dropped` | Events the kernel side could not queue, since lacd started; `null` if lacd could not read the count. Above 0, monitoring was incomplete; see [dropped events](verifying.md#dropped-events) |
+| `hooks_checked` | How many hooks lacd set off before the heartbeat (see below) |
 | `hooks_silent` | Hooks that did not notice lacd setting them off, or whose count lacd could not read |
 | `links_checked` | How many programs lacd attached; it checks each is still attached |
 | `links_lost` | Programs that are no longer attached the way lacd attached them |
@@ -380,7 +429,7 @@ lacd starts before `systemd-modules-load` and udev load modules (see
 What was loaded before that, by the initramfs, it lists at startup:
 
 ```json
-{"type":"existing_module","name":"vxcan","taint":"","build_id":"f4bb98dbfaccf376d396eccf04a7e0fd1f9861b9",
+{"version":1,"type":"existing_module","name":"vxcan","taint":"","build_id":"f4bb98dbfaccf376d396eccf04a7e0fd1f9861b9",
  "path":"/lib/modules/6.12.0/kernel/drivers/net/can/vxcan.ko.xz","sha256":"…","build_id_matches":true}
 ```
 
@@ -432,7 +481,7 @@ translates the device's addresses limits it to the memory its driver gave it.
 | Field | Meaning |
 |---|---|
 | `units` | The IOMMUs the kernel uses: `dmar*` for Intel VT-d, `ivhd*` for AMD-Vi; empty if none |
-| `groups` | How many of the kernel's IOMMU groups have each domain type: `DMA` and `DMA-FQ` translate, `identity` is passthrough (the device reaches all of memory), `blocked` reaches nothing, `unknown` belongs to a virtual machine |
+| `groups` | How many of the kernel's IOMMU groups have each domain type: `DMA` and `DMA-FQ` translate, `identity` is passthrough (the device reaches all of memory), `blocked` reaches nothing, `unknown` belongs to a virtual machine; `unreadable` counts groups whose type lacd could not read |
 | `passthrough` | The devices in `identity` groups, with their PCI vendor:device ID and class; `id` and `class` are `null` for a device that is not PCI |
 | `dma_protection` | Whether the kernel keeps Thunderbolt and USB4 devices from DMA until they are approved; `null` without such ports |
 
@@ -449,7 +498,9 @@ joined up.
 
 A field is `null` when the machine does not expose it. Each key is
 `x509:<SHA-256 of the certificate>`, or `sha256:<hash>` for one specific
-allowed binary.
+allowed binary; an entry of another kind is `other:<its type's GUID>`, and a
+list that ends in the middle of an entry ends with `malformed`. `iommu` is
+`null` if lacd could not read the IOMMU directories.
 
 Nothing in this record is proof. It is read on the machine being judged, so
 it is only as trustworthy as that machine. An attestation is what a receiver

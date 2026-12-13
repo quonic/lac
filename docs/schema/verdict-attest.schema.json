@@ -1,0 +1,262 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$comment": "SPDX-License-Identifier: AGPL-3.0-or-later",
+  "title": "The verdict of lac-verify attest",
+  "description": "The line lac-verify attest prints. See docs/verifying.md.",
+  "type": "object",
+  "required": ["valid"],
+  "oneOf": [
+    {
+      "properties": {
+        "valid": {"const": true},
+        "session": {"$ref": "#/$defs/uint"},
+        "last": {"$ref": "#/$defs/uint"},
+        "chain": {"$ref": "#/$defs/sha256"},
+        "ak": {"description": "The TPM's signing key, an uncompressed P-256 point, in hex.", "type": "string", "pattern": "^04[0-9a-f]{128}$"},
+        "reset_count": {"$ref": "#/$defs/uint"},
+        "restart_count": {"$ref": "#/$defs/uint"},
+        "firmware_version": {"type": "string", "pattern": "^[0-9a-f]{16}$"},
+        "pcrs": {
+          "description": "The registers the quote covers, by number, with their values.",
+          "type": "object",
+          "propertyNames": {"pattern": "^([0-9]|[12][0-9]|3[01])$"},
+          "additionalProperties": {"$ref": "#/$defs/sha256"}
+        },
+        "ek": {"$ref": "#/$defs/ek"},
+        "boot": {"$ref": "#/$defs/boot"},
+        "activated": {
+          "description": "With --state: whether a challenge for this TPM key and this EK was answered.",
+          "type": "boolean"
+        },
+        "previous": {
+          "description": "With --state, after the first attestation: what the one before said.",
+          "type": "object",
+          "properties": {
+            "reset_count": {"$ref": "#/$defs/uint"},
+            "restart_count": {"$ref": "#/$defs/uint"},
+            "certificate": {"type": "string"},
+            "id": {"oneOf": [{"$ref": "#/$defs/ek_id"}, {"type": "null"}]},
+            "verified": {"type": "boolean"}
+          },
+          "required": ["reset_count", "restart_count", "certificate", "id", "verified"]
+        },
+        "checkpoint": {
+          "description": "With --state: what became of the attestation's checkpoint.",
+          "enum": ["agreed", "pending", "unchecked"]
+        },
+        "unmet": {
+          "description": "With --require: the requirements this attestation leaves unmet.",
+          "type": "array",
+          "items": {"enum": ["pcrs", "replayed"]}
+        }
+      },
+      "required": ["valid", "session", "last", "chain", "ak", "reset_count", "restart_count", "firmware_version", "pcrs", "ek"]
+    },
+    {
+      "properties": {
+        "valid": {"const": false},
+        "problem": {
+          "enum": [
+            "malformed",
+            "unsupported version",
+            "bad signature",
+            "signed by a different TPM key",
+            "not a quote of SHA-256 registers",
+            "not an answer to this nonce and key",
+            "quote was not made for this nonce, key and checkpoint",
+            "register values do not match the quote",
+            "no report checked yet",
+            "records do not match the attested checkpoint",
+            "nonce not issued",
+            "nonce expired",
+            "nonce already used"
+          ]
+        }
+      },
+      "required": ["valid", "problem"]
+    }
+  ],
+  "$defs": {
+    "uint": {"type": "integer", "minimum": 0},
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "hex": {"type": "string", "pattern": "^[0-9a-f]*$"},
+    "ek_id": {"type": "string", "pattern": "^spki:[0-9a-f]{64}$"},
+    "key_names": {
+      "description": "Entries of a list of EFI signatures, as in the platform record.",
+      "oneOf": [
+        {
+          "type": "array",
+          "items": {"type": "string", "pattern": "^(x509:[0-9a-f]{64}|sha256:[0-9a-f]*|other:[0-9a-f]{32}|malformed)$"}
+        },
+        {"type": "null"}
+      ]
+    },
+    "registers": {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 31}},
+    "ek": {
+      "description": "Whether the TPM's endorsement key has a certificate from a TPM maker. Fields with nothing to say are left out.",
+      "type": "object",
+      "properties": {
+        "verified": {"type": "boolean"},
+        "problem": {
+          "enum": [
+            "no endorsement key",
+            "no certificate",
+            "certificate not readable",
+            "malformed endorsement key",
+            "key does not match",
+            "unknown issuer",
+            "unsupported signature algorithm",
+            "bad signature",
+            "unhandled critical extension",
+            "revoked"
+          ]
+        },
+        "template": {"enum": ["L-1", "L-2", "H-3"]},
+        "certificate": {"type": "string", "pattern": "^x509:[0-9a-f]{64}$"},
+        "certificate_from": {"enum": ["tpm", "supplied", "receiver"]},
+        "manufacturer": {"type": "string"},
+        "model": {"type": "string"},
+        "version": {"type": "string"},
+        "issuer": {"type": "string"},
+        "issuer_matched_by": {"enum": ["name", "key_id"]},
+        "root": {"type": "string"},
+        "roots_as_of": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
+        "certificates_problem": {
+          "enum": [
+            "malformed",
+            "unsupported version",
+            "too large",
+            "pieces missing or out of order",
+            "pieces of different lists",
+            "does not match its digest"
+          ]
+        },
+        "certificates_given": {"type": "array", "items": {"enum": ["chain", "supplied", "supplied_chain"]}},
+        "weak": {"const": "sha1"},
+        "revocation": {"enum": ["revoked", "good", "unknown"]},
+        "not_before": {"type": "string"},
+        "not_after": {"type": "string"},
+        "public": {"$ref": "#/$defs/hex"},
+        "id": {"$ref": "#/$defs/ek_id"}
+      },
+      "required": ["verified"]
+    },
+    "boot": {
+      "description": "With --event-log: what the event logs say, replayed against the quote; or why they could not be read.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {"problem": {"type": "string"}},
+          "required": ["problem"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "events": {"$ref": "#/$defs/uint"},
+            "mismatched": {"$ref": "#/$defs/uint"},
+            "replayed": {"$ref": "#/$defs/registers"},
+            "unexplained": {"$ref": "#/$defs/registers"},
+            "secure_boot": {"type": ["boolean", "null"]},
+            "pk": {"$ref": "#/$defs/key_names"},
+            "kek": {"$ref": "#/$defs/key_names"},
+            "db": {"$ref": "#/$defs/key_names"},
+            "dbx": {"$ref": "#/$defs/key_names"},
+            "authorities": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "variable": {"type": "string"},
+                  "key": {"type": "string", "pattern": "^(x509|data):[0-9a-f]{64}$"}
+                },
+                "required": ["variable", "key"]
+              }
+            },
+            "boot_applications": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "digest": {"$ref": "#/$defs/sha256"},
+                  "claimed_path": {"type": ["string", "null"]}
+                },
+                "required": ["digest", "claimed_path"]
+              }
+            },
+            "kernel_cmdline": {"type": ["string", "null"]},
+            "kernel_cmdlines": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "register": {"type": "integer", "minimum": 0, "maximum": 31},
+                  "source": {"enum": ["grub", "systemd-boot", "systemd-stub", "uki", "linux"]},
+                  "text": {"type": "string"}
+                },
+                "required": ["register", "source", "text"]
+              }
+            },
+            "shim_variables": {"type": "object", "additionalProperties": {"$ref": "#/$defs/sha256"}},
+            "systemd": {
+              "oneOf": [
+                {"type": "null"},
+                {"type": "object", "properties": {"problem": {"type": "string"}}, "required": ["problem"]},
+                {
+                  "type": "object",
+                  "properties": {
+                    "records": {"$ref": "#/$defs/uint"},
+                    "used": {"$ref": "#/$defs/uint"},
+                    "measurements": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "register": {"type": "integer", "minimum": 0, "maximum": 31},
+                          "type": {"type": ["string", "null"]},
+                          "text": {"type": "string"}
+                        },
+                        "required": ["register", "type", "text"]
+                      }
+                    }
+                  },
+                  "required": ["records", "used", "measurements"]
+                }
+              ]
+            },
+            "ima": {
+              "oneOf": [
+                {"type": "null"},
+                {"type": "object", "properties": {"problem": {"type": "string"}}, "required": ["problem"]},
+                {
+                  "type": "object",
+                  "properties": {
+                    "entries": {"$ref": "#/$defs/uint"},
+                    "used": {"$ref": "#/$defs/uint"},
+                    "violations": {"$ref": "#/$defs/uint"},
+                    "files": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "template": {"type": "string"},
+                          "digest": {"type": "string"},
+                          "path": {"type": "string"}
+                        },
+                        "required": ["template", "digest", "path"]
+                      }
+                    }
+                  },
+                  "required": ["entries", "used", "violations", "files"]
+                }
+              ]
+            }
+          },
+          "required": [
+            "events", "mismatched", "replayed", "unexplained", "secure_boot", "pk", "kek", "db", "dbx",
+            "authorities", "boot_applications", "kernel_cmdline", "kernel_cmdlines", "shim_variables", "systemd", "ima"
+          ]
+        }
+      ]
+    }
+  }
+}

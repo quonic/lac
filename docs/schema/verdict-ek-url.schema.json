@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$comment": "SPDX-License-Identifier: AGPL-3.0-or-later",
+  "title": "What lac-verify ek-url prints",
+  "description": "With --ek, where AMD and Intel would have the EK certificate; with --cert, where the certificate says its issuer's is. See docs/verifying.md.",
+  "type": "object",
+  "anyOf": [
+    {
+      "properties": {
+        "amd": {"type": "string"},
+        "intel": {"type": "string"}
+      }
+    },
+    {
+      "properties": {
+        "issuers": {"type": "array", "items": {"type": "string"}}
+      },
+      "required": ["issuers"]
+    },
+    {
+      "properties": {
+        "valid": {"const": false},
+        "problem": {"const": "malformed endorsement key"}
+      },
+      "required": ["valid", "problem"]
+    }
+  ]
+}
