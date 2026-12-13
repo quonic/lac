@@ -13,9 +13,9 @@ sudo dnf install lac
 sudo systemctl enable --now lacd
 ```
 
-`lac` holds `lacd`, `lac`, `lac-verify`, `lac-ek-fetch` and the units;
-`lac-devel` the
-client's header and static library; and `lac-selinux` the SELinux module,
+`lac` holds `lacd`, `lac`, `lac-verify`, `lac-ek-fetch`, the units, and
+the docs in `/usr/share/doc/lac`, laid out as in the source; `lac-devel`
+the client's header and static library; and `lac-selinux` the SELinux module,
 which is installed and loaded along with `lac` where the targeted policy is.
 The unit is not enabled by installing it, as Fedora does for every service.
 The package is built from a release tarball, with Odin `dev-2026-12` built
@@ -53,7 +53,7 @@ SHA-256 beside it, in `lac-<version>-x86_64.tar.gz.sha256`. It holds what
 | `lib/systemd/system/` | `lacd.service`, `lac-ek-fetch.service` and `lac-ek-fetch.timer`, which name the programs in `/usr/local/bin` |
 | `share/selinux/packages/lac.pp` | The SELinux module, if it was built along with the tarball |
 | `share/licenses/lac/` | The licenses of LAC and of the libraries linked into the programs; its `README.md` says which is in which |
-| `share/doc/lac/` | The README and these docs |
+| `share/doc/lac/` | The README, these docs with their [schemas](schema/), and the Fedora package's README, in the places they have in the source, so that the links between them work |
 
 What is unpacked as root runs as root, so check the tarball first, against
 a SHA-256 you got from someone you trust, by a way other than the tarball

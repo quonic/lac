@@ -140,12 +140,16 @@ make check %{lac_make}
 
 %install
 %make_install %{lac_make}
+# The docs keep their places relative to each other, so that the links
+# between them work: README.md, docs/ with docs/schema/, and the package's
+# own README under packaging/rpm/.
+%{__make} install-docs DESTDIR=%{buildroot} DOCDIR=%{_pkgdocdir}
 
 %post
 %systemd_post lacd.service lac-ek-fetch.service lac-ek-fetch.timer
 if [ -r /sys/kernel/security/lsm ] && ! grep -qw bpf /sys/kernel/security/lsm; then
     echo "lac: the BPF LSM is not active, and lacd will not start without it;" >&2
-    echo "lac: add bpf to lsm= on the kernel command line (see %{_docdir}/%{name}/installing.md)" >&2
+    echo "lac: add bpf to lsm= on the kernel command line (see %{_pkgdocdir}/docs/installing.md)" >&2
 fi
 
 %preun
@@ -170,7 +174,7 @@ fi
 
 %files
 %license LICENSE LICENSE.bpf LICENSE.client LICENSE.odin LICENSE.odin-compiler-rt LICENSE.odin-zlib-ng LICENSE.odin-unicode LICENSE.odin-go
-%doc README.md docs/*.md
+%doc %{_pkgdocdir}
 %{_bindir}/lacd
 %{_bindir}/lac
 %{_bindir}/lac-verify

@@ -115,7 +115,10 @@ always is. The three are static PIE (`-static-pie`): like the programs
 are made read-only before they start. `lac` is linked statically at a fixed
 address, here as in `make`'s build, because it has no C library to
 relocate it; the licenses of everything linked into them, with
-`packaging/static-licenses.md` saying which is where; and the docs. lacd is
+`packaging/static-licenses.md` saying which is where; and the docs, as
+`make install-docs` installs them: the README, `docs/` with the schemas,
+and `packaging/rpm/README.md`, each in its place in the source. The Fedora
+package installs the same. lacd is
 linked with the pinned libbpf in `third_party/libbpf`, so `LIBBPF=system`
 does not work here. If `make install` would put anything outside `PREFIX`,
 as it does with a `UNITDIR` or `BINDIR` elsewhere, `make dist-bin` names it

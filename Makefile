@@ -65,6 +65,13 @@ INCLUDEDIR ?= $(PREFIX)/include
 LIBDIR     ?= $(PREFIX)/lib
 UNITDIR    ?= $(PREFIX)/lib/systemd/system
 SELINUXDIR ?= $(PREFIX)/share/selinux/packages
+# Where "make install-docs" puts the docs, below DESTDIR.
+DOCDIR     ?= $(PREFIX)/share/doc/lac
+
+# The docs that are installed: the README, everything it and the docs link
+# to, and nothing else. They keep their places relative to each other, so
+# that the links between them work where they are installed.
+DOCS := README.md $(wildcard docs/*.md) $(wildcard docs/schema/*.json) packaging/rpm/README.md
 
 FIXTURES := $(BUILD)/poke $(BUILD)/game $(BUILD)/reporter $(BUILD)/server $(BUILD)/changing $(BUILD)/libinject.so \
 	$(BUILD)/schema-check
@@ -76,7 +83,7 @@ ifneq ($(shell command -v $(MINGW_CC) 2>/dev/null),)
 FIXTURES += $(BUILD)/wingame.exe
 endif
 
-.PHONY: all build fixtures check vm-test vm-test-service vm-test-rpm vm-test-selinux install uninstall selinux selinux-check dist dist-bin clean
+.PHONY: all build fixtures check vm-test vm-test-service vm-test-rpm vm-test-selinux install install-docs uninstall selinux selinux-check dist dist-bin clean
 all: build $(BUILD)/lac-hwcheck fixtures check
 
 # What "make install" installs, and nothing else.
@@ -282,8 +289,7 @@ dist-bin: $(STATIC)/lacd $(STATIC)/lac $(STATIC)/lac-verify $(STATIC)/lac-ek-fet
 	for d in $(STATIC_LICENSEDIRS); do \
 		install -D -m 0644 -t $(DIST_BIN_DIR)/share/licenses/lac/$$(basename $$d) $$d/* || exit 1; \
 	done
-	install -D -m 0644 -t $(DIST_BIN_DIR)/share/doc/lac README.md
-	install -D -m 0644 -t $(DIST_BIN_DIR)/share/doc/lac/docs docs/*.md
+	$(MAKE) install-docs DESTDIR= DOCDIR=$(abspath $(DIST_BIN_DIR))/share/doc/lac
 	tar -C $(BUILD)/dist-bin --sort=name --owner=0 --group=0 --numeric-owner \
 		--mtime=@$$(git log -1 --format=%ct) -cf - $(DIST_BIN) | gzip -n >$(BUILD)/$(DIST_BIN).tar.gz
 	cd $(BUILD) && sha256sum $(DIST_BIN).tar.gz >$(DIST_BIN).tar.gz.sha256
@@ -371,6 +377,11 @@ install: $(PROGS) $(BUILD)/liblac_client.a
 	install -D -m 0644 -t $(DESTDIR)$(LIBDIR) $(BUILD)/liblac_client.a
 	install -D -m 0644 -t $(DESTDIR)$(UNITDIR) $(BUILD)/lacd.service $(BUILD)/lac-ek-fetch.service packaging/lac-ek-fetch.timer
 	if [ -e $(BUILD)/lac.pp ]; then install -D -m 0644 -t $(DESTDIR)$(SELINUXDIR) $(BUILD)/lac.pp; fi
+
+# The docs, for the tarball of static programs and the Fedora package;
+# "make install" leaves them out.
+install-docs:
+	for f in $(DOCS); do install -D -m 0644 $$f $(DESTDIR)$(DOCDIR)/$$f || exit 1; done
 
 # Removes the files "make install" puts there, given the same PREFIX and
 # DESTDIR, and nothing else: not the directories, which others use too, and
