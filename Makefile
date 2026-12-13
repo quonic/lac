@@ -231,8 +231,11 @@ dist: $(BUILD)/vmlinux.h
 # PREFIX with its first directory stripped; see docs/installing.md. Beside
 # it, its SHA-256 in the form "sha256sum -c" reads.
 #
-# DIST_SELINUX says whether it holds the SELinux module, built afresh: "yes"
-# by default where checkmodule and semodule_package are installed.
+# DIST_SELINUX says whether it holds the SELinux module, build/lac.pp, made
+# as "make selinux" makes it (that is, again only if its sources changed):
+# "yes" by default where checkmodule and semodule_package are installed.
+# "no" leaves it out even if build/lac.pp is there, and the directories
+# make install made for it with it.
 DIST_SELINUX ?= $(if $(shell command -v checkmodule && command -v semodule_package),yes,no)
 ifeq ($(filter yes no,$(DIST_SELINUX)),)
 $(error DIST_SELINUX must be "yes" or "no")
@@ -249,7 +252,8 @@ dist-bin: $(STATIC)/lacd $(STATIC)/lac $(STATIC)/lac-verify $(STATIC)/lac-ek-fet
 		echo "$$stray" | sed 's|^$(DIST_BIN_STAGE)|  |' >&2; \
 		exit 1; \
 	fi
-	$(if $(filter no,$(DIST_SELINUX)),rm -f $(DIST_BIN_STAGE)$(SELINUXDIR)/lac.pp)
+	$(if $(filter no,$(DIST_SELINUX)),rm -f $(DIST_BIN_STAGE)$(SELINUXDIR)/lac.pp && \
+		find $(DIST_BIN_STAGE)$(PREFIX) -mindepth 1 -depth -type d -empty -delete)
 	mkdir -p $(DIST_BIN_DIR)
 	cp -a $(DIST_BIN_STAGE)$(PREFIX)/. $(DIST_BIN_DIR)
 	strip --strip-debug $(DIST_BIN_DIR)/bin/*

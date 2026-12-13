@@ -118,9 +118,11 @@ does not work here. If `make install` would put anything outside `PREFIX`,
 as it does with a `UNITDIR` or `BINDIR` elsewhere, `make dist-bin` names it
 and stops, since the tarball holds only what is below `PREFIX`.
 
-The SELinux module goes in, built afresh from `packaging/selinux/`, where
-`checkmodule` and `semodule_package` are installed; `DIST_SELINUX=no`
-leaves it out and `DIST_SELINUX=yes` builds it or fails.
+The SELinux module, `build/lac.pp`, goes in where `checkmodule` and
+`semodule_package` are installed. It is made as `make selinux` makes it,
+so again only if `packaging/selinux/` changed since. `DIST_SELINUX=no`
+leaves it out, even if `build/lac.pp` is there, and `DIST_SELINUX=yes`
+makes it or fails.
 
 It needs the static libraries of libelf, zlib, zstd and the GNU C library,
 built position-independent (`-fPIE` or `-fPIC`), as a static PIE needs;
