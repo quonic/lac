@@ -26,6 +26,19 @@
   last launch does three seconds after its last client. One that stays is
   reported through the game's `connect_out` to it, and what it does to the
   game as access from outside.
+- lacd keeps at most 64 sessions, and at most 8 of one user. A user is the
+  owner of the process: for a process in a user namespace below lacd's, the
+  user who owns the outermost such namespace, so the uids a user has in
+  namespaces of their own are all that user, and everything in user
+  namespaces root made (services with `PrivateUsers=`, containers with a
+  user namespace of their own that root started) is root. Sessions end
+  only when their processes do, and lacd never ends one to make room, so a
+  process that starts 8 sessions and keeps them alive stops its own user's
+  games from registering until it exits, and eight users together can stop
+  everyone's. A refused game runs without reports (`lac run --require` does
+  not start it), so a receiver must treat "no reports" as a failure, never
+  as a pass. See
+  [game-integration.md](game-integration.md#how-many-sessions-there-can-be).
 - There is a package for Fedora only, and it is not yet published in COPR.
   It builds in mock for Fedora 44 and 45. It has been installed only in
   `make vm-test-rpm`'s guest, which runs the host's own Fedora, here 45:
@@ -47,11 +60,15 @@
   the records naming other files wait, and if 512 files are waiting, the next
   one is not hashed (`"hash_error":"busy"`). Events and heartbeats do not
   wait. They can still be dropped when they come faster than lacd prints
-  them for long enough to fill the kernel side's 1 MiB buffer, which shows in
-  `dropped`; the tests start 40,000 processes in about two seconds without a
-  drop. What was dropped is not sent again unless it happens again; what is
-  reported only once (a process looking at a game, connecting to one, and the
-  like) is reported the next time the same thing happens.
+  them for long enough to fill the kernel side's 1 MiB buffer. That shows in
+  `dropped`, which a receiver reads as monitoring that was incomplete
+  (`lac-verify --require no-drops`); the tests start 40,000 processes in
+  about two seconds without a drop. What was dropped is not sent again
+  unless it happens again, and lacd does not look again at what it would
+  have looked at after a dropped event, such as the memory of a process
+  that mapped something; what is reported only once (a process looking at
+  a game, connecting to one, and the like) is reported the next time the
+  same thing happens.
 - A file that was mapped and unmapped again within 50 ms is hashed by the
   path it was mapped from. If it was deleted or replaced in that time, its
   `mapping` record has no hash. An `mprotect` that makes a file mapping
@@ -88,6 +105,58 @@
   Heartbeats are in every report; `lac-verify --state` notices them stop
   (`--require heartbeat`), and a receiver that keeps no state has to look
   itself.
+- Root can change the kernel side's maps and programs, and with them what it
+  reports: put its own process in `lac_config` as lacd's, for one, so that
+  what it does passes for lacd's and is not reported. A process other than
+  lacd that gets a descriptor for one of LAC's maps, programs or links, or
+  uses one, is reported as a `bpf_access` event, by a kernel side that has
+  not been changed yet (see [records](records.md)). Not seen:
+  - A descriptor taken while lacd starts, before the hooks that see it are
+    attached. LAC's maps can be asked for by their ids from the start of
+    the load, and each program from when the kernel has checked it; lacd
+    attaches those hooks only once the kernel has checked every program.
+    In the tests, in a virtual machine, that took 0.12 seconds on Linux 7.3
+    and 0.33 seconds on 6.12; it is longer on a slower or busier machine.
+    Each link can be asked for from when it is made, and lacd lists it as
+    LAC's once it is attached, tens of microseconds later in the tests. A
+    descriptor taken then gets no `open` record. What the process later
+    does with it through bpf() is reported as for any descriptor; what it
+    does through an eBPF program of its own is not (below).
+  - A link taken from where it was pinned in a BPF filesystem. Pinning it
+    needs a descriptor for it, and is reported.
+  - Using one of LAC's programs or links through a descriptor other than by
+    pinning it or asking the kernel about it: running it, attaching it
+    elsewhere, making an iterator from it, updating or detaching a link.
+  - Which of LAC's maps an eBPF program uses: loading the program is
+    reported (`bpf_prog`), but not that a map's descriptor was given to it,
+    and not an iterator made over a map's entries.
+  - One of LAC's maps put into another map as a value (a map of maps), from
+    where an eBPF program can use it. Putting it there changes the other
+    map, not LAC's, and needs a descriptor for LAC's map.
+  - Mapping one of LAC's maps into memory, on a kernel without the function
+    `bpf_map_mmap`, where lacd leaves that hook out and every heartbeat
+    names it in `links_left_out`. Of LAC's maps only the ring buffer
+    `events` can be mapped. What a process does with a mapping it has is
+    not seen either, only that it was made, and a process that got the
+    mapping from its parent, by `fork`, is not reported; the parent was.
+  - A read or change of a map by a thread that puts a descriptor for it in
+    place of another, with `dup2` from a second thread, between the kernel
+    side looking at the descriptor and the kernel's own look; done the
+    other way round, the record names a map of LAC's that was not the one
+    used. Either way the thread needs a descriptor for the map already,
+    which some process got in one of the ways reported.
+
+  A descriptor taken from lacd itself, with `pidfd_getfd` or `ptrace`, is
+  reported as an attach-level `access_check` on lacd (session 1), from the
+  time lacd has registered itself, shortly after it starts; what the taker
+  then does with it is reported as above. The checks lacd runs on itself
+  notice a hook that no longer fires or is no longer attached, not an entry
+  of a map that was changed. Root can also change the kernel side's memory
+  without a descriptor, from a module or an eBPF program of its own; loading
+  one is reported (`module_load`, `bpf_prog`), what it does is not. So
+  lacd's records alone cannot rule out a root that tampered with the kernel
+  side; whether root on the machine could have is for the receiver to judge
+  from the boot state an attestation shows and from the lockdown mode.
 - The lists are compared at each heartbeat, and again a second after one
   finds something new. A disagreement is reported up to one interval and a
   second after it starts, 11 seconds by default, and one that lasts less
@@ -110,8 +179,18 @@
   quote, not that the machine was not tampered with: what the registers say
   about the boot is still for the receiver to judge, and some TPMs have had
   flaws that let their keys be taken out of them.
-- The EK certificate identifies the machine's TPM, and so the machine, to
-  every receiver of an attestation, the same way every time.
+- The EK identifies the machine's TPM, and so the machine, to every
+  receiver of an attestation, the same way every time: the verdict's
+  `ek.id`, made from the EK's key. It names the TPM that signed the quote
+  only once an activation made for that attestation's `ak` and EK was
+  answered, and the certificate verified: the machine sends the EK and its
+  certificate unsigned, and can send another TPM's, whose `id` the verdict
+  then gives with `"verified":true`. The EK certificate's name
+  (`ek.certificate`) does not: the machine can make another file of an
+  ECDSA-signed certificate that verifies just the same (`s` replaced by
+  n − s), so it is no name to ban by. A TPM has an EK for each template,
+  each with its own `id`, and the machine chooses which it sends
+  ([verifying.md](verifying.md#remembering-a-tpm)).
 - A firmware TPM whose maker hands its EK certificate out online is checked
   only once that certificate is fetched, by the machine (`lac-ek-fetch`) or
   by the receiver (`lac-verify ek-url`); whoever fetches it tells the maker
@@ -120,6 +199,13 @@
   machine. Clearing an AMD firmware TPM from the firmware's setup keeps its
   EK (tried on one ASUS PN50), so a certificate fetched before still
   applies.
+- The certificates of the TPM's chain and those the machine keeps come apart
+  from the attestation, in as many requests as they take, and nothing ties
+  them to it. lacd serves what it read for the latest attestation, whichever
+  game asked for it; lists that changed in between (`lac-ek-fetch` wrote
+  new ones) are the new ones. A receiver that does not pass them with
+  `--certificates` checks the EK certificate without them. lacd reads the
+  TPM's chain indices once, when it starts.
 - Whether an EK certificate, or an authority above it, was revoked is
   checked only against the revocation lists the receiver passes with
   `--crl`, and is as fresh as they are; without them it is `unknown`. Delta
@@ -181,6 +267,9 @@
   and IMA's whole log when it starts, on its thread that asks the TPM; a
   large IMA log delays attestations, not the rest of lacd. Each time a log
   grew, lacd copies and hashes it whole, so for a moment it holds it twice.
+- An attestation leaves out a kernel command line longer than 4096 bytes,
+  so that it fits in one reply; one measured only as a digest (below) is then
+  not reported.
 - A kernel command line that a boot stage measures only as a digest (a
   unified kernel image's built-in one, and the one Linux's EFI stub
   measures) is reported only if it matches `/proc/cmdline`, which it does

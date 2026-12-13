@@ -21,7 +21,7 @@ Digest :: [DIGEST_SIZE]u8
 KEY_SIZE :: ed25519.PUBLIC_KEY_SIZE
 SIGNATURE_SIZE :: ed25519.SIGNATURE_SIZE
 
-STATEMENT_VERSION :: 1
+STATEMENT_VERSION :: 2
 
 // A nonce is chosen by whoever will check the reply, and comes back signed,
 // which is what shows the reply was made for them and after they asked.
@@ -131,12 +131,16 @@ valid_nonce :: proc(nonce: string) -> bool {
 //
 // At most `max_bytes` of records are included, but always one if there is
 // one; `latest` in the statement tells the receiver whether to ask again.
-// Fails only if `after` is a record that does not exist yet.
+// `uptime_ns` is lacd's clock as it builds the reply, the clock its
+// heartbeats' `uptime_ns` are on, so that a receiver can tell from the
+// reply alone how long ago the last heartbeat was. Fails only if `after` is
+// a record that does not exist yet.
 build_report :: proc(
 	log: ^Log,
 	private_key: ^ed25519.Private_Key,
 	after: u64,
 	nonce: string,
+	uptime_ns: i64,
 	max_bytes: int,
 	allocator := context.allocator,
 ) -> (report: string, ok: bool) {
@@ -173,9 +177,9 @@ build_report :: proc(
 	statement_start := strings.builder_len(b)
 	fmt.sbprintf(
 		&b,
-		`{{"type":"statement","version":%d,"session":%d,"after":%d,"first":%d,"last":%d,"latest":%d,` +
+		`{{"type":"statement","version":%d,"session":%d,"after":%d,"first":%d,"last":%d,"latest":%d,"uptime_ns":%d,` +
 		`"prev_chain":"%s","chain":"%s","nonce":"%s","key":"%s"}}`,
-		STATEMENT_VERSION, log.session, after, first, last, latest,
+		STATEMENT_VERSION, log.session, after, first, last, latest, uptime_ns,
 		to_hex(previous[:]), to_hex(chain[:]), nonce, to_hex(key[:]),
 	)
 	statement := b.buf[statement_start:]

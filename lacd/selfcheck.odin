@@ -11,6 +11,11 @@ package main
 //
 // None of this is proof against someone who controls the kernel; it catches
 // lacd being interfered with by less than that, and plain breakage.
+//
+// lacd also lists its own maps, programs and links for the kernel side,
+// which then reports any other process that gets or uses one of them: what
+// root needs to do to change the kernel side's state without loading code
+// of its own.
 
 import "base:intrinsics"
 import "core:fmt"
@@ -42,6 +47,38 @@ CANARIES :: [?]Canary {
 	{.Bpf_Prog_Load, "bpf_prog_load"},
 }
 
+// Programs on kernel functions that a kernel can be built without. Where
+// the function is missing, lacd leaves its program out, and every heartbeat
+// names it in `links_left_out` (see docs/records.md).
+Optional_Program :: struct {
+	program:  cstring,
+	function: cstring,
+	attach:   i32,
+}
+
+OPTIONAL_PROGRAMS :: [?]Optional_Program {
+	// Placing a user-space probe; a kernel without uprobes has none to report.
+	{"lac_uprobe_register", "uprobe_register", BPF_TRACE_FENTRY},
+	// Mapping one of lac's maps. Without it, such a mapping is not reported.
+	{"lac_bpf_map_mmap", "bpf_map_mmap", BPF_TRACE_FEXIT},
+	// The end of a bpf() call of a 32-bit program, on x86; a kernel that
+	// cannot run 32-bit programs has no such call.
+	{"lac_bpf_end_32", "__ia32_sys_bpf", BPF_TRACE_FEXIT},
+}
+
+// Leaves out the optional programs whose kernel function this kernel does
+// not have, and remembers which.
+leave_out_missing :: proc(d: ^Daemon, obj: ^Bpf_Object) {
+	for optional in OPTIONAL_PROGRAMS {
+		// Not every architecture has every program.
+		prog := bpf_object__find_program_by_name(obj, optional.program)
+		if prog != nil && libbpf_find_vmlinux_btf_id(optional.function, optional.attach) < 0 {
+			bpf_program__set_autoload(prog, false)
+			append(&d.left_out, optional.program)
+		}
+	}
+}
+
 PAGE_SIZE :: 4096
 
 // The id the kernel gave a loaded program, or 0.
@@ -54,12 +91,38 @@ program_id :: proc(prog: ^Bpf_Program) -> u32 {
 	return info.id
 }
 
+// The id the kernel gave a map, or 0.
+map_id :: proc(m: ^Bpf_Map) -> u32 {
+	info: Bpf_Info
+	size: u32 = size_of(info)
+	if bpf_map_get_info_by_fd(bpf_map__fd(m), &info, &size) < 0 {
+		return 0
+	}
+	return info.id
+}
+
 // Remembers a link as it was when lacd made it.
 remember_link :: proc(d: ^Daemon, prog: ^Bpf_Program, link: ^Bpf_Link) {
 	info: Bpf_Info
 	size: u32 = size_of(info)
 	bpf_link_get_info_by_fd(bpf_link__fd(link), &info, &size)
 	append(&d.attached, Attached{bpf_program__name(prog), link, info.id, info.prog_id})
+	add_own_object(d, .Link, info.id, bpf_program__name(prog))
+}
+
+// Lists one of lac's own objects for the kernel side, and keeps its name for
+// the records. lacd stops rather than run with one the kernel side would not
+// know for its own. A link is named after its program.
+add_own_object :: proc(d: ^Daemon, kind: Bpf_Object_Kind, id: u32, name: cstring) {
+	if id == 0 {
+		die(fmt.tprintf("find the id of %v %s", kind, name))
+	}
+	key := Own_Object{kind, id}
+	present: u8 = 1
+	if rc := bpf_map_update_elem(d.own_objects_fd, &key, &present, BPF_ANY); rc < 0 {
+		die_code(fmt.tprintf("list %v %s as lac's own", kind, name), rc)
+	}
+	d.own_names[key] = name
 }
 
 // One of the kernel side's counters, and whether it could be read.
@@ -198,6 +261,14 @@ heartbeat :: proc(d: ^Daemon) {
 	write_silent_hooks(d, &b)
 	fmt.sbprintf(&b, `,"links_checked":%d,"links_lost":`, len(d.attached))
 	write_lost_links(d, &b)
+	strings.write_string(&b, `,"links_left_out":[`)
+	for name, i in d.left_out {
+		if i > 0 {
+			strings.write_byte(&b, ',')
+		}
+		write_json_string(&b, transmute([]u8)string(name))
+	}
+	strings.write_byte(&b, ']')
 	fmt.sbprintf(
 		&b,
 		`,"processes_checked":%v,"modules_checked":%v,"mismatches":%d}}`,

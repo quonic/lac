@@ -26,6 +26,13 @@ SOL_SOCKET :: 1
 SO_PEERCRED :: 17
 SO_PEERPIDFD :: 77
 
+// From include/uapi/linux/pidfd.h and nsfs.h.
+PIDFD_GET_USER_NAMESPACE :: 0xFF09
+NS_GET_PARENT :: 0xB702
+NS_GET_OWNER_UID :: 0xB704
+// User namespaces nest at most 32 deep.
+MAX_USER_NAMESPACE_DEPTH :: 32
+
 Peer_Cred :: struct {
 	pid: i32,
 	uid: u32,
@@ -73,13 +80,20 @@ Daemon :: struct {
 	kernel_state:    string,
 	state_check_due: i64, // in now_ns() time
 
+	// lacd's own user namespace; see session_user.
+	user_namespace: Namespace_Id,
+
 	// The signed logs games fetch, and the TPM that vouches for the key.
 	reports:   Reports,
 	tpm:       Tpm,
 	event_log: Event_Log,
+	// Sent apart from attestations; nil until the TPM worker read them.
+	certificates: ^Certificates,
 
 	// For lacd's checks on itself; see selfcheck.odin.
 	attached:           [dynamic]Attached,
+	// Programs left out because this kernel lacks what they attach to.
+	left_out:           [dynamic]cstring,
 	counters_fd:        c.int,
 	canary_page:        rawptr,
 	heartbeat_interval: i64,
@@ -96,6 +110,10 @@ Daemon :: struct {
 	module_iterator:   ^Bpf_Program,
 	perf_iterator:     ^Bpf_Program,
 	own_programs:      map[u32]struct{},
+	// lac's own maps, programs and links, as the kernel side has them in
+	// own_objects, with their names; see add_own_object.
+	own_objects_fd:    c.int,
+	own_names:         map[Own_Object]cstring,
 	// Modules seen being loaded, or loaded at startup, and not removed since.
 	loaded_modules:    map[string]struct{},
 	// existing_module records not printed yet, and how many there are.
@@ -149,6 +167,18 @@ main :: proc() {
 	d.started = time.tick_now()
 	d.next_session = LACD_SESSION + 1
 	reports_init(&d)
+	{
+		ns, errno := linux.open("/proc/self/ns/user", {.CLOEXEC})
+		if errno != .NONE {
+			die_linux("open lacd's own user namespace", errno)
+		}
+		ok: bool
+		d.user_namespace, ok = namespace_id(ns)
+		linux.close(ns)
+		if !ok {
+			die("look at lacd's own user namespace")
+		}
+	}
 	d.heartbeat_interval = heartbeat_seconds * 1000 * MILLISECOND
 	for &fd in d.clients {
 		fd = -1
@@ -174,27 +204,9 @@ main :: proc() {
 	if obj == nil {
 		die_errno("open BPF object")
 	}
-	// Placing a user-space probe is seen in a kernel function that a kernel
-	// built without uprobes does not have. Such a kernel has no probes to
-	// report, so the program is left out there.
-	uprobe_register := find_program(obj, "lac_uprobe_register")
-	if libbpf_find_vmlinux_btf_id("uprobe_register", BPF_TRACE_FENTRY) < 0 {
-		bpf_program__set_autoload(uprobe_register, false)
-	}
+	leave_out_missing(&d, obj)
 	if rc := bpf_object__load(obj); rc < 0 {
 		die_code("load BPF object", rc)
-	}
-
-	d.tasks_fd = find_map(obj, "protected_tasks")
-	d.counters_fd = find_map(obj, "counters")
-	d.vma_iterator = find_program(obj, "lac_dump_exec_vmas")
-	d.task_iterator = find_program(obj, "lac_dump_tasks")
-	d.prog_iterator = find_program(obj, "lac_dump_bpf_progs")
-	d.module_iterator = find_program(obj, "lac_dump_modules")
-	d.perf_iterator = find_program(obj, "lac_dump_perf_events")
-	d.ring = ring_buffer__new(find_map(obj, "events"), handle_event, &d, nil)
-	if d.ring == nil {
-		die_errno("open ring buffer")
 	}
 
 	// Looking at a game's mappings and at an actor's executable goes through
@@ -212,22 +224,50 @@ main :: proc() {
 		die_code("write config", rc)
 	}
 
-	// The links stay open until the process exits; the kernel detaches then.
-	// The iterators are attached per use.
+	// From the time the hooks below are attached, a process other than lacd
+	// that asks for one of these maps or programs, or for one of the links
+	// made for them, is reported. Until then nothing is: that is as short
+	// as lacd can make it, which is why this comes before anything else.
+	d.own_objects_fd = find_map(obj, "own_objects")
+	for m := bpf_object__next_map(obj, nil); m != nil; m = bpf_object__next_map(obj, m) {
+		add_own_object(&d, .Map, map_id(m), bpf_map__name(m))
+	}
 	for prog := bpf_object__next_program(obj, nil); prog != nil; prog = bpf_object__next_program(obj, prog) {
-		if !bpf_program__autoload(prog) {
-			continue
+		if bpf_program__autoload(prog) {
+			id := program_id(prog)
+			d.own_programs[id] = {}
+			add_own_object(&d, .Prog, id, bpf_program__name(prog))
 		}
-		d.own_programs[program_id(prog)] = {}
+	}
+
+	d.tasks_fd = find_map(obj, "protected_tasks")
+	d.counters_fd = find_map(obj, "counters")
+	d.vma_iterator = find_program(obj, "lac_dump_exec_vmas")
+	d.task_iterator = find_program(obj, "lac_dump_tasks")
+	d.prog_iterator = find_program(obj, "lac_dump_bpf_progs")
+	d.module_iterator = find_program(obj, "lac_dump_modules")
+	d.perf_iterator = find_program(obj, "lac_dump_perf_events")
+
+	// The links stay open until the process exits; the kernel detaches then.
+	// The iterators are attached per use. The hooks that see lac's own
+	// objects being used go first, for the reason above.
+	for name in ([]cstring{"lac_bpf_map", "lac_bpf_prog", "lac_bpf", "lac_bpf_end", "lac_bpf_end_32", "lac_capable", "lac_inode_create", "lac_mmap_file", "lac_bpf_map_mmap"}) {
+		// lac_bpf_end_32 is only on x86.
+		if prog := bpf_object__find_program_by_name(obj, name); prog != nil {
+			attach_program(&d, prog)
+		}
+	}
+	for prog := bpf_object__next_program(obj, nil); prog != nil; prog = bpf_object__next_program(obj, prog) {
 		if prog == d.vma_iterator || prog == d.task_iterator || prog == d.prog_iterator || prog == d.module_iterator ||
 		   prog == d.perf_iterator {
 			continue
 		}
-		link := bpf_program__attach(prog)
-		if link == nil {
-			die_errno(fmt.tprintf("attach %s", bpf_program__name(prog)))
-		}
-		remember_link(&d, prog, link)
+		attach_program(&d, prog)
+	}
+
+	d.ring = ring_buffer__new(find_map(obj, "events"), handle_event, &d, nil)
+	if d.ring == nil {
+		die_errno("open ring buffer")
 	}
 	programs := len(d.attached)
 
@@ -338,6 +378,24 @@ find_program :: proc(obj: ^Bpf_Object, name: cstring) -> ^Bpf_Program {
 		die_errno(fmt.tprintf("find program %s", name))
 	}
 	return prog
+}
+
+// Attaches one of the kernel side's programs, unless it was left out or is
+// attached already, and keeps the link.
+attach_program :: proc(d: ^Daemon, prog: ^Bpf_Program) {
+	if !bpf_program__autoload(prog) {
+		return
+	}
+	for attached in d.attached {
+		if attached.name == bpf_program__name(prog) {
+			return
+		}
+	}
+	link := bpf_program__attach(prog)
+	if link == nil {
+		die_errno(fmt.tprintf("attach %s", bpf_program__name(prog)))
+	}
+	remember_link(d, prog, link)
 }
 
 // Makes lacd itself the first session, so that a process reaching into lacd
@@ -504,7 +562,8 @@ MAX_REQUEST :: 16 + 2 * MAX_CHALLENGE
 // is identified without trusting anything it says and without a pid race.
 answer :: proc(d: ^Daemon, sock: linux.Fd, slot: int, request: string) -> string {
 	verb, _, arguments := strings.partition(request, " ")
-	if verb != "register" && verb != "report" && verb != "attest" && verb != "eventlog" && verb != "activate" {
+	if verb != "register" && verb != "report" && verb != "attest" && verb != "eventlog" && verb != "certificates" &&
+	   verb != "activate" {
 		return "error unknown request"
 	}
 
@@ -528,6 +587,8 @@ answer :: proc(d: ^Daemon, sock: linux.Fd, slot: int, request: string) -> string
 		return report_reply(d, record.session, arguments)
 	case "eventlog":
 		return event_log_reply(d, arguments)
+	case "certificates":
+		return certificates_reply(d, arguments)
 	case "activate":
 		return activation_reply(d, slot, arguments)
 	}
@@ -547,9 +608,17 @@ register_peer :: proc(d: ^Daemon, sock: linux.Fd, pidfd: c.int) -> string {
 	if bpf_map_lookup_elem(d.tasks_fd, &pidfd, &record) == 0 {
 		return fmt.tprintf("ok %d", record.session)
 	}
+	user, known := session_user(d, pidfd, cred.uid)
+	if !known {
+		return "error cannot identify caller"
+	}
 	// The log comes first, so that nothing about the session is missed.
-	if !open_log(d, d.next_session) {
+	switch open_log(d, d.next_session, user) {
+	case .None:
+	case .Too_Many:
 		return "error too many sessions"
+	case .Too_Many_Of_User:
+		return "error too many sessions for this user"
 	}
 	record.session = d.next_session
 	if bpf_map_update_elem(d.tasks_fd, &pidfd, &record, BPF_NOEXIST) < 0 {
@@ -563,6 +632,68 @@ register_peer :: proc(d: ^Daemon, sock: linux.Fd, pidfd: c.int) -> string {
 	schedule_snapshot(d, track_process(d, u32(cred.pid), record.session), false)
 	list_open_perf_events(d, record.session)
 	return fmt.tprintf("ok %d", record.session)
+}
+
+Namespace_Id :: struct {
+	dev: u64,
+	ino: u64,
+}
+
+namespace_id :: proc(ns: linux.Fd) -> (id: Namespace_Id, ok: bool) {
+	st: linux.Stat
+	if linux.fstat(ns, &st) != .NONE {
+		return {}, false
+	}
+	return {u64(st.dev), u64(st.ino)}, true
+}
+
+// The user a session of the process behind `pidfd`, whose uid is `uid`, is
+// counted against. That is the user who owns the process's user namespace,
+// as lacd sees it: `uid` itself in lacd's own namespace, and otherwise the
+// owner of the namespace just below lacd's that the process's descends from.
+// In a namespace of their own, as newuidmap makes, a user's processes can
+// have any of the many uids the user was given, and each would otherwise be
+// a user with sessions of its own. Not known, and the session refused, if
+// the process has ended or lacd may not look at it: lacd must be able to
+// look at a game's processes anyway, and to count it against anyone else
+// could be used to get around the limit. The kernel hands over the
+// process's namespace by the pidfd itself (since Linux 6.11, older than any
+// lac supports), so there is no process id that could be another process's
+// by then.
+session_user :: proc(d: ^Daemon, pidfd: c.int, uid: u32) -> (user: u32, known: bool) {
+	ret := int(linux.ioctl(linux.Fd(pidfd), PIDFD_GET_USER_NAMESPACE, 0))
+	if ret < 0 {
+		return 0, false
+	}
+	ns := linux.Fd(ret)
+	defer linux.close(ns)
+	id := namespace_id(ns) or_return
+	if id == d.user_namespace {
+		return uid, true
+	}
+	for _ in 0 ..< MAX_USER_NAMESPACE_DEPTH {
+		// Refused for a namespace that is not below lacd's own.
+		ret = int(linux.ioctl(ns, NS_GET_PARENT, 0))
+		if ret < 0 {
+			return 0, false
+		}
+		parent := linux.Fd(ret)
+		parent_id, ok := namespace_id(parent)
+		if !ok {
+			linux.close(parent)
+			return 0, false
+		}
+		if parent_id == d.user_namespace {
+			linux.close(parent)
+			if int(linux.ioctl(ns, NS_GET_OWNER_UID, uintptr(&user))) < 0 {
+				return 0, false
+			}
+			return user, true
+		}
+		linux.close(ns)
+		ns = parent
+	}
+	return 0, false
 }
 
 peer_option :: proc(sock: linux.Fd, option: int, value: ^$T) -> linux.Errno {

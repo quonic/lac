@@ -26,8 +26,8 @@
   `gcc-mingw-w64-x86-64` on Debian and Ubuntu), and lacd in its SELinux
   domain (`checkpolicy`, `policycoreutils`, and a machine that uses
   SELinux).
-  `make vm-test-selinux` needs `genisoimage`, `curl` and `gpgv` as well, and
-  downloads a Fedora Cloud image.
+  `make vm-test-selinux` needs `genisoimage` (or `xorrisofs` or `mkisofs`),
+  `curl` and `gpgv` as well, and downloads a Fedora Cloud image.
 
 ### Minium Fedora Packages
 
@@ -253,9 +253,10 @@ installed, as on a machine that does not run Fedora, nothing shows the
 checksums are Fedora's, and the test stops before downloading the image;
 `LAC_TRUST_UNSIGNED_IMAGE=1 make vm-test-selinux` goes on and trusts them
 as fetched. The VM writes nothing back to the image. It needs
-`qemu-system-x86_64`, `genisoimage`, `curl` and `gpgv`, and `swtpm` for the
-TPM tests. `LAC_FEDORA=45 make vm-test-selinux` boots another release; the
-default is this machine's, if it runs Fedora, and 44 otherwise. Its log is
+`qemu-system-x86_64`, `genisoimage` (or `xorrisofs` or `mkisofs`, which take
+the same options), `curl` and `gpgv`, and `swtpm` for the TPM tests.
+`LAC_FEDORA=45 make vm-test-selinux` boots another release; the default is
+this machine's, if it runs Fedora, and 44 otherwise. Its log is
 `build/vm-test-selinux.log`.
 
 Do not load the BPF programs or run the fixtures on a machine you care about;

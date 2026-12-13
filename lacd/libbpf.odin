@@ -18,6 +18,7 @@ when #config(LAC_SYSTEM_LIBBPF, false) {
 }
 
 Bpf_Object :: struct {}
+Bpf_Map :: struct {}
 Bpf_Program :: struct {}
 Bpf_Link :: struct {}
 Ring_Buffer :: struct {}
@@ -44,9 +45,10 @@ Bpf_Iter_Attach_Opts :: struct {
 	link_info_len: u32,
 }
 
-// The start of `struct bpf_prog_info` and of `struct bpf_link_info`, which
-// both begin with a type and an id; only a link has `prog_id`. The kernel
-// fills in as much as it has and accepts a longer struct if the rest is zero.
+// The start of `struct bpf_prog_info`, `struct bpf_map_info` and `struct
+// bpf_link_info`, which all begin with a type and an id; only a link has
+// `prog_id`. The kernel fills in as much as it has and accepts a longer
+// struct if the rest is zero.
 Bpf_Info :: struct {
 	type:    u32,
 	id:      u32,
@@ -57,6 +59,7 @@ Bpf_Info :: struct {
 BPF_PROG_TYPE_SOCKET_FILTER :: 1
 // enum bpf_attach_type
 BPF_TRACE_FENTRY :: 24
+BPF_TRACE_FEXIT :: 25
 
 Ring_Buffer_Sample_Fn :: #type proc "c" (ctx: rawptr, data: rawptr, size: c.size_t) -> c.int
 
@@ -73,6 +76,11 @@ foreign libbpf {
 	bpf_object__next_program :: proc(obj: ^Bpf_Object, prev: ^Bpf_Program) -> ^Bpf_Program ---
 	bpf_object__find_program_by_name :: proc(obj: ^Bpf_Object, name: cstring) -> ^Bpf_Program ---
 	bpf_object__find_map_fd_by_name :: proc(obj: ^Bpf_Object, name: cstring) -> c.int ---
+	bpf_object__next_map :: proc(obj: ^Bpf_Object, prev: ^Bpf_Map) -> ^Bpf_Map ---
+
+	bpf_map__name :: proc(m: ^Bpf_Map) -> cstring ---
+	bpf_map__fd :: proc(m: ^Bpf_Map) -> c.int ---
+	bpf_map_get_info_by_fd :: proc(map_fd: c.int, info: ^Bpf_Info, info_len: ^u32) -> c.int ---
 
 	bpf_program__name :: proc(prog: ^Bpf_Program) -> cstring ---
 	bpf_program__autoload :: proc(prog: ^Bpf_Program) -> bool ---

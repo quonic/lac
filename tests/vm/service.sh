@@ -90,7 +90,7 @@ exercise() { # exercise <as what> [<domain>]
 	fi
 	check "$as: its records are in the journal" wait_for_record '"type":"ready"'
 	check "$as: its test of its own hooks passes" \
-		wait_for_record '"type":"heartbeat","count":1,.*"hooks_checked":5,"hooks_silent":\[\],.*"links_lost":\[\],"processes_checked":true,"modules_checked":true,"mismatches":0}'
+		wait_for_record '"type":"heartbeat","count":1,.*"hooks_checked":5,"hooks_silent":\[\],.*"links_lost":\[\],"links_left_out":\[[^]]*\],"processes_checked":true,"modules_checked":true,"mismatches":0}'
 
 	# A game started through the launcher, both as installed and with
 	# nothing said about where lacd is.
@@ -114,6 +114,12 @@ exercise() { # exercise <as what> [<domain>]
 	check "$as: lacd hashes the program that did it" \
 		wait_for_record "\"type\":\"actor\",\"tgid\":$!,.*\"exe\":\"[^\"]*/poke\",\"sha256\":\"$(sha256 "$build/poke")\""
 	wait "$!"
+
+	# A game of another user, in a user namespace of its own: lacd looks
+	# at that namespace to know whom to count the session against.
+	setpriv --reuid 60001 --regid 60001 --clear-groups unshare --user --map-root-user \
+		lac run --require -- true 2>"$work/userns.err"
+	check "$as: a game of another user registers from a user namespace ($(cat "$work/userns.err"))" [ $? -eq 0 ]
 
 	if [ -e /dev/tpmrm0 ]; then
 		nonce=$(new_nonce)

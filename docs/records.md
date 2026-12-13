@@ -25,8 +25,10 @@ service. A game's [reports](verifying.md#reports) carry the same records.
 | `mismatch` | Two lists of the same thing keep disagreeing | `check`, `problem`, and `tgid` or `name` |
 
 Events come straight from the kernel side and carry a sequence number that is
-assigned before the event is queued, so a gap in `seq` means events were
-dropped. Their `kind` is one of:
+assigned before the event is queued, so a gap in `seq` in the journal means
+events were dropped. A game's report leaves out the events about other games,
+so a gap there means nothing; the heartbeats' `dropped` counts the drops (see
+[dropped events](verifying.md#dropped-events)). Their `kind` is one of:
 
 | `kind` | Meaning | Notable fields |
 |---|---|---|
@@ -38,6 +40,7 @@ dropped. Their `kind` is one of:
 | `module_free` | A kernel module was removed | `name`, `actor_*` |
 | `bpf_prog` | An eBPF program was loaded | `prog_type`, `attach_type`, `name`, `actor_*` |
 | `kernel_access` | A process opened a way into kernel or physical memory, or tried to | `access`, `allowed`, `actor_*` |
+| `bpf_access` | A process other than lacd got one of LAC's own eBPF maps, programs or links, or used one | `object`, `id`, `name`, `access`, `writable`, `actor_*` |
 | `uprobe` | A user-space probe was placed on a file | `session`, `dev`, `ino`, `offset`, `path`, `actor_*` |
 | `connect` | A process from outside a session connected to a unix socket that a process of the session listens on, or sent a datagram to a unix socket that a process of the session made | `session`, `listener_tgid`, `actor_session`, `socket_type`, `actor_*` |
 | `connect_out` | A process of a session connected to a unix socket that a process outside the session listens on | `session`, `listener_tgid`, `listener_session`, `listener_comm`, `socket_type`, `actor_*` |
@@ -75,8 +78,8 @@ game also talks to.
 
 An `actor` record follows the first attach-level `access_check` by a process,
 and its first `perf`, `uprobe`, `module_load`, `bpf_prog`, `kernel_access`,
-`connect` or `mapped_file_write` event. The listening process of a `connect_out` gets
-one too.
+`bpf_access`, `connect` or `mapped_file_write` event. The listening process
+of a `connect_out` gets one too.
 
 A file mapping shares the file's pages, so a write to a library that a game
 has mapped changes the code the game runs. A `mapped_file_write` says so,
@@ -102,7 +105,7 @@ own session and the records about the machine:
 | Records | Go to |
 |---|---|
 | `platform`, `key`, `existing_bpf_prog(s)`, `existing_module(s)`, `ready`, `kernel_state`, `heartbeat`, `mismatch` | Every game |
-| `module_load`, `module_free`, `bpf_prog`, `kernel_access` events, and `module` | Every game |
+| `module_load`, `module_free`, `bpf_prog`, `kernel_access`, `bpf_access` events, and `module` | Every game |
 | A `perf` event for a probe placed anywhere, or for an event opened on a whole CPU | Every game |
 | `access_check`, `connect`, `connect_out`, `perf` on a process, `exec_map`, `process`, `mapping`, `anon_exec` | The session they are about |
 | `mapped_file_write` | Each session that mapped the file, in a record of its own |
@@ -204,33 +207,102 @@ programs as a matter of routine.
   `/dev/mem`, show up as refused. `unsigned_module` means a module without
   a valid signature was offered to the kernel; with `allowed` true, the
   kernel accepted it.
+- **`bpf_access`.** A process other than lacd got a descriptor for one of
+  LAC's own eBPF objects, or used one. Root can, and so change what the
+  kernel side reports: put its own process in `lac_config` as lacd's, for
+  one (see [known limits](known-limits.md)). `object` is `map`, `prog` or
+  `link`, `id` the kernel's number for it, and `name` the name LAC gave it,
+  which `bpftool` shows cut to 15 bytes; a link has its program's. `access`
+  is one of:
+  - `open`: got a descriptor for the object, by its id or from where it was
+    pinned in a BPF filesystem; for a map, `writable` is true if the
+    descriptor lets the map be changed.
+  - `read`: looked up a map's entries or keys.
+  - `write`: changed, deleted or froze a map's entries.
+  - `mmap`: mapped a map into its memory, with `writable` true if it can
+    write there. Of LAC's maps only the ring buffer `events` can be mapped;
+    whoever can write its first page can make lacd skip events.
+  - `pin`: pinned the object in a BPF filesystem, from where others can
+    take it.
+  - `info`: asked the kernel about the object: its type, name, ids and so
+    on.
+  - `bind`: bound a map to an eBPF program, which keeps the map for as long
+    as the program is there.
+
+  `writable` is false for the others. An attempt that the kernel refuses
+  changes nothing, any user may make one, and reporting it would put a
+  record in every game's report, so LAC reports only what the kernel lets
+  through, as far as it can tell before or after the kernel acts:
+  - `open`, `pin` and `mmap` are reported after the kernel's checks. An
+    `open` is reported from the last check before the kernel makes the
+    descriptor; for a link, which only a process with CAP_SYS_ADMIN may ask
+    for by its id, once the kernel has found that it has it. A `pin` is
+    reported once the kernel has let the process make a file in the
+    directory, an `mmap` once the mapping is made. A security module that
+    comes after bpf in the kernel's list (`/sys/kernel/security/lsm`) can
+    still refuse an `open` or a `pin` that was reported.
+  - `read` and `write` are reported when the bpf() call starts, before the
+    kernel checks anything, and only if the descriptor allows it, as the
+    kernel decides: by how the descriptor was opened, and never a change to
+    a frozen map. They are still reported if the map then cannot do it,
+    such as looking up an entry of the ring buffer, which has none, or if
+    the entry was not there.
+  - `info` and `bind` are reported when the bpf() call starts, before the
+    kernel checks anything, whatever it then decides. Both need only a
+    descriptor for the object, which the process has.
+
+  All but `open` are reported for any process that has a descriptor,
+  including one that was handed it or inherited it and so has no `open`.
+  One event is sent per process, object, `access` and `writable`, so a
+  process that opened a map read-only and then to change it is reported
+  twice. `bpftool prog` and `bpftool map` without an id ask for every
+  object there is, LAC's
+  among them, and so are reported with an `open` and an `info` for each of
+  LAC's; asking for objects that are not LAC's is not reported. LAC's
+  objects are known by their ids, which lacd tells the kernel side once it
+  has loaded them: another copy of LAC, or anything else, can give its own
+  the same names. What is not seen is listed in
+  [known limits](known-limits.md).
 
 ## Heartbeats
 
 ```json
 {"type":"heartbeat","count":6,"uptime_ns":5072843346,"interval_s":10,"last_seq":42,"dropped":0,
- "hooks_checked":5,"hooks_silent":[],"links_checked":21,"links_lost":[],
+ "hooks_checked":5,"hooks_silent":[],"links_checked":32,"links_lost":[],"links_left_out":[],
  "processes_checked":true,"modules_checked":true,"mismatches":0}
 ```
 
 | Field | Meaning |
 |---|---|
 | `count` | Goes up by one each time; a missing number means a missing record |
-| `uptime_ns` | Time since lacd started, on its clock |
+| `uptime_ns` | Nanoseconds since lacd started, on a clock that does not count time the machine was suspended; a report's statement gives its own `uptime_ns` on the same clock |
 | `interval_s` | How often lacd sends a heartbeat, in seconds (`--heartbeat`) |
 | `last_seq` | `seq` of the last event lacd printed, so events cut off the end show |
-| `dropped` | Events the kernel side could not queue, since lacd started; `null` if lacd could not read the count |
+| `dropped` | Events the kernel side could not queue, since lacd started; `null` if lacd could not read the count. Above 0, monitoring was incomplete; see [dropped events](verifying.md#dropped-events) |
 | `hooks_silent` | Hooks that did not notice lacd setting them off, or whose count lacd could not read |
+| `links_checked` | How many programs lacd attached; it checks each is still attached |
 | `links_lost` | Programs that are no longer attached the way lacd attached them |
+| `links_left_out` | Programs lacd did not attach because this kernel lacks the function they attach to; see below |
 | `processes_checked`, `modules_checked` | False if lacd could not get the lists to compare |
 | `mismatches` | `mismatch` records printed so far |
 
 Before each heartbeat lacd does something harmless that must reach a hook,
 such as mapping a page nothing can use, and asks the kernel side whether its
-program ran. Five of the twenty-five hooks can be set off this way:
+program ran. Five of the thirty-two hooks can be set off this way:
 `ptrace_access_check`, `mmap_file`, `file_mprotect`, `perf_event_alloc` and
 `bpf_prog_load`. The rest would need a process to be started or a module to
 be loaded, and are only covered by `links_lost`.
+
+Three programs attach to kernel functions that a kernel can be built
+without. Where the function is missing, lacd starts without the program and
+names it in `links_left_out`; `links_checked`, and `programs` in the
+`ready` record, are that much lower:
+
+| Program | Function | What is not seen without it |
+|---|---|---|
+| `lac_uprobe_register` | `uprobe_register` | A user-space probe being placed (`uprobe`); a kernel built without user-space probes has none |
+| `lac_bpf_map_mmap` | `bpf_map_mmap` | A process mapping one of LAC's maps into its memory (`bpf_access` with `mmap`) |
+| `lac_bpf_end_32` | `__ia32_sys_bpf` | Nothing, on x86, where a kernel without it runs no 32-bit programs; other architectures have no such program |
 
 ## Mismatches
 

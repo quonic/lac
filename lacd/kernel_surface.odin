@@ -121,6 +121,48 @@ on_bpf_prog_event :: proc(d: ^Daemon, ev: ^Bpf_Prog_Event, exe: string) {
 	report_actor(d, &ev.actor, 0, exe)
 }
 
+// A process other than lacd asked for one of lac's own maps, programs or
+// links, or used one, and the kernel let it. Root can, and so change what
+// the kernel side reports without loading anything; this tells every game
+// that it happened, and which process did it.
+on_bpf_access_event :: proc(d: ^Daemon, ev: ^Bpf_Access_Event, exe: string) {
+	object := "other"
+	switch ev.object {
+	case .Map:
+		object = "map"
+	case .Prog:
+		object = "prog"
+	case .Link:
+		object = "link"
+	}
+	access := "other"
+	switch ev.access {
+	case .Open:
+		access = "open"
+	case .Read:
+		access = "read"
+	case .Write:
+		access = "write"
+	case .Mmap:
+		access = "mmap"
+	case .Pin:
+		access = "pin"
+	case .Info:
+		access = "info"
+	case .Bind:
+		access = "bind"
+	}
+
+	b := strings.builder_make(context.temp_allocator)
+	begin_event(&b, &ev.header, "bpf_access")
+	fmt.sbprintf(&b, `"object":"%s","id":%d,"name":`, object, ev.id)
+	write_json_string_or_null(&b, string(d.own_names[Own_Object{ev.object, ev.id}]))
+	fmt.sbprintf(&b, `,"access":"%s","writable":%v,`, access, ev.writable != 0)
+	finish_with_actor(d, 0, &b, &ev.actor)
+
+	report_actor(d, &ev.actor, 0, exe)
+}
+
 // enum bpf_prog_type in include/uapi/linux/bpf.h; the numbers never change.
 bpf_prog_type_name :: proc(type: u32) -> string {
 	@(static, rodata)

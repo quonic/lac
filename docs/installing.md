@@ -247,7 +247,8 @@ tells a receiver the TPM is real ([verifying.md](verifying.md#the-tpms-maker)).
 Chips mostly hold it. Firmware TPMs, built into AMD and Intel processors,
 mostly do not: the maker hands it out online. `lac-ek-fetch` fetches it,
 with the certificates of the chain above it, into `/var/lib/lac/ek`, where
-lacd sends them along with every attestation. Once is enough; the
+lacd reads them at every attestation and sends them to games apart from it
+([verifying.md](verifying.md#certificates-sent-apart)). Once is enough; the
 certificate does not change:
 
 ```sh
