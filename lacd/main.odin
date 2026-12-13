@@ -26,6 +26,13 @@ SOL_SOCKET :: 1
 SO_PEERCRED :: 17
 SO_PEERPIDFD :: 77
 
+// From include/uapi/linux/pidfd.h and nsfs.h.
+PIDFD_GET_USER_NAMESPACE :: 0xFF09
+NS_GET_PARENT :: 0xB702
+NS_GET_OWNER_UID :: 0xB704
+// User namespaces nest at most 32 deep.
+MAX_USER_NAMESPACE_DEPTH :: 32
+
 Peer_Cred :: struct {
 	pid: i32,
 	uid: u32,
@@ -73,10 +80,15 @@ Daemon :: struct {
 	kernel_state:    string,
 	state_check_due: i64, // in now_ns() time
 
+	// lacd's own user namespace; see session_user.
+	user_namespace: Namespace_Id,
+
 	// The signed logs games fetch, and the TPM that vouches for the key.
 	reports:   Reports,
 	tpm:       Tpm,
 	event_log: Event_Log,
+	// Sent apart from attestations; nil until the TPM worker read them.
+	certificates: ^Certificates,
 
 	// For lacd's checks on itself; see selfcheck.odin.
 	attached:           [dynamic]Attached,
@@ -153,6 +165,18 @@ main :: proc() {
 	d.started = time.tick_now()
 	d.next_session = LACD_SESSION + 1
 	reports_init(&d)
+	{
+		ns, errno := linux.open("/proc/self/ns/user", {.CLOEXEC})
+		if errno != .NONE {
+			die_linux("open lacd's own user namespace", errno)
+		}
+		ok: bool
+		d.user_namespace, ok = namespace_id(ns)
+		linux.close(ns)
+		if !ok {
+			die("look at lacd's own user namespace")
+		}
+	}
 	d.heartbeat_interval = heartbeat_seconds * 1000 * MILLISECOND
 	for &fd in d.clients {
 		fd = -1
@@ -545,7 +569,8 @@ MAX_REQUEST :: 16 + 2 * MAX_CHALLENGE
 // is identified without trusting anything it says and without a pid race.
 answer :: proc(d: ^Daemon, sock: linux.Fd, slot: int, request: string) -> string {
 	verb, _, arguments := strings.partition(request, " ")
-	if verb != "register" && verb != "report" && verb != "attest" && verb != "eventlog" && verb != "activate" {
+	if verb != "register" && verb != "report" && verb != "attest" && verb != "eventlog" && verb != "certificates" &&
+	   verb != "activate" {
 		return "error unknown request"
 	}
 
@@ -569,6 +594,8 @@ answer :: proc(d: ^Daemon, sock: linux.Fd, slot: int, request: string) -> string
 		return report_reply(d, record.session, arguments)
 	case "eventlog":
 		return event_log_reply(d, arguments)
+	case "certificates":
+		return certificates_reply(d, arguments)
 	case "activate":
 		return activation_reply(d, slot, arguments)
 	}
@@ -588,9 +615,17 @@ register_peer :: proc(d: ^Daemon, sock: linux.Fd, pidfd: c.int) -> string {
 	if bpf_map_lookup_elem(d.tasks_fd, &pidfd, &record) == 0 {
 		return fmt.tprintf("ok %d", record.session)
 	}
+	user, known := session_user(d, pidfd, cred.uid)
+	if !known {
+		return "error cannot identify caller"
+	}
 	// The log comes first, so that nothing about the session is missed.
-	if !open_log(d, d.next_session) {
+	switch open_log(d, d.next_session, user) {
+	case .None:
+	case .Too_Many:
 		return "error too many sessions"
+	case .Too_Many_Of_User:
+		return "error too many sessions for this user"
 	}
 	record.session = d.next_session
 	if bpf_map_update_elem(d.tasks_fd, &pidfd, &record, BPF_NOEXIST) < 0 {
@@ -604,6 +639,68 @@ register_peer :: proc(d: ^Daemon, sock: linux.Fd, pidfd: c.int) -> string {
 	schedule_snapshot(d, track_process(d, u32(cred.pid), record.session), false)
 	list_open_perf_events(d, record.session)
 	return fmt.tprintf("ok %d", record.session)
+}
+
+Namespace_Id :: struct {
+	dev: u64,
+	ino: u64,
+}
+
+namespace_id :: proc(ns: linux.Fd) -> (id: Namespace_Id, ok: bool) {
+	st: linux.Stat
+	if linux.fstat(ns, &st) != .NONE {
+		return {}, false
+	}
+	return {u64(st.dev), u64(st.ino)}, true
+}
+
+// The user a session of the process behind `pidfd`, whose uid is `uid`, is
+// counted against. That is the user who owns the process's user namespace,
+// as lacd sees it: `uid` itself in lacd's own namespace, and otherwise the
+// owner of the namespace just below lacd's that the process's descends from.
+// In a namespace of their own, as newuidmap makes, a user's processes can
+// have any of the many uids the user was given, and each would otherwise be
+// a user with sessions of its own. Not known, and the session refused, if
+// the process has ended or lacd may not look at it: lacd must be able to
+// look at a game's processes anyway, and to count it against anyone else
+// could be used to get around the limit. The kernel hands over the
+// process's namespace by the pidfd itself (since Linux 6.11, older than any
+// lac supports), so there is no process id that could be another process's
+// by then.
+session_user :: proc(d: ^Daemon, pidfd: c.int, uid: u32) -> (user: u32, known: bool) {
+	ret := int(linux.ioctl(linux.Fd(pidfd), PIDFD_GET_USER_NAMESPACE, 0))
+	if ret < 0 {
+		return 0, false
+	}
+	ns := linux.Fd(ret)
+	defer linux.close(ns)
+	id := namespace_id(ns) or_return
+	if id == d.user_namespace {
+		return uid, true
+	}
+	for _ in 0 ..< MAX_USER_NAMESPACE_DEPTH {
+		// Refused for a namespace that is not below lacd's own.
+		ret = int(linux.ioctl(ns, NS_GET_PARENT, 0))
+		if ret < 0 {
+			return 0, false
+		}
+		parent := linux.Fd(ret)
+		parent_id, ok := namespace_id(parent)
+		if !ok {
+			linux.close(parent)
+			return 0, false
+		}
+		if parent_id == d.user_namespace {
+			linux.close(parent)
+			if int(linux.ioctl(ns, NS_GET_OWNER_UID, uintptr(&user))) < 0 {
+				return 0, false
+			}
+			return user, true
+		}
+		linux.close(ns)
+		ns = parent
+	}
+	return 0, false
 }
 
 peer_option :: proc(sock: linux.Fd, option: int, value: ^$T) -> linux.Errno {

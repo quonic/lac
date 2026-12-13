@@ -106,6 +106,12 @@ exercise() { # exercise <as what> [<domain>]
 		wait_for_record "\"type\":\"actor\",\"tgid\":$!,.*\"exe\":\"[^\"]*/poke\",\"sha256\":\"$(sha256 "$build/poke")\""
 	wait "$!"
 
+	# A game of another user, in a user namespace of its own: lacd looks
+	# at that namespace to know whom to count the session against.
+	setpriv --reuid 60001 --regid 60001 --clear-groups unshare --user --map-root-user \
+		lac run --require -- true 2>"$work/userns.err"
+	check "$as: a game of another user registers from a user namespace ($(cat "$work/userns.err"))" [ $? -eq 0 ]
+
 	if [ -e /dev/tpmrm0 ]; then
 		nonce=$(new_nonce)
 		lac run -- lac attest "$nonce" >"$work/attestation" 2>"$work/attest.err"

@@ -10,6 +10,7 @@ package evidence
 // quote's key and the EK are in the same TPM.
 
 import "core:bytes"
+import "core:crypto/hash"
 import "core:crypto/x509"
 import "core:encoding/asn1"
 import "core:encoding/pem"
@@ -251,6 +252,17 @@ Ek_Check :: struct {
 	// The date of the bundled authorities (ekroots.as_of), where they were
 	// checked against; set by the caller, which knows.
 	roots_as_of:       string,
+	// Why the certificates the machine sent apart from the attestation
+	// (certificates.odin) were not used, if they were given and could not
+	// be put together; set by the caller. The check is then made without
+	// them.
+	certificates_problem: string,
+	// Which lists of those certificates there were pieces of, if the
+	// receiver gave them and they could be put together; nil if it gave none
+	// (no --certificates) or they could not be. Set by the caller. Tells a
+	// list the machine sent empty, as one piece of size 0, from one that was
+	// not passed on.
+	certificates_given: Maybe(bit_set[Certificate_List]),
 	// "sha1" if the chain verified only by accepting a signature made with
 	// SHA-1, which is broken for collisions, or a revocation list signed so
 	// was relied on; "" if nothing weak was.
@@ -264,6 +276,9 @@ Ek_Check :: struct {
 	not_after:         string,
 	// The EK's public area, in hex.
 	public:            string,
+	// The name to remember or ban the TPM by, from the EK's key alone; see
+	// ek_id.
+	id:                string,
 }
 
 // Certificates for the EKs from elsewhere than the TPM. Nothing about where
@@ -274,7 +289,8 @@ Ek_Check :: struct {
 Ek_Extra :: struct {
 	// EK certificates and further certificates of their chain the machine
 	// keeps outside the TPM (lac-ek-fetch fetches them from the TPM's
-	// maker), which lacd sends along in the attestation.
+	// maker), which lacd sends apart from the attestation
+	// (certificates.odin).
 	supplied:       [][]u8,
 	supplied_chain: [][]u8,
 	// An EK certificate the receiver fetched itself (--ek-cert), nil if
@@ -286,7 +302,8 @@ Ek_Extra :: struct {
 
 // Checks the EKs a TPM gave: that one of them has a certificate, that it is
 // for that key, and that it chains to a root in `store`. `chain` holds
-// further certificates the TPM gave, and `extra` those from elsewhere, each
+// further certificates the TPM gave (its chain indices, which lacd sends
+// apart from the attestation), and `extra` those from elsewhere, each
 // matched to whichever key it is for. The verdict's `certificate_from` says
 // where the certificate checked came from.
 //
@@ -344,6 +361,7 @@ check_ek :: proc(
 		check.problem = "no certificate"
 		check.template = keys[0].template
 		check.public = strings.clone(to_hex(keys[0].public))
+		check.id = ek_id(keys[0].public)
 		return
 	}
 
@@ -397,6 +415,7 @@ check_one :: proc(
 ) {
 	check.template = key.template
 	check.public = strings.clone(to_hex(key.public))
+	check.id = ek_id(key.public)
 	check.certificate = certificate_name(der)
 
 	leaf, readable := parse_certificate(der)
@@ -445,6 +464,65 @@ check_one :: proc(
 		check.problem = chain_problem(err)
 	}
 	return
+}
+
+// The name of an EK, from its public area (a TPMT_PUBLIC): "spki:" and the
+// SHA-256 of its public key as a DER SubjectPublicKeyInfo, as `openssl pkey
+// -pubin -outform DER` writes it, so that the name can also be made from
+// the EK certificate with openssl. "" if the public area cannot be read or
+// is of a key a certificate here cannot be for.
+//
+// It is made from the key alone. The certificate's name is not stable:
+// whoever has a certificate signed with ECDSA can replace the signature's s
+// with n - s, which makes a different file that still verifies, and the
+// machine may send another certificate for the same key, or none. Nor is
+// the whole public area: what it says besides the key (attributes, policy)
+// is not what a certificate is checked against (same_key), so the machine
+// could change it unnoticed. The key is what a maker certifies, and what
+// activation needs the TPM to hold.
+//
+// A TPM has an EK for each template, each with its own name.
+ek_id :: proc(public: []u8, allocator := context.allocator) -> string {
+	p, parsed := parse_tpm_public(public)
+	if !parsed {
+		return ""
+	}
+	key: x509.Public_Key
+	e: [4]u8
+	switch p.type {
+	case TPM_ALG_RSA:
+		exponent := p.rsa_exponent if p.rsa_exponent != 0 else 65537
+		e = {u8(exponent >> 24), u8(exponent >> 16), u8(exponent >> 8), u8(exponent)}
+		key = {
+			algorithm = .RSA,
+			rsa_n     = p.rsa_n,
+			rsa_e     = e[:],
+		}
+	case TPM_ALG_ECC:
+		size: int
+		switch p.curve {
+		case TPM_ECC_NIST_P256:
+			key.algorithm, size = .ECDSA_P256, 32
+		case TPM_ECC_NIST_P384:
+			key.algorithm, size = .ECDSA_P384, 48
+		case:
+			return ""
+		}
+		if len(p.ecc_x) > size || len(p.ecc_y) > size {
+			return ""
+		}
+		key.ec_point = make([]u8, 1 + 2 * size, context.temp_allocator)
+		key.ec_point[0] = 0x04
+		copy(key.ec_point[1 + size - len(p.ecc_x):], p.ecc_x)
+		copy(key.ec_point[1 + 2 * size - len(p.ecc_y):], p.ecc_y)
+	}
+	spki, err := x509.marshal_spki(key, context.temp_allocator)
+	if err != .None {
+		return ""
+	}
+	digest: Digest
+	hash.hash_bytes_to_buffer(.SHA256, spki, digest[:])
+	return strings.concatenate({"spki:", to_hex(digest[:])}, allocator)
 }
 
 // What a chain that did not verify is reported as.
@@ -590,31 +668,60 @@ time_string :: proc(t: time.Time) -> string {
 // Writes `"ek":{...}` for a verdict.
 write_ek_check :: proc(b: ^strings.Builder, check: Ek_Check) {
 	fmt.sbprintf(b, `"ek":{{"verified":%v`, check.verified)
-	fields := [?]struct {
-		name, value: string,
-	} {
-		{"problem", check.problem},
-		{"template", check.template},
-		{"certificate", check.certificate},
-		{"certificate_from", check.certificate_from},
-		{"manufacturer", check.manufacturer},
-		{"model", check.model},
-		{"version", check.version},
-		{"issuer", check.issuer},
-		{"issuer_matched_by", check.issuer_matched_by},
-		{"root", check.root},
-		{"roots_as_of", check.roots_as_of},
-		{"weak", check.weak},
-		{"revocation", check.revocation},
-		{"not_before", check.not_before},
-		{"not_after", check.not_after},
-		{"public", check.public},
+	write_fields(
+		b,
+		{
+			{"problem", check.problem},
+			{"template", check.template},
+			{"certificate", check.certificate},
+			{"certificate_from", check.certificate_from},
+			{"manufacturer", check.manufacturer},
+			{"model", check.model},
+			{"version", check.version},
+			{"issuer", check.issuer},
+			{"issuer_matched_by", check.issuer_matched_by},
+			{"root", check.root},
+			{"roots_as_of", check.roots_as_of},
+			{"certificates_problem", check.certificates_problem},
+		},
+	)
+	if given, ok := check.certificates_given.?; ok {
+		strings.write_string(b, `,"certificates_given":[`)
+		next := 0
+		for list in Certificate_List {
+			if list in given {
+				fmt.sbprintf(b, `%s"%s"`, "," if next > 0 else "", CERTIFICATE_LIST_NAMES[list])
+				next += 1
+			}
+		}
+		strings.write_byte(b, ']')
 	}
+	write_fields(
+		b,
+		{
+			{"weak", check.weak},
+			{"revocation", check.revocation},
+			{"not_before", check.not_before},
+			{"not_after", check.not_after},
+			{"public", check.public},
+			{"id", check.id},
+		},
+	)
+	strings.write_byte(b, '}')
+}
+
+// The fields of a verdict that are strings, and left out when empty.
+@(private = "file")
+Field :: struct {
+	name, value: string,
+}
+
+@(private = "file")
+write_fields :: proc(b: ^strings.Builder, fields: []Field) {
 	for field in fields {
 		if field.value != "" {
 			fmt.sbprintf(b, `,"%s":`, field.name)
 			write_json_string(b, transmute([]u8)field.value)
 		}
 	}
-	strings.write_byte(b, '}')
 }

@@ -16,6 +16,13 @@
  *   <- a piece of an event log, on one line; the log is "firmware",
  *      "systemd" or "ima", and "firmware" if not named
  *
+ *   -> "certificates <list> <byte offset in decimal>"
+ *   <- a piece of a list of certificates, on one line; the list is
+ *      "chain", "supplied" or "supplied_chain"
+ *
+ *   -> "activate <challenge in hex>"
+ *   <- the TPM's answer, on one line
+ *
  * or, in reply to any of them, "error <reason>". lacd identifies the caller
  * from the socket itself, so no request carries a process id.
  */
@@ -40,6 +47,7 @@ static const struct {
 } errors[] = {
 	{ "not registered", EPERM },
 	{ "too many sessions", EUSERS },
+	{ "too many sessions for this user", EDQUOT },
 	{ "bad request", EINVAL },
 	{ "no such record", EINVAL },
 	{ "busy", EBUSY },
@@ -166,6 +174,20 @@ long lac_event_log_of(const char *socket_path, const char *log,
 		return -EINVAL;
 	if (snprintf(request, sizeof(request), "eventlog %s %" PRIu64, log,
 		     offset) >= (int)sizeof(request))
+		return -EINVAL;
+	return transact(socket_path, request, reply, size, 2);
+}
+
+long lac_certificates(const char *socket_path, const char *list,
+		      uint64_t offset, char *reply, size_t size)
+{
+	char request[128];
+
+	if (strcmp(list, "chain") != 0 && strcmp(list, "supplied") != 0 &&
+	    strcmp(list, "supplied_chain") != 0)
+		return -EINVAL;
+	if (snprintf(request, sizeof(request), "certificates %s %" PRIu64,
+		     list, offset) >= (int)sizeof(request))
 		return -EINVAL;
 	return transact(socket_path, request, reply, size, 2);
 }

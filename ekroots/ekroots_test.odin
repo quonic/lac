@@ -3,6 +3,7 @@ package ekroots
 
 import "core:crypto/x509"
 import "core:log"
+import "core:os"
 import "core:slice"
 import "core:strings"
 import "core:testing"
@@ -126,4 +127,35 @@ an_authority_can_be_added_to_the_bundle :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(unchained(&store)), len(unchained(&bundle)))
 
 	testing.expect(t, add_directory(&store, DIRECTORY + "/none") != "")
+}
+
+// Every file given with --crl must be readable as revocation lists; one that
+// is not stops the check, and the problem names it, so that the receiver
+// knows which to take out or fetch again.
+@(test)
+a_revocation_list_that_cannot_be_read_is_named :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	GOOD := #load("../evidence/testdata/crls/ca-empty.crl")
+	NOT_A_LIST := #load("../evidence/testdata/crls/crl-ca.der")
+	directory, err := os.make_directory_temp("", "lac-crls-*", context.temp_allocator)
+	testing.expect_value(t, err, nil)
+	defer os.remove_all(directory)
+	good := strings.concatenate({directory, "/good.crl"}, context.temp_allocator)
+	bad := strings.concatenate({directory, "/bad.crl"}, context.temp_allocator)
+	testing.expect_value(t, os.write_entire_file(good, GOOD), nil)
+
+	store: evidence.Trust_Store
+	testing.expect_value(t, add_crls(&store, directory), "")
+	testing.expect_value(t, len(store.crls), 1)
+
+	// A certificate, a list cut short, and nothing at all.
+	for data in ([][]u8{NOT_A_LIST, GOOD[:len(GOOD) - 1], {}}) {
+		testing.expect_value(t, os.write_entire_file(bad, data), nil)
+		store = {}
+		testing.expect_value(t, add_crls(&store, directory), strings.concatenate({"not a revocation list lac-verify can read: ", bad}, context.temp_allocator))
+		store = {}
+		testing.expect_value(t, add_crls(&store, bad), strings.concatenate({"not a revocation list lac-verify can read: ", bad}, context.temp_allocator))
+	}
+	missing := strings.concatenate({directory, "/missing.crl"}, context.temp_allocator)
+	testing.expect_value(t, add_crls(&store, missing), strings.concatenate({"cannot read ", missing}, context.temp_allocator))
 }

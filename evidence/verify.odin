@@ -30,6 +30,9 @@ Report :: struct {
 	first:      u64,
 	last:       u64,
 	latest:     u64,
+	// lacd's clock when it built the reply: nanoseconds since it started,
+	// as in its heartbeats' `uptime_ns`.
+	uptime_ns:  i64,
 	// Records between `after` and `first` that lacd no longer had.
 	lost:       u64,
 	// Whether the chain was tied to where the last report left off, or to
@@ -54,6 +57,7 @@ Statement :: struct {
 	first:      u64,
 	last:       u64,
 	latest:     u64,
+	uptime_ns:  i64,
 	prev_chain: string,
 	chain:      string,
 	nonce:      string,
@@ -107,7 +111,7 @@ verify_report :: proc(text: string, expected: Expectation, allocator := context.
 	public_key: ed25519.Public_Key
 	if !from_hex(statement.key, key[:]) || !from_hex(signature.sig, signature_bytes[:]) ||
 	   !from_hex(statement.prev_chain, previous[:]) || !from_hex(statement.chain, final[:]) ||
-	   !ed25519.public_key_set_bytes(&public_key, key[:]) {
+	   !ed25519.public_key_set_bytes(&public_key, key[:]) || statement.uptime_ns <= 0 {
 		report.problem = "malformed"
 		return
 	}
@@ -181,6 +185,7 @@ verify_report :: proc(text: string, expected: Expectation, allocator := context.
 	report.first = statement.first
 	report.last = statement.last
 	report.latest = statement.latest
+	report.uptime_ns = statement.uptime_ns
 	report.lost = statement.first - (statement.after + 1)
 	report.key = statement.key
 	report.chain = statement.chain

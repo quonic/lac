@@ -217,3 +217,40 @@ what_is_not_an_ek_lac_makes_gets_no_challenge :: proc(t: ^testing.T) {
 	_, ok := parse_challenge({0, 0, 0, 1, 0, 2, 0})
 	testing.expect(t, !ok)
 }
+
+// lacd's reply names neither key, so a receiver that kept only the answer
+// learns from the answer which AK and EK its challenge was made for: an
+// answer made for one EK is not taken for another sent with the same AK.
+@(test)
+an_answer_says_which_ak_and_ek_it_was_made_for :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	ak := make([]u8, AK_SIZE)
+	testing.expect(t, from_hex(SOME_AK, ak))
+	n := make([]u8, 256)
+	crypto.rand_bytes(n)
+	ek := ek_area("L-1", n)
+
+	answer := challenge_secret(ak, ek)
+	testing.expect_value(t, len(answer), CREDENTIAL_SECRET_SIZE)
+	testing.expect(t, answer_is_for(answer, ak, ek))
+	testing.expect(t, string(challenge_secret(ak, ek)) != string(answer))
+
+	other_ek := make([]u8, len(ek))
+	copy(other_ek, ek)
+	other_ek[len(other_ek) - 1] ~= 1
+	testing.expect(t, !answer_is_for(answer, ak, other_ek))
+	other_ak := make([]u8, len(ak))
+	copy(other_ak, ak)
+	other_ak[len(other_ak) - 1] ~= 1
+	testing.expect(t, !answer_is_for(answer, other_ak, ek))
+
+	// Nor is an answer that was changed, cut short, or made at random.
+	changed := make([]u8, len(answer))
+	copy(changed, answer)
+	changed[0] ~= 1
+	testing.expect(t, !answer_is_for(changed, ak, ek))
+	testing.expect(t, !answer_is_for(answer[:CREDENTIAL_SECRET_SIZE - 1], ak, ek))
+	random := make([]u8, CREDENTIAL_SECRET_SIZE)
+	crypto.rand_bytes(random)
+	testing.expect(t, !answer_is_for(random, ak, ek))
+}
