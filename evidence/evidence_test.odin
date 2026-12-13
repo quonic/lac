@@ -29,7 +29,7 @@ make_fixture :: proc(f: ^Fixture, records: int, limit := 1 << 20) {
 	f.key = strings.clone(to_hex(key[:]), context.temp_allocator)
 	log_init(&f.log, key[:], 2, limit, context.temp_allocator)
 	for i in 1 ..= records {
-		log_append(&f.log, fmt.tprintf(`{{"type":"test","number":%d}}`, i))
+		log_append(&f.log, fmt.tprintf(`{{"version":1,"type":"test","number":%d}}`, i))
 	}
 }
 
@@ -79,7 +79,7 @@ a_later_report_continues_the_earlier_one :: proc(t: ^testing.T) {
 	f: Fixture
 	make_fixture(&f, 3)
 	earlier := verify_report(fetch(&f, 0), {nonce = NONCE}, context.temp_allocator)
-	log_append(&f.log, `{"type":"test","number":4}`)
+	log_append(&f.log, `{"version":1,"type":"test","number":4}`)
 
 	later := verify_report(
 		fetch(&f, earlier.last),
@@ -139,7 +139,7 @@ a_changed_record_is_caught :: proc(t: ^testing.T) {
 a_removed_record_is_caught :: proc(t: ^testing.T) {
 	f: Fixture
 	make_fixture(&f, 5)
-	shortened, _ := strings.replace(fetch(&f, 0), `{"type":"test","number":3}` + "\n", "", 1, context.temp_allocator)
+	shortened, _ := strings.replace(fetch(&f, 0), `{"version":1,"type":"test","number":3}` + "\n", "", 1, context.temp_allocator)
 
 	report := verify_report(shortened, {nonce = NONCE}, context.temp_allocator)
 	testing.expect_value(t, report.problem, "record numbers do not add up")
@@ -150,12 +150,51 @@ reordered_records_are_caught :: proc(t: ^testing.T) {
 	f: Fixture
 	make_fixture(&f, 2)
 	original := fetch(&f, 0)
-	one := `{"type":"test","number":1}` + "\n"
-	two := `{"type":"test","number":2}` + "\n"
+	one := `{"version":1,"type":"test","number":1}` + "\n"
+	two := `{"version":1,"type":"test","number":2}` + "\n"
 	swapped := strings.concatenate({two, one, original[len(one) + len(two):]}, context.temp_allocator)
 
 	report := verify_report(swapped, {nonce = NONCE}, context.temp_allocator)
 	testing.expect_value(t, report.problem, "records do not match the signed chain")
+}
+
+// lac-verify knows records of version 1 only. A report that holds a record
+// of any other version, or one without a version, is refused whole, though
+// lacd's key signed it: lac-verify cannot tell what such a record means.
+@(test)
+a_record_of_a_version_lac_verify_does_not_know_is_refused :: proc(t: ^testing.T) {
+	refused :: proc(record: string) -> Report {
+		f: Fixture
+		make_fixture(&f, 2)
+		log_append(&f.log, record)
+		log_append(&f.log, `{"version":1,"type":"test","number":4}`)
+		return verify_report(fetch(&f, 0), {nonce = NONCE}, context.temp_allocator)
+	}
+	cases := [?]struct {
+		record, problem: string,
+	} {
+		{`{"version":2,"type":"heartbeat","count":1}`, "record 3 (heartbeat) has version 2, which this lac-verify does not know"},
+		{`{"type":"heartbeat","count":1}`, "record 3 (heartbeat) has no version"},
+		{`{"type":"heartbeat","count":1,"version":0}`, "record 3 (heartbeat) has version 0, which this lac-verify does not know"},
+		{`{"version":"1","type":"heartbeat"}`, "record 3 (heartbeat) has a version that is not an integer"},
+		{`{"version":1.5,"type":"heartbeat"}`, "record 3 (heartbeat) has a version that is not an integer"},
+		{`{"version":null,"type":"heartbeat"}`, "record 3 (heartbeat) has a version that is not an integer"},
+		// 2^64 + 1, which a 64-bit reader would wrap round to 1.
+		{`{"version":18446744073709551617,"type":"heartbeat"}`, "record 3 (heartbeat) has a version this lac-verify does not know"},
+		// A type that is not a plain name is left out of the problem.
+		{`{"version":2,"type":"a\"b"}`, "record 3 has version 2, which this lac-verify does not know"},
+		{`{"version":2}`, "record 3 has version 2, which this lac-verify does not know"},
+		{`not json`, "record 3 is not a JSON object"},
+		{`[1]`, "record 3 is not a JSON object"},
+	}
+	for c in cases {
+		report := refused(c.record)
+		testing.expectf(t, report.problem == c.problem, "%s: got %q", c.record, report.problem)
+		testing.expect(t, !report.valid)
+		testing.expect_value(t, len(report.records), 0)
+	}
+	// Written another way, version 1 is still version 1.
+	testing.expect_value(t, refused(`{"type":"heartbeat","version":1.0}`).problem, "")
 }
 
 @(test)

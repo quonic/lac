@@ -70,11 +70,9 @@ reports_init :: proc(d: ^Daemon) {
 }
 
 // The version of the format of the records lacd prints, which every record
-// carries as "version", first. It changes only when a field of a record
-// changes its meaning or type, or is taken away; a new record type, event
-// kind or field leaves it as it is. A report's statement has its own
-// version (evidence.STATEMENT_VERSION). See docs/records.md.
-RECORD_VERSION :: 1
+// carries as "version", first. It is lac-verify's too: lac-verify refuses a
+// report with a record of a version it does not know. See docs/records.md.
+RECORD_VERSION :: evidence.RECORD_VERSION
 
 // `line`, a record as written without its version, with its version put
 // first. Every record goes through here, so none can be without one.

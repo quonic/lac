@@ -90,6 +90,22 @@ continue the earlier one. It asks again while `last` is below `latest`.
   now, so the two are updated together. A version 2 statement without
   `uptime_ns`, or with one that is not above 0, is invalid with
   `malformed`.
+- Every record must carry a [record version](records.md#the-format-and-its-version)
+  that this lac-verify knows; today that is only 1. A reply that holds a
+  record of any other version, a record without `version` or with one
+  that is not an integer, or a line that is not a JSON object, is invalid
+  as a whole, even though its signature is good: lac-verify cannot tell
+  what such a record means, and does not pass on the others without it.
+  The problem names the record by its number in the log (as `first` and
+  `last` count) and, if it has one, its `type`:
+  `record 12 (heartbeat) has version 2, which this lac-verify does not
+  know`, `record 12 (heartbeat) has a version this lac-verify does not
+  know` (for a number too large to state), `record 12 (heartbeat) has no
+  version`, `record 12 (heartbeat) has a version that is not an integer`,
+  or `record 12 is not a JSON object`. With `--state` the state is left as
+  it was. So a receiver upgrades lac-verify before its players run a lacd
+  with a newer record version; that is why the version changes only when
+  a change would make an older receiver misread a record.
 
 A valid report says the records are what the holder of that key recorded,
 complete and in order. It does not say who holds the key.

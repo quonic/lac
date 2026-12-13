@@ -186,6 +186,14 @@ not know, and skips a record whose `type`, or event whose `kind`, it does
 not know. The schema changes with each of these, and keys on `version`: a
 record of another version does not meet it.
 
+lac-verify knows the record versions of the source it was built from, today
+only 1. It refuses a whole report that holds a record of any other version,
+or a record without a version ([verifying.md](verifying.md#reports)). So a
+receiver must upgrade lac-verify before its players run a lacd with a newer
+record version: every older lac-verify refuses that lacd's reports. That is
+why the version changes only for a change an older receiver would misread,
+and not for an addition, which an older lac-verify passes on.
+
 The version is the records' own. A report's
 [statement](verifying.md#reports) has its own `version`, as do the
 attestation and the pieces of event logs and certificates lacd hands out;

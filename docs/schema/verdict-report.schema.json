@@ -56,24 +56,33 @@
       "properties": {
         "valid": {"const": false},
         "problem": {
-          "enum": [
-            "truncated",
-            "malformed",
-            "unsupported version",
-            "bad signature",
-            "signed by a different key",
-            "not an answer to this nonce",
-            "not an answer to this request",
-            "record numbers do not add up",
-            "chain does not start where this log starts",
-            "chain does not continue the last report",
-            "records do not match the signed chain",
-            "records do not match the attested checkpoint",
-            "nonce not issued",
-            "nonce expired",
-            "nonce already used",
-            "lacd restarted, ask from 0",
-            "new session, ask from 0"
+          "anyOf": [
+            {
+              "enum": [
+                "truncated",
+                "malformed",
+                "unsupported version",
+                "bad signature",
+                "signed by a different key",
+                "not an answer to this nonce",
+                "not an answer to this request",
+                "record numbers do not add up",
+                "chain does not start where this log starts",
+                "chain does not continue the last report",
+                "records do not match the signed chain",
+                "records do not match the attested checkpoint",
+                "nonce not issued",
+                "nonce expired",
+                "nonce already used",
+                "lacd restarted, ask from 0",
+                "new session, ask from 0"
+              ]
+            },
+            {
+              "description": "A record this lac-verify cannot read, named by its number in the log and its type: one of a version it does not know, without a version, or not a JSON object.",
+              "type": "string",
+              "pattern": "^record [0-9]+( \\([a-z_]+\\))? (has version -?[0-9]+, which this lac-verify does not know|has a version this lac-verify does not know|has no version|has a version that is not an integer|is not a JSON object)$"
+            }
           ]
         },
         "previous_key": {

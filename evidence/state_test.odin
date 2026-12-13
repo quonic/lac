@@ -52,7 +52,7 @@ beat :: proc(r: ^Run, seconds: i64 = 1, skip: u64 = 0, dropped: i64 = 0) {
 	add(
 		r,
 		fmt.tprintf(
-			`{{"type":"heartbeat","count":%d,"uptime_ns":%d,"interval_s":1,"last_seq":null,"dropped":%d}}`,
+			`{{"version":1,"type":"heartbeat","count":%d,"uptime_ns":%d,"interval_s":1,"last_seq":null,"dropped":%d}}`,
 			r.heartbeats, r.uptime_ns, dropped,
 		),
 	)
@@ -98,7 +98,7 @@ IOMMU_PASSTHROUGH :: `{"units":["dmar0"],"groups":{"DMA-FQ":9,"identity":1},"pas
 a_report_needs_a_nonce_the_state_handed_out_once :: proc(t: ^testing.T) {
 	r: Run
 	start_run(&r)
-	add(&r, `{"type":"platform"}`)
+	add(&r, `{"version":1,"type":"platform"}`)
 	state := new_state()
 
 	never := check_report(&state, reply(&r, 0, "abcdef"), "", {}, 100, context.temp_allocator)
@@ -127,6 +127,33 @@ a_report_needs_a_nonce_the_state_handed_out_once :: proc(t: ^testing.T) {
 	testing.expect_value(t, other.problem, "not an answer to this nonce")
 }
 
+// With a state, as without: a record of a version lac-verify does not know,
+// or without one, fails the reply, and the state stays where it was.
+@(test)
+a_record_of_a_version_lac_verify_does_not_know_fails_the_reply :: proc(t: ^testing.T) {
+	r: Run
+	start_run(&r)
+	add(&r, `{"version":1,"type":"platform"}`)
+	state := new_state()
+	first := fetch_with(&state, &r, 10)
+	testing.expect_value(t, first.problem, "")
+
+	add(&r, `{"version":1,"type":"test","number":2}`, `{"version":2,"type":"heartbeat","count":1}`)
+	newer := fetch_with(&state, &r, 11)
+	testing.expect_value(t, newer.problem, "record 3 (heartbeat) has version 2, which this lac-verify does not know")
+	testing.expect(t, !newer.valid)
+	testing.expect_value(t, state.last, 1)
+
+	r2: Run
+	start_run(&r2)
+	add(&r2, `{"version":1,"type":"platform"}`, `{"type":"heartbeat","count":1}`)
+	other := new_state()
+	unversioned := fetch_with(&other, &r2, 10)
+	testing.expect_value(t, unversioned.problem, "record 2 (heartbeat) has no version")
+	testing.expect_value(t, other.last, 0)
+	testing.expect_value(t, other.key, "")
+}
+
 @(test)
 handed_out_nonces_are_bounded :: proc(t: ^testing.T) {
 	state := new_state()
@@ -144,14 +171,14 @@ handed_out_nonces_are_bounded :: proc(t: ^testing.T) {
 later_reports_continue_from_the_state :: proc(t: ^testing.T) {
 	r: Run
 	start_run(&r)
-	add(&r, `{"type":"platform"}`, `{"type":"test","number":2}`)
+	add(&r, `{"version":1,"type":"platform"}`, `{"version":1,"type":"test","number":2}`)
 	state := new_state()
 	first := fetch_with(&state, &r, 10)
 	testing.expect(t, first.valid && first.continuous)
 	testing.expect_value(t, state.last, 2)
 	testing.expect_value(t, state.key, r.key)
 
-	add(&r, `{"type":"test","number":3}`)
+	add(&r, `{"version":1,"type":"test","number":3}`)
 	later := fetch_with(&state, &r, 11)
 	testing.expect_value(t, later.problem, "")
 	testing.expect(t, later.continuous)
@@ -177,13 +204,13 @@ later_reports_continue_from_the_state :: proc(t: ^testing.T) {
 a_new_key_is_a_restart :: proc(t: ^testing.T) {
 	old: Run
 	start_run(&old)
-	add(&old, `{"type":"platform"}`)
+	add(&old, `{"version":1,"type":"platform"}`)
 	state := new_state()
 	testing.expect(t, fetch_with(&state, &old, 10).valid)
 
 	restarted: Run
 	start_run(&restarted)
-	add(&restarted, `{"type":"platform"}`, `{"type":"test"}`)
+	add(&restarted, `{"version":1,"type":"platform"}`, `{"version":1,"type":"test"}`)
 
 	// Asked for what comes after the last record of the old run.
 	midway := fetch_with(&state, &restarted, 11)
@@ -212,7 +239,7 @@ a_new_key_is_a_restart :: proc(t: ^testing.T) {
 a_new_session_is_followed_from_its_start :: proc(t: ^testing.T) {
 	r: Run
 	start_run(&r, 2)
-	add(&r, `{"type":"platform"}`)
+	add(&r, `{"version":1,"type":"platform"}`)
 	state := new_state()
 	testing.expect(t, fetch_with(&state, &r, 10).valid)
 
@@ -221,7 +248,7 @@ a_new_session_is_followed_from_its_start :: proc(t: ^testing.T) {
 	key: [KEY_SIZE]u8
 	from_hex(r.key, key[:])
 	log_init(&again.log, key[:], 5, 1 << 20, context.temp_allocator)
-	add(&again, `{"type":"platform"}`)
+	add(&again, `{"version":1,"type":"platform"}`)
 	state.last = 0
 	result := fetch_with(&state, &again, 11)
 	testing.expect_value(t, result.problem, "")
@@ -236,7 +263,7 @@ a_new_session_is_followed_from_its_start :: proc(t: ^testing.T) {
 heartbeats_are_followed_across_reports :: proc(t: ^testing.T) {
 	r: Run
 	start_run(&r)
-	add(&r, `{"type":"platform","iommu":null}`)
+	add(&r, `{"version":1,"type":"platform","iommu":null}`)
 	state := new_state()
 
 	none := fetch_with(&state, &r, 1000, {.Heartbeat})
@@ -257,20 +284,20 @@ heartbeats_are_followed_across_reports :: proc(t: ^testing.T) {
 	testing.expect_value(t, steady.unmet, Requirements{})
 
 	// Nothing new for a while, on lacd's clock.
-	add(&r, `{"type":"test"}`)
+	add(&r, `{"version":1,"type":"test"}`)
 	wait(&r, HEARTBEAT_TOLERANCE * 1000)
 	quiet := fetch_with(&state, &r, 1004, {.Heartbeat})
 	testing.expect_value(t, quiet.heartbeat.seconds_since, 2)
 	testing.expect_value(t, quiet.heartbeat.longest_ms, -1)
 	testing.expect_value(t, quiet.unmet, Requirements{})
-	add(&r, `{"type":"test"}`)
+	add(&r, `{"version":1,"type":"test"}`)
 	wait(&r, 1000)
 	stopped := fetch_with(&state, &r, 1005, {.Heartbeat})
 	testing.expect_value(t, stopped.heartbeat.count, 3)
 	testing.expect_value(t, stopped.heartbeat.seconds_since, 3)
 	testing.expect_value(t, stopped.unmet, Requirements{.Heartbeat})
 	// Without asking, it is only a fact.
-	add(&r, `{"type":"test"}`)
+	add(&r, `{"version":1,"type":"test"}`)
 	testing.expect_value(t, fetch_with(&state, &r, 1010).unmet, Requirements{})
 
 	// lacd was held up: the next one came 5 s after the one before, on
@@ -304,7 +331,7 @@ a_stopped_heartbeat_is_unmet_in_the_first_reply_after_two_intervals :: proc(t: ^
 	state := new_state()
 	testing.expect_value(t, fetch_with(&state, &r, 100, {.Heartbeat}).unmet, Requirements{})
 
-	add(&r, `{"type":"test"}`)
+	add(&r, `{"version":1,"type":"test"}`)
 	wait(&r, HEARTBEAT_TOLERANCE * 1000)
 	due := fetch_with(&state, &r, 100, {.Heartbeat})
 	testing.expect_value(t, due.heartbeat.since_ms, HEARTBEAT_TOLERANCE * 1000)
@@ -343,7 +370,7 @@ a_reply_that_stops_short_does_not_say_how_long_ago :: proc(t: ^testing.T) {
 	r.max_bytes = 4096
 	padding := strings.repeat("x", 500, context.temp_allocator)
 	for i in 0 ..< 60 {
-		add(&r, fmt.tprintf(`{{"type":"test","padding":"%s"}}`, padding))
+		add(&r, fmt.tprintf(`{{"version":1,"type":"test","padding":"%s"}}`, padding))
 		if i % 5 == 4 {
 			beat(&r)
 		}
@@ -392,7 +419,7 @@ a_drop_is_unmet_in_the_reply_that_shows_it :: proc(t: ^testing.T) {
 	// No more since: met again, with a heartbeat and without one.
 	beat(&r, dropped = 3)
 	testing.expect_value(t, fetch_with(&state, &r, 12, {.No_Drops}).unmet, Requirements{})
-	add(&r, `{"type":"test"}`)
+	add(&r, `{"version":1,"type":"test"}`)
 	quiet := fetch_with(&state, &r, 13, {.No_Drops})
 	testing.expect_value(t, quiet.heartbeat.dropped, 3)
 	testing.expect_value(t, quiet.unmet, Requirements{})
@@ -407,7 +434,7 @@ a_drop_is_unmet_in_the_reply_that_shows_it :: proc(t: ^testing.T) {
 	// A count lacd could not read may hide a drop.
 	r.heartbeats += 1
 	r.uptime_ns += 1_000_000_000
-	add(&r, fmt.tprintf(`{{"type":"heartbeat","count":%d,"uptime_ns":%d,"interval_s":1,"dropped":null}}`, r.heartbeats, r.uptime_ns))
+	add(&r, fmt.tprintf(`{{"version":1,"type":"heartbeat","count":%d,"uptime_ns":%d,"interval_s":1,"dropped":null}}`, r.heartbeats, r.uptime_ns))
 	testing.expect_value(t, fetch_with(&state, &r, 15, {.No_Drops}).unmet, Requirements{.No_Drops})
 	beat(&r, dropped = 5)
 	testing.expect_value(t, fetch_with(&state, &r, 16, {.No_Drops}).unmet, Requirements{})
@@ -477,8 +504,8 @@ a_heartbeat_that_does_not_count_up_is_passed_over :: proc(t: ^testing.T) {
 	start_run(&r)
 	add(
 		&r,
-		`{"type":"heartbeat","count":5,"uptime_ns":5000000000,"interval_s":1}`,
-		`{"type":"heartbeat","count":3,"uptime_ns":6000000000,"interval_s":1}`,
+		`{"version":1,"type":"heartbeat","count":5,"uptime_ns":5000000000,"interval_s":1}`,
+		`{"version":1,"type":"heartbeat","count":3,"uptime_ns":6000000000,"interval_s":1}`,
 	)
 	r.uptime_ns = 6_000_000_000
 	state := new_state()
@@ -489,7 +516,7 @@ a_heartbeat_that_does_not_count_up_is_passed_over :: proc(t: ^testing.T) {
 	testing.expect_value(t, state.heartbeat.uptime_ns, 5_000_000_000)
 
 	// Nor in a later reply, where it would make the heartbeat look fresh.
-	add(&r, `{"type":"heartbeat","count":5,"uptime_ns":7000000000,"interval_s":1}`)
+	add(&r, `{"version":1,"type":"heartbeat","count":5,"uptime_ns":7000000000,"interval_s":1}`)
 	r.uptime_ns = (5 + HEARTBEAT_TOLERANCE + 1) * 1_000_000_000
 	later := fetch_with(&state, &r, 101, {.Heartbeat})
 	testing.expect_value(t, later.problem, "")
@@ -528,7 +555,7 @@ heartbeats_are_followed_after_a_restart :: proc(t: ^testing.T) {
 a_heartbeat_without_an_interval_does_not_meet_the_requirement :: proc(t: ^testing.T) {
 	r: Run
 	start_run(&r)
-	add(&r, `{"type":"heartbeat","count":1,"uptime_ns":5}`)
+	add(&r, `{"version":1,"type":"heartbeat","count":1,"uptime_ns":5}`)
 	state := new_state()
 	result := fetch_with(&state, &r, 10, {.Heartbeat})
 	testing.expect_value(t, result.heartbeat.count, 1)
@@ -539,19 +566,19 @@ a_heartbeat_without_an_interval_does_not_meet_the_requirement :: proc(t: ^testin
 what_was_said_of_the_iommu_carries_over :: proc(t: ^testing.T) {
 	r: Run
 	start_run(&r)
-	add(&r, fmt.tprintf(`{{"type":"platform","iommu":%s}}`, IOMMU_PASSTHROUGH))
+	add(&r, fmt.tprintf(`{{"version":1,"type":"platform","iommu":%s}}`, IOMMU_PASSTHROUGH))
 	state := new_state()
 	testing.expect_value(t, fetch_with(&state, &r, 10, {.Iommu}).unmet, Requirements{.Iommu})
 	testing.expect_value(t, state.iommu, "unmet")
 
 	// A later report that says nothing new: still in passthrough, as far
 	// as anyone knows. (Without a state this counts as met.)
-	add(&r, `{"type":"test"}`)
+	add(&r, `{"version":1,"type":"test"}`)
 	testing.expect_value(t, fetch_with(&state, &r, 11, {.Iommu}).unmet, Requirements{.Iommu})
 
-	add(&r, fmt.tprintf(`{{"type":"kernel_state","iommu":%s}}`, IOMMU_CONFINING))
+	add(&r, fmt.tprintf(`{{"version":1,"type":"kernel_state","iommu":%s}}`, IOMMU_CONFINING))
 	testing.expect_value(t, fetch_with(&state, &r, 12, {.Iommu}).unmet, Requirements{})
-	add(&r, `{"type":"test"}`)
+	add(&r, `{"version":1,"type":"test"}`)
 	testing.expect_value(t, fetch_with(&state, &r, 13, {.Iommu}).unmet, Requirements{})
 	testing.expect_value(t, state.iommu, "met")
 }
@@ -742,7 +769,7 @@ a_malformed_answer_leaves_the_challenges :: proc(t: ^testing.T) {
 	state.ak = "04aa"
 	state_issue_challenge(&state, "0102", 10)
 	state_issue_challenge(&state, "0304", 10)
-	for reply in ([]string{"", "not an answer\n", `{"type":"other"}`}) {
+	for reply in ([]string{"", "not an answer\n", `{"version":1,"type":"other"}`}) {
 		_, problem := check_state_activation(&state, reply, 11)
 		testing.expect_value(t, problem, "malformed")
 		testing.expect_value(t, len(state.challenges), 2)
@@ -759,7 +786,7 @@ a_malformed_answer_leaves_the_challenges :: proc(t: ^testing.T) {
 a_state_survives_being_written_and_read :: proc(t: ^testing.T) {
 	r: Run
 	start_run(&r)
-	add(&r, `{"type":"platform","iommu":null}`)
+	add(&r, `{"version":1,"type":"platform","iommu":null}`)
 	beat(&r)
 	state := new_state()
 	testing.expect(t, fetch_with(&state, &r, 10).valid)
@@ -781,15 +808,15 @@ a_state_survives_being_written_and_read :: proc(t: ^testing.T) {
 the_state_keeps_an_attested_checkpoint_until_a_report_reaches_it :: proc(t: ^testing.T) {
 	r: Run
 	start_run(&r)
-	add(&r, `{"type":"test"}`, `{"type":"test"}`)
+	add(&r, `{"version":1,"type":"test"}`, `{"version":1,"type":"test"}`)
 	state := new_state()
 	testing.expect(t, fetch_with(&state, &r, 10).valid)
 
 	// An attestation of record 4, which the receiver has not fetched yet.
-	add(&r, `{"type":"test"}`, `{"type":"test"}`)
+	add(&r, `{"version":1,"type":"test"}`, `{"version":1,"type":"test"}`)
 	state.checkpoint_last = 4
 	state.checkpoint_chain = strings.clone(to_hex(r.log.chain[:]), context.temp_allocator)
-	add(&r, `{"type":"test"}`)
+	add(&r, `{"version":1,"type":"test"}`)
 
 	// Records that continue the ones fetched but disagree with it, signed
 	// with a copy of the key.
@@ -801,7 +828,7 @@ the_state_keeps_an_attested_checkpoint_until_a_report_reaches_it :: proc(t: ^tes
 	key: [KEY_SIZE]u8
 	ed25519.private_key_public_bytes(&r.private_key, key[:])
 	log_init(&forged.log, key[:], 2, 1 << 20, context.temp_allocator)
-	add(&forged, `{"type":"test"}`, `{"type":"test"}`, `{"type":"other"}`, `{"type":"test"}`, `{"type":"test"}`)
+	add(&forged, `{"version":1,"type":"test"}`, `{"version":1,"type":"test"}`, `{"version":1,"type":"other"}`, `{"version":1,"type":"test"}`, `{"version":1,"type":"test"}`)
 	refused := fetch_with(&state, &forged, 11)
 	testing.expect_value(t, refused.problem, "records do not match the attested checkpoint")
 	testing.expect_value(t, state.last, 2)
@@ -814,7 +841,7 @@ the_state_keeps_an_attested_checkpoint_until_a_report_reaches_it :: proc(t: ^tes
 	// One a report has not reached yet stays.
 	state.checkpoint_last = 10
 	state.checkpoint_chain = strings.repeat("cc", 32, context.temp_allocator)
-	add(&r, `{"type":"test"}`)
+	add(&r, `{"version":1,"type":"test"}`)
 	short := fetch_with(&state, &r, 13)
 	testing.expect(t, short.valid)
 	testing.expect(t, !short.checkpoint)
@@ -822,7 +849,7 @@ the_state_keeps_an_attested_checkpoint_until_a_report_reaches_it :: proc(t: ^tes
 
 	// And one that a report reaches and disagrees with makes it invalid.
 	for _ in 0 ..< 5 {
-		add(&r, `{"type":"test"}`)
+		add(&r, `{"version":1,"type":"test"}`)
 	}
 	before := state.last
 	wrong := fetch_with(&state, &r, 14)

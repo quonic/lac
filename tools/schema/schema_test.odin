@@ -171,6 +171,13 @@ verdicts_meet_their_schemas :: proc(t: ^testing.T) {
 	)
 	expect_valid(t, &report, `{"valid":false,"problem":"nonce expired"}`)
 	expect_invalid(t, &report, `{"valid":false,"problem":"nonce stale"}`, `/problem`)
+	// A record lac-verify cannot read, named by its number and type.
+	expect_valid(t, &report, `{"valid":false,"problem":"record 12 (heartbeat) has version 2, which this lac-verify does not know"}`)
+	expect_valid(t, &report, `{"valid":false,"problem":"record 12 (heartbeat) has a version this lac-verify does not know"}`)
+	expect_valid(t, &report, `{"valid":false,"problem":"record 3 has no version"}`)
+	expect_valid(t, &report, `{"valid":false,"problem":"record 3 (event) has a version that is not an integer"}`)
+	expect_valid(t, &report, `{"valid":false,"problem":"record 3 is not a JSON object"}`)
+	expect_invalid(t, &report, `{"valid":false,"problem":"record 3 (event) is new"}`, `/problem`)
 
 	attest := load_named(t, "verdict-attest")
 	expect_valid(
