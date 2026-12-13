@@ -350,6 +350,14 @@ check :: proc(
 				}
 			}
 		}
+		if maximum, has := s["maximum"]; has {
+			if n, is_number := number(instance); is_number {
+				most, _ := number(maximum)
+				if n > most {
+					return fail(path, fmt.tprintf("%s is above %s", show(instance), show(maximum)), progress)
+				}
+			}
+		}
 		// What the schema says of the instance itself comes before what
 		// the schemas it refers to and combines say: those are where
 		// records and events differ, and so where they fail.
@@ -364,14 +372,6 @@ check :: proc(
 					if failure, failed := check_location(c, items, item, fmt.tprintf("%s/%d", path, i), progress).?; failed {
 						return failure
 					}
-				}
-			}
-		}
-		if maximum, has := s["maximum"]; has {
-			if n, is_number := number(instance); is_number {
-				most, _ := number(maximum)
-				if n > most {
-					return fail(path, fmt.tprintf("%s is above %s", show(instance), show(maximum)), progress)
 				}
 			}
 		}

@@ -40,6 +40,9 @@ check() { # check <description> <command...>
 	shift
 	if "$@"; then ok "$description"; else not_ok "$description"; fi
 }
+# The installed lac-verify, called through $lac_verify; see schema.sh.
+. "$here/schema.sh"
+schema_init lac-verify
 sha256() { sha256sum "$1" | cut -d' ' -f1; }
 new_nonce() { head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
 verdict() { sed -n "1s/.*\"$1\":\"\{0,1\}\([^,\"}]*\).*/\1/p" "$work/verdict"; }
@@ -47,7 +50,7 @@ verdict() { sed -n "1s/.*\"$1\":\"\{0,1\}\([^,\"}]*\).*/\1/p" "$work/verdict"; }
 verified() {
 	local kind=$1 file=$2
 	shift 2
-	lac-verify "$kind" "$@" <"$file" >"$work/verdict"
+	"$lac_verify" "$kind" "$@" <"$file" >"$work/verdict"
 }
 
 # What lacd printed since it was last started.
@@ -121,12 +124,12 @@ exercise() { # exercise <as what> [<domain>]
 		# them under its unit's sandbox and SELinux domain.
 		public=$(sed -n 's/.*"template":"L-1","nv_index":"[0-9a-f]*","public":"\([0-9a-f]*\)".*/\1/p' "$work/attestation")
 		ak=$(sed -n 's/.*"ak":"\([0-9a-f]*\)".*/\1/p' "$work/attestation")
-		"$build/lac-verify" challenge --ak "$ak" --ek "$public" >"$work/challenge"
+		"$lac_verify" challenge --ak "$ak" --ek "$public" >"$work/challenge"
 		sleep 1.1
 		lac run -- lac activate "$(sed -n 's/.*"challenge":"\([0-9a-f]*\)".*/\1/p' "$work/challenge")" \
 			>"$work/activation" 2>"$work/activate.err"
 		check "$as: the TPM answers a challenge through lacd ($(cat "$work/activate.err"))" \
-			"$build/lac-verify" activation --answer "$(sed -n 's/.*"answer":"\([0-9a-f]*\)".*/\1/p' "$work/challenge")" \
+			"$lac_verify" activation --answer "$(sed -n 's/.*"answer":"\([0-9a-f]*\)".*/\1/p' "$work/challenge")" \
 			<"$work/activation"
 		check "$as: lacd reads the TPM's EK certificate" \
 			grep -q '"template":"L-1","nv_index":"01c00002","public":"[0-9a-f]*","certificate":"30' "$work/attestation"
@@ -220,6 +223,12 @@ else
 	systemctl daemon-reload
 	exercise "in its SELinux domain" lacd_t
 fi
+
+# --- What was printed, against the schemas ---
+
+# Everything lacd printed since the guest booted, in each of the runs above.
+journalctl -b -o cat --no-pager _EXE=/usr/bin/lacd _TRANSPORT=stdout >"$work/lacd.jsonl"
+schema_check "$work/lacd.jsonl"
 
 if [ "$failed" -ne 0 ]; then
 	echo "--- journal ---"

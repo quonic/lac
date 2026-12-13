@@ -21,7 +21,9 @@ if ! grep -qw virtme_hostname /proc/cmdline; then
 fi
 
 work=$(mktemp -d)
-events=$work/events.jsonl
+# What each lacd prints goes to a file named lacd.<name>.jsonl, which the
+# schema check at the end looks at.
+events=$work/lacd.main.jsonl
 # Under /run, as it is on a real machine, and so not among the files a
 # container is shown without being told to.
 socket=$(mktemp -d /run/lac-test.XXXXXX)/lacd.sock
@@ -34,6 +36,10 @@ check() { # check <description> <command...>
 	shift
 	if "$@"; then ok "$description"; else not_ok "$description"; fi
 }
+
+# Called in place of lac-verify; see schema.sh.
+. "$(dirname "$0")/schema.sh"
+schema_init "$(realpath "$build")/lac-verify"
 
 count() { grep -c -- "$1" "$events"; }
 seen() { grep -q -- "$1" "$events"; }
@@ -562,17 +568,17 @@ check "a process that opened /dev/mem and exited is named and hashed" \
 	wait_for "\"type\":\"actor\",\"tgid\":$briefly,.*\"exe\":\"$head_exe\",\"sha256\":\"$(sha256 "$head_exe")\""
 
 # A second lacd stands in for some other loader of eBPF programs.
-"${as_service[@]}" "$build/lacd" --socket "$work/second.sock" >"$work/second.out" 2>&1 &
+"${as_service[@]}" "$build/lacd" --socket "$work/second.sock" >"$work/lacd.second.jsonl" 2>"$work/second.err" &
 second=$!
 check "another eBPF program being loaded is reported" \
 	wait_for "\"kind\":\"bpf_prog\",\"prog_type\":\"lsm\",.*\"name\":\"lac_mmap_file\",\"actor_tgid\":$second,.*\"actor_comm\":\"lacd\"}"
 check "the loader of an eBPF program is named and hashed" \
 	wait_for "\"type\":\"actor\",\"tgid\":$second,.*\"exe\":\"[^\"]*/lacd\",\"sha256\":\"$(sha256 "$build/lacd")\""
-wait_for '"type":"ready"' "$work/second.out"
+wait_for '"type":"ready"' "$work/lacd.second.jsonl"
 check "eBPF programs loaded before lacd started are listed" \
-	grep -q '"type":"existing_bpf_prog",.*"prog_type":"lsm",.*"name":"lac_mmap_file"' "$work/second.out"
+	grep -q '"type":"existing_bpf_prog",.*"prog_type":"lsm",.*"name":"lac_mmap_file"' "$work/lacd.second.jsonl"
 check "lacd does not list its own programs among them" \
-	[ "$(grep -c '"type":"existing_bpf_prog",.*"name":"lac_mmap_file"' "$work/second.out")" -eq 1 ]
+	[ "$(grep -c '"type":"existing_bpf_prog",.*"name":"lac_mmap_file"' "$work/lacd.second.jsonl")" -eq 1 ]
 kill "$second"
 wait "$second" 2>/dev/null
 
@@ -602,12 +608,12 @@ verdict() { sed -n "1s/.*\"$1\":\"\{0,1\}\([^,\"}]*\).*/\1/p" "$work/verdict"; }
 # $request_after.
 state=$work/receiver.state
 request() {
-	"$build/lac-verify" nonce --state "$state" >"$work/request" || return 1
+	"$lac_verify" nonce --state "$state" >"$work/request" || return 1
 	snonce=$(sed -n 's/.*"nonce":"\([0-9a-f]*\)".*/\1/p' "$work/request")
 	request_after=$(sed -n 's/.*"after":\([0-9]*\)}$/\1/p' "$work/request")
 	[ -n "$snonce" ] && [ -n "$request_after" ]
 }
-stateful() { "$build/lac-verify" "$1" --state "$state" "${@:2}" >"$work/verdict"; }
+stateful() { "$lac_verify" "$1" --state "$state" "${@:2}" >"$work/verdict"; }
 
 # Fetches every record the receiver does not have yet, in as many replies as
 # it takes, checking each reply and that it carries on where the one before
@@ -668,7 +674,7 @@ check "and who did it" in_report "$poke_actor"
 nonce=$(new_nonce)
 last_beat=$(grep '"type":"heartbeat"' "$events" | tail -n 1 | sed 's/.*"uptime_ns":\([0-9]*\),.*/\1/')
 ask report "$before" "$nonce" "$work/reply" || not_ok "fixture: report"
-verify() { "$build/lac-verify" report "$@" >"$work/verdict"; }
+verify() { "$lac_verify" report "$@" >"$work/verdict"; }
 check "an unchanged reply verifies" verify --nonce "$nonce" --after "$before" <"$work/reply"
 rejected() { # rejected <problem> <lac-verify arguments...>: reads the reply on stdin
 	local problem=$1
@@ -712,7 +718,7 @@ require() {
 	shift 2
 	nonce=$(new_nonce)
 	ask report "$after" "$nonce" "$work/reply" || return 1
-	"$build/lac-verify" report --nonce "$nonce" --after "$after" --require iommu "$@" \
+	"$lac_verify" report --nonce "$nonce" --after "$after" --require iommu "$@" \
 		<"$work/reply" >"$work/verdict"
 	[ $? = "$status" ] && [ "$(verdict valid)" = true ]
 }
@@ -739,14 +745,14 @@ else
 	check "a report from a machine without an IOMMU does not meet --require iommu" require 3 0
 	check "and the verdict names it" unmet '"iommu"'
 fi
-unknown_requirement() { ! "$build/lac-verify" report --nonce "$(new_nonce)" --require hsi </dev/null 2>/dev/null; }
+unknown_requirement() { ! "$lac_verify" report --nonce "$(new_nonce)" --require hsi </dev/null 2>/dev/null; }
 check "lac-verify refuses a requirement it does not know" unknown_requirement
 
 # --- The TPM vouching for lacd's key ---
 
 if [ -e /dev/tpmrm0 ]; then
 	field() { sed -n "s/.*\"$1\":\"\([0-9a-f]*\)\".*/\1/p" "$2"; }
-	attested() { "$build/lac-verify" attest "$@" >"$work/verdict"; }
+	attested() { "$lac_verify" attest "$@" >"$work/verdict"; }
 
 	nonce=$(new_nonce)
 	ask attest "$nonce" "$work/attestation" || not_ok "fixture: attest ($asked)"
@@ -760,10 +766,10 @@ if [ -e /dev/tpmrm0 ]; then
 		eval 'attested --nonce "$nonce" --key "$key" --require pcrs=0-23 <"$work/attestation" &&
 			grep -q "^{\"valid\":true,.*\"unmet\":\[\]}$" "$work/verdict"'
 	check "--require replayed needs --event-log" \
-		eval '"$build/lac-verify" attest --nonce "$nonce" --key "$key" --require replayed <"$work/attestation" >/dev/null 2>&1
+		eval '"$lac_verify" attest --nonce "$nonce" --key "$key" --require replayed <"$work/attestation" >/dev/null 2>&1
 			[ $? -eq 2 ]'
 	check "a report's requirement is not an attestation's" \
-		eval '"$build/lac-verify" attest --nonce "$nonce" --key "$key" --require iommu <"$work/attestation" >/dev/null 2>&1
+		eval '"$lac_verify" attest --nonce "$nonce" --key "$key" --require iommu <"$work/attestation" >/dev/null 2>&1
 			[ $? -eq 2 ]'
 
 	# The same, checked without any of lac's code: the TPM's signature
@@ -869,7 +875,7 @@ if [ -e /dev/tpmrm0 ]; then
 		local nonce
 		nonce=$(new_nonce)
 		ask report "$1" "$nonce" "$work/checkpoint.reply" || return 1
-		"$build/lac-verify" report --nonce "$nonce" --after "$1" --key "$key" "${@:2}" \
+		"$lac_verify" report --nonce "$nonce" --after "$1" --key "$key" "${@:2}" \
 			<"$work/checkpoint.reply" >"$work/verdict"
 	}
 	check "a report continues from the attested checkpoint" \
@@ -1064,7 +1070,7 @@ if [ -e /dev/tpmrm0 ]; then
 	# activate <ak> <ek public>: makes a challenge, has lacd answer it into
 	# $work/activation, and leaves the answer to expect in $answer.
 	activate() {
-		"$build/lac-verify" challenge --ak "$1" --ek "$2" >"$work/challenge" || return 1
+		"$lac_verify" challenge --ak "$1" --ek "$2" >"$work/challenge" || return 1
 		answer=$(field answer "$work/challenge")
 		sleep 1.1 # lacd asks the TPM at most once a second
 		ask activate "$(field challenge "$work/challenge")" "$work/activation"
@@ -1077,15 +1083,15 @@ if [ -e /dev/tpmrm0 ]; then
 		fi
 		activate "$ak" "$public" || not_ok "fixture: activate ($asked)"
 		check "the TPM answers a challenge made for its $template EK and its signing key" \
-			"$build/lac-verify" activation --answer "$answer" <"$work/activation"
+			"$lac_verify" activation --answer "$answer" <"$work/activation"
 	done
 	sleep 1.1
 	LAC_SOCKET=$socket "$build/lac" run -- "$build/lac" activate "$(field challenge "$work/challenge")" \
 		>"$work/lac.activation" 2>"$work/lac.activation.err"
 	check "lac activate prints lacd's reply ($(cat "$work/lac.activation.err"))" \
-		"$build/lac-verify" activation --answer "$answer" <"$work/lac.activation"
+		"$lac_verify" activation --answer "$answer" <"$work/lac.activation"
 	check "an answer is not taken for another" \
-		eval '! "$build/lac-verify" activation --answer "$(new_nonce)$(new_nonce)" <"$work/activation" >/dev/null'
+		eval '! "$lac_verify" activation --answer "$(new_nonce)$(new_nonce)" <"$work/activation" >/dev/null'
 	# lacd's reply names neither key. The receiver passes the activation the
 	# ak and ek.public of the attestation it is about to trust, and the
 	# answer says whether its challenge was made for those.
@@ -1094,7 +1100,7 @@ if [ -e /dev/tpmrm0 ]; then
 	trusted_id=$(sed -n 's/.*,"public":"[0-9a-f]*","id":"\(spki:[0-9a-f]*\)"}.*/\1/p' "$work/verdict")
 	if [ -n "$trusted_public" ] && [ -n "$trusted_id" ]; then
 		activate "$ak" "$trusted_public" || not_ok "fixture: activate ($asked)"
-		activated() { "$build/lac-verify" activation --answer "$answer" "$@" <"$work/activation" >"$work/activated"; }
+		activated() { "$lac_verify" activation --answer "$answer" "$@" <"$work/activation" >"$work/activated"; }
 		check "an activation for the attestation's ak and EK names them, and the EK's id" \
 			eval 'activated --ak "$ak" --ek "$trusted_public" &&
 				[ "$(cat "$work/activated")" = "{\"valid\":true,\"ak\":\"$ak\",\"ek\":{\"public\":\"$trusted_public\",\"id\":\"$trusted_id\"}}" ]'
@@ -1228,10 +1234,10 @@ if [ -e /dev/tpmrm0 ]; then
 
 		if [ -n "$has_ima" ]; then
 			# A lacd whose owner did not allow IMA's log to be handed out.
-			"${as_service[@]}" "$build/lacd" --socket "$work/third.sock" >"$work/third.out" 2>&1 &
+			"${as_service[@]}" "$build/lacd" --socket "$work/third.sock" >"$work/lacd.third.jsonl" 2>"$work/third.err" &
 			third=$!
-			wait_for '"type":"ready"' "$work/third.out"
-			third_key=$(sed -n 's/.*"type":"key","alg":"ed25519","key":"\([0-9a-f]*\)".*/\1/p' "$work/third.out")
+			wait_for '"type":"ready"' "$work/lacd.third.jsonl"
+			third_key=$(sed -n 's/.*"type":"key","alg":"ed25519","key":"\([0-9a-f]*\)".*/\1/p' "$work/lacd.third.jsonl")
 			third_nonce=$(new_nonce)
 			LAC_SOCKET=$work/third.sock "$build/lac" run -- sh -c \
 				'"$1" attest "$2" >"$3"; "$1" eventlog ima >/dev/null 2>"$4"; "$1" eventlog >"$5" 2>/dev/null' \
@@ -1305,15 +1311,15 @@ if [ -e /dev/tpmrm0 ]; then
 		done
 		check "the chain indices hold more than a reply can carry in hex ($chain_bytes bytes)" \
 			[ $((2 * chain_bytes)) -gt 65536 ]
-		"${as_service[@]}" "$build/lacd" --socket "$work/big.sock" >"$work/big.out" 2>&1 &
+		"${as_service[@]}" "$build/lacd" --socket "$work/big.sock" >"$work/lacd.big.jsonl" 2>"$work/big.err" &
 		big_lacd=$!
-		wait_for '"type":"ready"' "$work/big.out"
+		wait_for '"type":"ready"' "$work/lacd.big.jsonl"
 		# Asked before lacd has read the chain (it makes the TPM's keys
 		# first), lacd says it is busy rather than that the list is empty.
 		LAC_SOCKET=$work/big.sock "$build/lac" run -- "$build/lac" certificates chain >"$work/big.early" 2>&1
 		check "lacd does not send the chain as empty before it has read it ($(head -c 100 "$work/big.early"))" \
 			eval '! grep -q "\"list\":\"chain\",\"offset\":0,\"size\":0," "$work/big.early"'
-		big_key=$(sed -n 's/.*"type":"key","alg":"ed25519","key":"\([0-9a-f]*\)".*/\1/p' "$work/big.out")
+		big_key=$(sed -n 's/.*"type":"key","alg":"ed25519","key":"\([0-9a-f]*\)".*/\1/p' "$work/lacd.big.jsonl")
 		big_nonce=$(new_nonce)
 		LAC_SOCKET=$work/big.sock "$build/lac" run -- sh -c '"$1" attest "$2" >"$3" && "$1" certificates >"$4"' \
 			sh "$build/lac" "$big_nonce" "$work/big.attestation" "$work/big.certificates" 2>"$work/big.err"
@@ -1353,13 +1359,13 @@ if [ -e /dev/tpmrm0 ]; then
 		# socket of its own, as a machine's owner would run it.
 		lacd_with() {
 			env ${2:+CREDENTIALS_DIRECTORY="$2"} "${as_service[@]}" "$build/lacd" --socket "$work/$1.sock" \
-				>"$work/$1.out" 2>"$work/$1.err" &
+				>"$work/lacd.$1.jsonl" 2>"$work/$1.err" &
 			other_lacd=$!
 			for _ in $(seq 150); do
-				grep -q '"type":"ready"' "$work/$1.out" 2>/dev/null && break
+				grep -q '"type":"ready"' "$work/lacd.$1.jsonl" 2>/dev/null && break
 				sleep 0.1
 			done
-			other_key=$(sed -n 's/.*"type":"key","alg":"ed25519","key":"\([0-9a-f]*\)".*/\1/p' "$work/$1.out")
+			other_key=$(sed -n 's/.*"type":"key","alg":"ed25519","key":"\([0-9a-f]*\)".*/\1/p' "$work/lacd.$1.jsonl")
 		}
 		# other <name> <request...>: has that lacd answer, into $work/<name>.reply.
 		other() {
@@ -1405,7 +1411,7 @@ if [ -e /dev/tpmrm0 ]; then
 					grep -q "\"ek\":{\"verified\":true,\"template\":\"L-1\"" "$work/verdict"'
 		fi
 		other_ak=$(field ak "$work/endorsement.attestation")
-		"$build/lac-verify" challenge --ak "$other_ak" --ek "$persistent" >"$work/challenge"
+		"$lac_verify" challenge --ak "$other_ak" --ek "$persistent" >"$work/challenge"
 		sleep 1.1
 		other endorsement activate "$(field challenge "$work/challenge")"
 		check "lacd says activation wants the endorsement password ($(cat "$work/endorsement.reply.err"))" \
@@ -1427,12 +1433,12 @@ if [ -e /dev/tpmrm0 ]; then
 				not_ok "with the endorsement password given, lacd makes the $template EK"
 				continue
 			fi
-			"$build/lac-verify" challenge --ak "$other_ak" --ek "$public" >"$work/challenge"
+			"$lac_verify" challenge --ak "$other_ak" --ek "$public" >"$work/challenge"
 			answer=$(field answer "$work/challenge")
 			sleep 1.1
 			other credential activate "$(field challenge "$work/challenge")"
 			check "with the endorsement password given, the TPM answers a challenge for its $template EK" \
-				"$build/lac-verify" activation --answer "$answer" <"$work/credential.reply"
+				"$lac_verify" activation --answer "$answer" <"$work/credential.reply"
 		done
 		stop_other
 		"$build/lac-hwcheck" --endorsement-auth "$work/credentials/endorsement-auth" >"$work/hwcheck.out" 2>&1
@@ -1641,7 +1647,7 @@ else
 		sleep 0.1
 	done
 	wsession=$(session_of "$wine_launcher")
-	"$build/lac-verify" report --nonce "$nonce" <"$work/wine.report" >"$work/verdict" 2>/dev/null
+	"$lac_verify" report --nonce "$nonce" <"$work/wine.report" >"$work/verdict" 2>/dev/null
 	check "a Windows program under Wine fetches a report of the launcher's session" \
 		[ $? -eq 0 -a -n "$wsession" -a "$(verdict session)" = "$wsession" ]
 	[ -s "$work/wine.report" ] || { cat "$work/wine.err"; tail -n 20 "$work/wineboot.out"; }
@@ -1682,7 +1688,7 @@ if command -v bwrap >/dev/null; then
 	boxed=$!
 	wait_for '^fetched' "$work/boxed.out" || not_ok "fixture: container under the launcher ($(cat "$work/boxed.err" 2>/dev/null))"
 	bsession=$(session_of "$boxed")
-	"$build/lac-verify" report --nonce "$nonce" <"$work/boxed.report" >"$work/verdict"
+	"$lac_verify" report --nonce "$nonce" <"$work/boxed.report" >"$work/verdict"
 	check "a game in a container fetches a report of the launcher's session" \
 		[ $? -eq 0 -a -n "$bsession" -a "$(verdict session)" = "$bsession" ]
 	inner=$(pgrep -n -x -f 'sleep 301')
@@ -1718,7 +1724,7 @@ if [ -n "$steam_runtime" ]; then
 		echo "$$" >"$1/steam.pid"' steam "$work" "$nonce" >"$work/steam.out" 2>&1 &
 	steam=$!
 	wait "$steam"
-	"$build/lac-verify" report --nonce "$nonce" <"$work/steam.report" >"$work/verdict"
+	"$lac_verify" report --nonce "$nonce" <"$work/steam.report" >"$work/verdict"
 	check "a game in the Steam Linux Runtime fetches a report of the launcher's session" \
 		[ $? -eq 0 -a "$(verdict session)" = "$(session_of "$steam")" ]
 	[ -s "$work/steam.report" ] || { cat "$work/steam.err"; grep -v ' W: ' "$work/steam.out" | tail -n 20; }
@@ -1760,7 +1766,7 @@ if command -v bwrap >/dev/null; then
 	nonce=$(new_nonce)
 	flatpak_box --override "$app/lac" run -- sh -c '"$1" report 0 "$2" >"$3/flatpak.report"' \
 		game "$app/lac" "$nonce" "$app" 2>"$work/flatpak.err"
-	"$build/lac-verify" report --nonce "$nonce" <"$app/flatpak.report" >"$work/verdict" 2>/dev/null
+	"$lac_verify" report --nonce "$nonce" <"$app/flatpak.report" >"$work/verdict" 2>/dev/null
 	verified=$?
 	fsession=$(verdict session)
 	check "with it, lac copied where the sandbox sees it runs a game that gets a report that verifies" \
@@ -1796,7 +1802,7 @@ if command -v bwrap >/dev/null; then
 		touch "$app/native.sh.done"
 	SCRIPT
 	through_portal "$app/native.sh"
-	"$build/lac-verify" report --nonce "$nonce" <"$app/native.report" >"$work/verdict" 2>/dev/null
+	"$lac_verify" report --nonce "$nonce" <"$app/native.report" >"$work/verdict" 2>/dev/null
 	verified=$?
 	nsession=$(verdict session)
 	check "a game there that starts itself through its own lac gets a report that verifies" \
@@ -2208,7 +2214,7 @@ kill "$lacd" "$bystander" 2>/dev/null
 # apart, the first heartbeat after finds it, lacd looks again a second later,
 # and reports it then, two seconds before the next heartbeat would have.
 insmod "$modules/dummy.ko.xz" || not_ok "fixture: insmod dummy.ko.xz"
-recheck=$work/recheck.jsonl
+recheck=$work/lacd.recheck.jsonl
 "${as_service[@]}" "$build/lacd" --socket "$(dirname "$socket")/recheck.sock" --heartbeat 3 \
 	>"$recheck" 2>"$work/recheck.err" &
 recheck_lacd=$!
@@ -2244,16 +2250,16 @@ wait "$lacd" 2>/dev/null
 # --- A receiver that keeps state, across a restart of lacd ---
 
 # lacd starts again, with a new key, and the reporter registers with it.
-"${as_service[@]}" "$build/lacd" --socket "$socket" --heartbeat 1 >"$work/restarted.jsonl" 2>"$work/restarted.err" &
+"${as_service[@]}" "$build/lacd" --socket "$socket" --heartbeat 1 >"$work/lacd.restarted.jsonl" 2>"$work/restarted.err" &
 lacd=$!
-wait_for '"type":"ready"' "$work/restarted.jsonl" || not_ok "fixture: lacd started again"
-new_key=$(sed -n 's/.*"type":"key","alg":"ed25519","key":"\([0-9a-f]*\)".*/\1/p' "$work/restarted.jsonl")
+wait_for '"type":"ready"' "$work/lacd.restarted.jsonl" || not_ok "fixture: lacd started again"
+new_key=$(sed -n 's/.*"type":"key","alg":"ed25519","key":"\([0-9a-f]*\)".*/\1/p' "$work/lacd.restarted.jsonl")
 coproc REPORTER { "$build/reporter" "$socket" 2>"$work/reporter.err"; }
 read -r -t 4 line <&"${REPORTER[0]}" || not_ok "fixture: the reporter registers again"
 rpid=$(tr ' ' '\n' <<<"$line" | sed -n 's/^pid=\([0-9]*\)$/\1/p')
 
 check "lacd states its heartbeat interval" \
-	wait_for '"type":"heartbeat","count":1,"uptime_ns":[0-9]*,"interval_s":1,' "$work/restarted.jsonl"
+	wait_for '"type":"heartbeat","count":1,"uptime_ns":[0-9]*,"interval_s":1,' "$work/lacd.restarted.jsonl"
 # A game whose lacd restarted has to register again, and asks from the start.
 request || not_ok "fixture: lac-verify nonce"
 ask report 0 "$snonce" "$work/reply" || not_ok "fixture: report from lacd started again ($asked)"
@@ -2281,7 +2287,7 @@ require_heartbeat() {
 }
 # Not at once: lacd is slow to start its heartbeats while it has the TPM
 # make its keys.
-wait_for '"type":"heartbeat","count":3,' "$work/restarted.jsonl"
+wait_for '"type":"heartbeat","count":3,' "$work/lacd.restarted.jsonl"
 check "heartbeats that keep coming meet --require heartbeat" require_heartbeat 0
 check "and the verdict says what they were" \
 	grep -q '"heartbeat":{"count":[3-9],"interval_s":1,"gap":0,"longest_ms":[0-9]*,"seconds_since":[0-2],"dropped":0}' "$work/verdict"
@@ -2320,7 +2326,7 @@ kill -STOP "$lacd"
 for _ in $(seq 20000); do : <"/proc/$rpid/mem"; done 2>/dev/null
 kill -CONT "$lacd"
 check "events that came while lacd was held up are dropped, and the next heartbeat counts them" \
-	wait_for '"type":"heartbeat",.*"dropped":[1-9]' "$work/restarted.jsonl"
+	wait_for '"type":"heartbeat",.*"dropped":[1-9]' "$work/lacd.restarted.jsonl"
 check "the reply with that heartbeat does not meet --require no-drops" \
 	eval 'require_all no-drops && [[ $statuses == *3* ]]'
 check "and the verdict says how many were dropped" grep -q '"seconds_since":[0-9]*,"dropped":[1-9][0-9]*}' "$work/verdict"
@@ -2331,7 +2337,7 @@ check "a later heartbeat that counts no more meets it again" eval 'require_all n
 nonce=$(new_nonce)
 ask report "$after_drops" "$nonce" "$work/reply" || not_ok "fixture: report"
 check "without a state, a reply whose heartbeat counts a drop since lacd started does not meet it" \
-	eval '"$build/lac-verify" report --nonce "$nonce" --after "$after_drops" --require no-drops <"$work/reply" >"$work/verdict"
+	eval '"$lac_verify" report --nonce "$nonce" --after "$after_drops" --require no-drops <"$work/reply" >"$work/verdict"
 		[ $? = 3 ] && grep -q "\"unmet\":\[\"no-drops\"\]}$" "$work/verdict"'
 
 if [ -e /dev/tpmrm0 ]; then
@@ -2394,7 +2400,7 @@ wait "$lacd" 2>/dev/null
 # in the state afterwards.
 pids=()
 for i in $(seq 20); do
-	"$build/lac-verify" nonce --state "$work/concurrent.state" >"$work/concurrent.$i" &
+	"$lac_verify" nonce --state "$work/concurrent.state" >"$work/concurrent.$i" &
 	pids+=($!)
 done
 wait "${pids[@]}"
@@ -2409,11 +2415,11 @@ check "twenty calls at once on one state lose nothing ($(echo "$kept" | grep -c 
 echo elsewhere >"$work/elsewhere"
 ln -s "$work/elsewhere" "$work/linked.state.tmp"
 check "a link left where the new state is written is not written through" \
-	eval '"$build/lac-verify" nonce --state "$work/linked.state" >/dev/null &&
+	eval '"$lac_verify" nonce --state "$work/linked.state" >/dev/null &&
 		[ "$(cat "$work/elsewhere")" = elsewhere ] && [ ! -L "$work/linked.state" ] &&
 		[ ! -e "$work/linked.state.tmp" ] && grep -q "\"nonces\":\[{" "$work/linked.state"'
 ln -s "$work/elsewhere" "$work/link.state"
-"$build/lac-verify" nonce --state "$work/link.state" >/dev/null 2>&1
+"$lac_verify" nonce --state "$work/link.state" >/dev/null 2>&1
 status=$?
 check "a state that is a link is refused (status $status)" \
 	eval '[ "$status" = 2 ] && [ "$(cat "$work/elsewhere")" = elsewhere ]'
@@ -2459,7 +2465,7 @@ else
 	systemd_log=/run/log/systemd/tpm2-measure.log
 	[ -e "$systemd_log" ] && chcon system_u:object_r:syslogd_var_run_t:s0 "$systemd_log"
 
-	confined=$work/confined.jsonl
+	confined=$work/lacd.confined.jsonl
 	"${as_service[@]}" runcon system_u:system_r:lacd_t:s0 \
 		"$build/lacd" --heartbeat 1 --ima-log >"$confined" 2>"$work/confined.err" &
 	lacd=$!
@@ -2475,7 +2481,7 @@ else
 		[ -e "$work/confined.report" ] && break
 		sleep 0.1
 	done
-	"$build/lac-verify" report --nonce "$nonce" <"$work/confined.report" >"$work/verdict"
+	"$lac_verify" report --nonce "$nonce" <"$work/confined.report" >"$work/verdict"
 	check "in its domain: a game registers and its report verifies" [ $? -eq 0 ]
 	csession=$(verdict session) key=$(verdict key)
 	# lacd counts a game in a user namespace against the user who owns it,
@@ -2498,11 +2504,11 @@ else
 	if [ -e /dev/tpmrm0 ]; then
 		nonce=$(new_nonce)
 		"$lac" run -- "$lac" attest "$nonce" >"$work/confined.attestation" 2>"$work/confined.attest.err"
-		"$build/lac-verify" attest --nonce "$nonce" --key "$key" <"$work/confined.attestation" >"$work/verdict"
+		"$lac_verify" attest --nonce "$nonce" --key "$key" <"$work/confined.attestation" >"$work/verdict"
 		check "in its domain: the TPM vouches for lacd's key" [ $? -eq 0 ]
 		if [ -e /sys/kernel/security/tpm0/binary_bios_measurements ]; then
 			"$lac" run -- "$lac" eventlog >"$work/confined.eventlog" 2>"$work/confined.eventlog.err"
-			"$build/lac-verify" attest --nonce "$nonce" --key "$key" --event-log "$work/confined.eventlog" \
+			"$lac_verify" attest --nonce "$nonce" --key "$key" --event-log "$work/confined.eventlog" \
 				<"$work/confined.attestation" >"$work/verdict"
 			check "in its domain: lacd reads the TPM event log ($(cat "$work/confined.eventlog.err"))" \
 				grep -q '"replayed":\[0,' "$work/verdict"
@@ -2545,14 +2551,14 @@ modprobe ipvlan || not_ok "fixture: modprobe ipvlan"
 grep -v '^ipvlan ' /proc/modules >"$work/modules"
 hidden_lacd=
 if mount --bind "$work/modules" /proc/modules && mount -t tmpfs hidden /sys/module/ipvlan; then
-	"$build/lacd" --socket "$(dirname "$socket")/hidden.sock" --heartbeat 1 >"$work/hidden.jsonl" 2>&1 &
+	"$build/lacd" --socket "$(dirname "$socket")/hidden.sock" --heartbeat 1 >"$work/lacd.hidden.jsonl" 2>"$work/hidden.err" &
 	hidden_lacd=$!
 	check "a module missing from /proc/modules is found through the kernel's symbols" \
-		wait_for '"type":"mismatch","check":"module","problem":"not_in_proc_modules","name":"ipvlan"}' "$work/hidden.jsonl"
+		wait_for '"type":"mismatch","check":"module","problem":"not_in_proc_modules","name":"ipvlan"}' "$work/lacd.hidden.jsonl"
 	check "and so is one missing from /sys/module" \
-		wait_for '"type":"mismatch","check":"module","problem":"not_in_sysfs","name":"ipvlan"}' "$work/hidden.jsonl"
+		wait_for '"type":"mismatch","check":"module","problem":"not_in_sysfs","name":"ipvlan"}' "$work/lacd.hidden.jsonl"
 	check "the kernel's symbols list every module the other lists do" \
-		eval '! grep -q "\"problem\":\"not_in_kernel_list\"" "$work/hidden.jsonl"'
+		eval '! grep -q "\"problem\":\"not_in_kernel_list\"" "$work/lacd.hidden.jsonl"'
 else
 	not_ok "test setup: hide a module from /proc/modules and /sys/module"
 fi
@@ -2565,7 +2571,7 @@ umount /sys/module/ipvlan /proc/modules 2>/dev/null
 # its processes starting and ending, and a process looks at it, which is
 # reported once for each pair of processes. That report is dropped. Once
 # lacd reads again, the same process looking again is reported.
-full=$work/full.jsonl
+full=$work/lacd.full.jsonl
 "${as_service[@]}" "$build/lacd" --socket "$(dirname "$socket")/full.sock" --heartbeat 1 \
 	>"$full" 2>"$work/full.err" &
 full_lacd=$!
@@ -2620,7 +2626,7 @@ wait "$flooder_run" "$full_lacd" 2>/dev/null
 # that needs it off, with a lacd of its own. A process opens /dev/mem while
 # it is allowed, then twice more once it is not.
 if [ -w /sys/kernel/security/lockdown ]; then
-	locked=$work/lockdown.jsonl
+	locked=$work/lacd.lockdown.jsonl
 	"${as_service[@]}" "$build/lacd" --socket "$(dirname "$socket")/lockdown.sock" \
 		>"$locked" 2>"$work/lockdown.err" &
 	lockdown_lacd=$!
@@ -2650,6 +2656,11 @@ else
 	echo "skipped - lockdown refusing (the kernel has no lockdown LSM)"
 fi
 
+# --- What was printed, against the schemas ---
+
+# Every lacd above printed its records to a file of this name.
+schema_check "$work"/lacd.*.jsonl
+
 if [ "$failed" -ne 0 ]; then
 	echo "--- lacd stderr ---"
 	cat "$work/lacd.err"
@@ -2668,7 +2679,7 @@ grep '"kind":"process"' "$events" | head -n 3
 grep -E '"kind":"(perf|module_load|kernel_access)"|"type":"(module|kernel_state)"' "$events"
 grep '"kind":"bpf_prog"' "$events" | head -n 3
 grep -E '"type":"heartbeat"' "$events" | tail -n 2
-grep '"type":"existing_bpf_prog"' "$work/second.out" | head -n 3
+grep '"type":"existing_bpf_prog"' "$work/lacd.second.jsonl" | head -n 3
 tail -n 3 "$work/reply" | cut -c1-400
-[ -e "$work/attestation" ] && "$build/lac-verify" attest --nonce "$nonce" --key "$key" <"$work/attestation" | cut -c1-400
+[ -e "$work/attestation" ] && "$lac_verify" attest --nonce "$nonce" --key "$key" <"$work/attestation" | cut -c1-400
 echo "LAC_VM_RESULT=pass"

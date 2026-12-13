@@ -49,7 +49,8 @@ LIBDIR     ?= $(PREFIX)/lib
 UNITDIR    ?= $(PREFIX)/lib/systemd/system
 SELINUXDIR ?= $(PREFIX)/share/selinux/packages
 
-FIXTURES := $(BUILD)/poke $(BUILD)/game $(BUILD)/reporter $(BUILD)/server $(BUILD)/changing $(BUILD)/libinject.so
+FIXTURES := $(BUILD)/poke $(BUILD)/game $(BUILD)/reporter $(BUILD)/server $(BUILD)/changing $(BUILD)/libinject.so \
+	$(BUILD)/schema-check
 
 # The Windows program the tests run under Wine, built only where a MinGW
 # cross compiler is installed.
@@ -64,7 +65,7 @@ all: build $(BUILD)/lac-hwcheck fixtures check
 # What "make install" installs, and nothing else.
 build: $(BUILD)/lacd $(BUILD)/lac $(BUILD)/lac-verify $(BUILD)/lac-ek-fetch $(BUILD)/liblac_client.a
 
-# The stand-ins the VM tests run.
+# The stand-ins the VM tests run, and what checks their output.
 fixtures: $(FIXTURES)
 
 # Static libbpf and its headers, from the pinned submodule. Built
@@ -121,6 +122,12 @@ $(BUILD)/lac-hwcheck: $(wildcard hwcheck/*.odin evidence/*.odin tpm/*.odin ekroo
 	@mkdir -p $(BUILD)
 	$(ODIN) build hwcheck -out:$@ -o:speed -vet
 
+# Checks what the VM tests saw printed against docs/schema; see
+# tools/schema. Not installed.
+$(BUILD)/schema-check: $(wildcard tools/schema-check/*.odin tools/schema/*.odin)
+	@mkdir -p $(BUILD)
+	$(ODIN) build tools/schema-check -out:$@ -vet
+
 $(BUILD)/poke: tests/fixtures/poke.c
 	@mkdir -p $(BUILD)
 	$(CC) -O2 -Wall -Werror -o $@ $<
@@ -159,6 +166,7 @@ check: $(BUILD)/lac.bpf.o
 	$(ODIN) test lacd/buildid -out:$(BUILD)/buildid-test -vet
 	$(ODIN) test evidence -out:$(BUILD)/evidence-test -vet
 	$(ODIN) test ekroots -out:$(BUILD)/ekroots-test -vet
+	$(ODIN) test tools/schema -out:$(BUILD)/schema-test -vet
 
 # A source tarball that builds offline: the files git has, and the
 # vmlinux.h made from VMLINUX_BTF. It has no third_party/libbpf, so it builds
@@ -166,7 +174,6 @@ check: $(BUILD)/lac.bpf.o
 dist: $(BUILD)/vmlinux.h
 	rm -rf $(BUILD)/dist
 	mkdir -p $(BUILD)/dist
-	$(ODIN) test tools/schema -out:$(BUILD)/schema-test -vet
 	git archive --format=tar --prefix=lac-$(VERSION)/ HEAD | tar -x -C $(BUILD)/dist
 	cp $(BUILD)/vmlinux.h $(BUILD)/dist/lac-$(VERSION)/bpf/vmlinux.h
 	tar -C $(BUILD)/dist --sort=name --owner=0 --group=0 --numeric-owner \
