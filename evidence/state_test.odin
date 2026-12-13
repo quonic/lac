@@ -586,6 +586,47 @@ an_attestation_needs_the_state_s_key_and_a_nonce_it_handed_out :: proc(t: ^testi
 	testing.expect_value(t, check_attestation(&state, other_tpm.record, "", 12, context.temp_allocator).problem, "signed by a different TPM key")
 }
 
+// The state keeps the EK's name, which a state of the same version written
+// by a lac-verify that did not keep it does not have, and the next
+// attestation's verdict names it.
+@(test)
+the_state_keeps_the_ek_s_name :: proc(t: ^testing.T) {
+	state := new_state()
+	attested: State_Attestation
+	state_record_ek(&state, &attested, {certificate = "x509:aa", id = "spki:bb", verified = true, public = "0001"})
+	testing.expect_value(t, state.ek_id, "spki:bb")
+	kept, ok := state_parse(state_format(state, context.temp_allocator), context.temp_allocator)
+	testing.expect(t, ok)
+	testing.expect_value(t, kept.ek_id, "spki:bb")
+
+	older, older_ok := state_parse(`{"version":2,"ek_certificate":"x509:aa","ek_verified":true}`, context.temp_allocator)
+	testing.expect(t, older_ok)
+	testing.expect_value(t, older.ek_certificate, "x509:aa")
+	testing.expect_value(t, older.ek_id, "")
+
+	result := State_Attestation {
+		previous = Previous_Attestation{reset_count = 1, ek_certificate = "x509:aa", ek_id = "spki:bb", ek_verified = true},
+		checkpoint = "agreed",
+	}
+	b := strings.builder_make(context.temp_allocator)
+	write_attestation_facts(&b, result)
+	testing.expect_value(
+		t,
+		strings.to_string(b),
+		`,"activated":false,"previous":{"reset_count":1,"restart_count":0,"certificate":"x509:aa","id":"spki:bb","verified":true},"checkpoint":"agreed"`,
+	)
+
+	// Where the state has no name for the EK, the verdict says null.
+	result.previous = Previous_Attestation{reset_count = 1, ek_certificate = "x509:aa", ek_verified = true}
+	strings.builder_reset(&b)
+	write_attestation_facts(&b, result)
+	testing.expect_value(
+		t,
+		strings.to_string(b),
+		`,"activated":false,"previous":{"reset_count":1,"restart_count":0,"certificate":"x509:aa","id":null,"verified":true},"checkpoint":"agreed"`,
+	)
+}
+
 @(private = "file")
 activation_reply :: proc(secret: string) -> string {
 	bytes := make([]u8, len(secret) / 2, context.temp_allocator)
@@ -620,6 +661,77 @@ an_answered_challenge_is_remembered :: proc(t: ^testing.T) {
 	testing.expect_value(t, problem, "secret does not match")
 	_, problem = check_state_activation(&state, activation_reply("0102"), 10 + CHALLENGE_LIFETIME + 1)
 	testing.expect_value(t, problem, "no challenge outstanding")
+}
+
+// An activation counts for the TPM key and the EK it was made for, both.
+// The machine sends the EK unsigned, so it could keep its TPM key and send
+// another TPM's EK, and its certificate, after answering a challenge with
+// its own: that attestation is not activated, and needs a challenge of its
+// own.
+@(test)
+an_activation_counts_only_for_the_ek_it_was_made_for :: proc(t: ^testing.T) {
+	state := new_state()
+	EK_A :: Ek_Check{verified = true, public = "000a", id = "spki:aa"}
+	EK_B :: Ek_Check{verified = true, public = "000b", id = "spki:bb"}
+
+	// Attested with EK A, then a challenge for it answered.
+	state.ak = "04aa"
+	first := State_Attestation{attestation = {ak = "04aa"}}
+	state_record_ek(&state, &first, EK_A)
+	testing.expect(t, !first.activated)
+	state_issue_challenge(&state, "0102", 10)
+	testing.expect_value(t, state.challenges[0].ek, "000a")
+	ak, problem := check_state_activation(&state, activation_reply("0102"), 11)
+	testing.expect_value(t, problem, "")
+	testing.expect_value(t, ak, "04aa")
+	testing.expect_value(t, state.activated_ek, "000a")
+
+	again := State_Attestation{attestation = {ak = "04aa"}}
+	state_record_ek(&state, &again, EK_A)
+	testing.expect(t, again.activated)
+
+	// The same TPM key with EK B.
+	swapped := State_Attestation{attestation = {ak = "04aa"}}
+	state_record_ek(&state, &swapped, EK_B)
+	testing.expect(t, !swapped.activated)
+	testing.expect_value(t, state.ek_id, "spki:bb")
+
+	// Nor another TPM key with EK A, nor an attestation with no EK.
+	other_ak := State_Attestation{attestation = {ak = "04bb"}}
+	state_record_ek(&state, &other_ak, EK_A)
+	testing.expect(t, !other_ak.activated)
+	no_ek := State_Attestation{attestation = {ak = "04aa"}}
+	state_record_ek(&state, &no_ek, {problem = "no endorsement key"})
+	testing.expect(t, !no_ek.activated)
+
+	// A challenge for EK B, once answered, counts for B.
+	state_record_ek(&state, &swapped, EK_B)
+	state_issue_challenge(&state, "0304", 12)
+	_, problem = check_state_activation(&state, activation_reply("0304"), 13)
+	testing.expect_value(t, problem, "")
+	state_record_ek(&state, &swapped, EK_B)
+	testing.expect(t, swapped.activated)
+}
+
+// A state written by a lac-verify that did not keep an activation's EK has a
+// TPM key activated and no EK: that counts for no EK, until a new challenge
+// is answered.
+@(test)
+an_activation_kept_without_its_ek_counts_for_none :: proc(t: ^testing.T) {
+	older, ok := state_parse(
+		`{"version":2,"ak":"04aa","ek_public":"000a","activated":"04aa","challenges":[{"answer":"0102","ak":"04aa","issued":10}]}`,
+		context.temp_allocator,
+	)
+	testing.expect(t, ok)
+	result := State_Attestation{attestation = {ak = "04aa"}}
+	state_record_ek(&older, &result, {public = "000a"})
+	testing.expect(t, !result.activated)
+
+	// Nor does a challenge kept without its EK, once answered.
+	_, problem := check_state_activation(&older, activation_reply("0102"), 11)
+	testing.expect_value(t, problem, "")
+	state_record_ek(&older, &result, {public = "000a"})
+	testing.expect(t, !result.activated)
 }
 
 // A reply that is not an answer at all says nothing of any challenge, and

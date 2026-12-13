@@ -746,6 +746,18 @@ if [ -e /dev/tpmrm0 ]; then
 		attested --nonce "$nonce" --key "$key" <"$work/attestation"
 	ak=$(verdict ak)
 
+	# --- What the receiver can require of an attestation ---
+	# lacd quotes every register the TPM has; swtpm has 24.
+	check "an attestation meets --require pcrs=0-23, and its verdict says so" \
+		eval 'attested --nonce "$nonce" --key "$key" --require pcrs=0-23 <"$work/attestation" &&
+			grep -q "^{\"valid\":true,.*\"unmet\":\[\]}$" "$work/verdict"'
+	check "--require replayed needs --event-log" \
+		eval '"$build/lac-verify" attest --nonce "$nonce" --key "$key" --require replayed <"$work/attestation" >/dev/null 2>&1
+			[ $? -eq 2 ]'
+	check "a report's requirement is not an attestation's" \
+		eval '"$build/lac-verify" attest --nonce "$nonce" --key "$key" --require iommu <"$work/attestation" >/dev/null 2>&1
+			[ $? -eq 2 ]'
+
 	# The same, checked without any of lac's code: the TPM's signature
 	# with openssl, and the register values against the kernel's.
 	{
@@ -941,14 +953,34 @@ if [ -e /dev/tpmrm0 ]; then
 		check "without revocation lists, the EK certificate verifies, its revocation unknown" \
 			eval 'attested_ek && grep -q "\"ek\":{\"verified\":true,.*\"revocation\":\"unknown\"" "$work/verdict"'
 		grep -o '"ek":{[^}]*}' "$work/verdict" | cut -c1-300
+		ek_id=$(sed -n 's/.*"id":"spki:\([0-9a-f]*\)".*/\1/p' "$work/verdict")
+		spki=$(openssl x509 -in "$crl/ek.der" -inform DER -noout -pubkey | openssl pkey -pubin -outform DER | sha256sum | cut -d" " -f1)
+		check "the EK's id is the SHA-256 of its public key, as openssl makes it from the certificate" \
+			eval '[ -n "$ek_id" ] && [ "$ek_id" = "$spki" ]'
 		check "with a list from its authority that does not revoke it, it is good" \
 			eval 'attested_ek --crl "$crl/none.crl" && grep -q "\"ek\":{\"verified\":true,.*\"revocation\":\"good\"" "$work/verdict"'
 		check "with one that revokes it, it is not verified, and the attestation stays valid" \
 			eval 'attested_ek --crl "$crl/lists" &&
 				grep -q "\"ek\":{\"verified\":false,\"problem\":\"revoked\",.*\"revocation\":\"revoked\"" "$work/verdict"'
 		grep -o '"ek":{[^}]*}' "$work/verdict" | cut -c1-300
-		check "lac-verify refuses a revocation list it cannot read" \
-			eval '! attested_ek --crl "$crl/ek.pem" 2>/dev/null'
+		attested_ek --crl "$crl/ek.pem" 2>"$work/crl.err"
+		status=$?
+		check "lac-verify refuses a revocation list it cannot read, with status 2 ($status), naming the file" \
+			eval '[ $status -eq 2 ] && [ ! -s "$work/verdict" ] &&
+				grep -qx "lac-verify: not a revocation list lac-verify can read: $crl/ek.pem" "$work/crl.err"'
+		# The lists are read before the attestation is checked: one that
+		# is not valid gets no verdict either.
+		attested --nonce "$(new_nonce)" --key "$key" --crl "$crl/ek.pem" <"$work/attestation" 2>"$work/crl.err"
+		status=$?
+		check "and refuses it so whatever the attestation, before any verdict ($status)" \
+			eval '[ $status -eq 2 ] && [ ! -s "$work/verdict" ] &&
+				grep -qx "lac-verify: not a revocation list lac-verify can read: $crl/ek.pem" "$work/crl.err"'
+		cp "$crl/ek.pem" "$crl/lists/unreadable.crl"
+		attested_ek --crl "$crl/lists" 2>"$work/crl.err"
+		status=$?
+		check "or one in a directory of them, next to one it can ($status)" \
+			eval '[ $status -eq 2 ] && grep -qx "lac-verify: not a revocation list lac-verify can read: $crl/lists/unreadable.crl" "$work/crl.err"'
+		rm "$crl/lists/unreadable.crl"
 		# The same authority added to the bundled roots, not replacing them.
 		check "an authority added to the bundled roots verifies the EK certificate, and the bundle is still used" \
 			eval 'attested --nonce "$nonce" --key "$key" --ek-roots-add "$crl/roots" --ek-cert "$crl/ek.der" <"$work/attestation" &&
@@ -982,6 +1014,8 @@ if [ -e /dev/tpmrm0 ]; then
 			eval 'attested --nonce "$snonce" --key "$key" --ek-roots "$crl/roots" --certificates "$work/supplied.certificates" \
 				<"$work/supplied.attestation" &&
 				grep -q "\"ek\":{\"verified\":true,.*\"certificate_from\":\"supplied\"" "$work/verdict"'
+		check "and the EK's id is the same as with the certificate from the receiver" \
+			grep -q "\"id\":\"spki:$ek_id\"" "$work/verdict"
 		grep -o '"ek":{[^}]*}' "$work/verdict" | cut -c1-300
 		check "without its authority, it is not verified" \
 			eval 'attested --nonce "$snonce" --key "$key" --certificates "$work/supplied.certificates" \
@@ -1044,6 +1078,31 @@ if [ -e /dev/tpmrm0 ]; then
 		"$build/lac-verify" activation --answer "$answer" <"$work/lac.activation"
 	check "an answer is not taken for another" \
 		eval '! "$build/lac-verify" activation --answer "$(new_nonce)$(new_nonce)" <"$work/activation" >/dev/null'
+	# lacd's reply names neither key. The receiver passes the activation the
+	# ak and ek.public of the attestation it is about to trust, and the
+	# answer says whether its challenge was made for those.
+	attested --nonce "$nonce" --key "$key" <"$work/attestation" || not_ok "fixture: attest"
+	trusted_public=$(sed -n 's/.*,"public":"\([0-9a-f]*\)","id":"spki:[0-9a-f]*"}.*/\1/p' "$work/verdict")
+	trusted_id=$(sed -n 's/.*,"public":"[0-9a-f]*","id":"\(spki:[0-9a-f]*\)"}.*/\1/p' "$work/verdict")
+	if [ -n "$trusted_public" ] && [ -n "$trusted_id" ]; then
+		activate "$ak" "$trusted_public" || not_ok "fixture: activate ($asked)"
+		activated() { "$build/lac-verify" activation --answer "$answer" "$@" <"$work/activation" >"$work/activated"; }
+		check "an activation for the attestation's ak and EK names them, and the EK's id" \
+			eval 'activated --ak "$ak" --ek "$trusted_public" &&
+				[ "$(cat "$work/activated")" = "{\"valid\":true,\"ak\":\"$ak\",\"ek\":{\"public\":\"$trusted_public\",\"id\":\"$trusted_id\"}}" ]'
+		digit=0
+		[ "${trusted_public:300:1}" = 0 ] && digit=1
+		check "it is not valid for another EK sent with the same ak" \
+			eval 'activated --ak "$ak" --ek "${trusted_public:0:300}$digit${trusted_public:301}"; [ $? = 1 ] &&
+				grep -q "^{\"valid\":false,\"problem\":\"answer is not for this ak and endorsement key\"}$" "$work/activated"'
+		check "nor for another ak with the same EK" \
+			eval 'activated --ak "04$(new_nonce)$(new_nonce)$(new_nonce)$(new_nonce)" --ek "$trusted_public"; [ $? = 1 ] &&
+				grep -q "\"problem\":\"answer is not for this ak and endorsement key\"" "$work/activated"'
+		check "--ak goes with --ek" \
+			eval 'activated --ak "$ak" 2>/dev/null; [ $? = 2 ]'
+	else
+		echo "skipped - activation for an attestation's EK (its verdict names no EK)"
+	fi
 	# A challenge for another signing key: a software TPM's, say, whose
 	# quotes a cheat wants taken for this TPM's.
 	activate "04$(new_nonce)$(new_nonce)$(new_nonce)$(new_nonce)" "$(ek_public L-1)"
@@ -1074,6 +1133,14 @@ if [ -e /dev/tpmrm0 ]; then
 		unexplained=$(sed -n 's/.*"unexplained":\[\([0-9,]*\)\].*/\1/p' "$work/verdict")
 		check "and none of them is unexplained (unexplained: $unexplained)" \
 			eval '! echo ",$unexplained," | grep -q ",[0-7],"'
+		check "the firmware's registers meet --require replayed" \
+			eval 'attested --nonce "$nonce" --key "$key" --event-log "$work/eventlog" --require pcrs,replayed <"$work/attestation" &&
+				grep -q "\"unmet\":\[\]}$" "$work/verdict"'
+		# Register 23 is quoted, but no log touches it.
+		attested --nonce "$nonce" --key "$key" --event-log "$work/eventlog" --require pcrs,replayed=0-7,23 <"$work/attestation"
+		status=$?
+		check "a register no log replays does not, with exit status 3 ($status), and the attestation stays valid" \
+			eval '[ $status -eq 3 ] && grep -q "^{\"valid\":true,.*\"unmet\":\[\"replayed\"\]}$" "$work/verdict"'
 		# One hex digit of the log changed in transit.
 		line=$(head -n 1 "$work/eventlog")
 		data=${line#*'"data":"'}
@@ -2082,6 +2149,18 @@ check "without a state, a reply whose heartbeat counts a drop since lacd started
 if [ -e /dev/tpmrm0 ]; then
 	request || not_ok "fixture: lac-verify nonce"
 	ask attest "$snonce" "$work/state.attestation" || not_ok "fixture: attest ($asked)"
+	# A source that cannot be read stops lac-verify before it looks at the
+	# attestation, and before it touches the state: the nonce is not used.
+	printf 'not a revocation list\n' >"$work/junk.crl"
+	cp "$state" "$work/state.before"
+	stateful attest --crl "$work/junk.crl" <"$work/state.attestation" 2>"$work/crl.err"
+	status=$?
+	check "with --state, a revocation list it cannot read gets status 2 ($status), no verdict, and the state is as it was" \
+		eval '[ $status -eq 2 ] && [ ! -s "$work/verdict" ] && cmp -s "$state" "$work/state.before"'
+	stateful attest --nonce "$(new_nonce)" --crl "$work/junk.crl" <"$work/state.attestation" 2>"$work/crl.err"
+	status=$?
+	check "and so does an attestation that is not valid ($status)" \
+		eval '[ $status -eq 2 ] && [ ! -s "$work/verdict" ] && cmp -s "$state" "$work/state.before"'
 	check "with --state, an attestation of the state's key and nonce verifies" \
 		eval 'stateful attest <"$work/state.attestation" &&
 			grep -q "\"activated\":false,\"checkpoint\":\"[a-z]*\"}$" "$work/verdict"'
@@ -2116,8 +2195,9 @@ if [ -e /dev/tpmrm0 ]; then
 	sleep 1.1
 	request && ask attest "$snonce" "$work/state.attestation" || not_ok "fixture: attest ($asked)"
 	check "and the next attestation says that its TPM key answered a challenge" \
-		eval 'stateful attest <"$work/state.attestation" &&
+		eval 'stateful attest --require pcrs=0-23 <"$work/state.attestation" &&
 			grep -q "\"activated\":true,\"previous\":{\"reset_count\":" "$work/verdict"'
+	check "with --state, --require is taken as without" grep -q '"checkpoint":"[a-z]*","unmet":\[\]}$' "$work/verdict"
 fi
 kill "$REPORTER_PID" "$lacd" 2>/dev/null
 wait "$lacd" 2>/dev/null

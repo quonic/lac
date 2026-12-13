@@ -379,6 +379,26 @@ a_quote_of_a_register_past_23_is_refused :: proc(t: ^testing.T) {
 	}
 }
 
+// A quote over no registers verifies: lac-verify checks that the values sent
+// are the ones the quote covers, however few, and leaves which registers
+// matter to the receiver (or to --require).
+@(test)
+a_quote_of_no_registers_verifies :: proc(t: ^testing.T) {
+	for bitmap in ([][]u8{{0x00, 0x00, 0x00}, {0x00}}) {
+		q := make_quote(NONCE, nil, nil, bitmap)
+		result := verify_attestation(q.record, {nonce = NONCE, key = q.key}, context.temp_allocator)
+		testing.expect_value(t, result.problem, "")
+		testing.expect(t, result.valid)
+		testing.expect_value(t, result.pcr_mask, 0)
+		testing.expect_value(t, len(result.pcrs), 0)
+		testing.expect_value(
+			t,
+			unmet_attestation_requirements(result.pcr_mask, 0, #partial {.Pcrs = DEFAULT_REQUIRED_REGISTERS}),
+			Attestation_Requirements{.Pcrs},
+		)
+	}
+}
+
 // Version 6 had the certificates of the TPM's chain and those the machine
 // keeps outside the TPM, 5 all but the latter, 4 not the logs' sizes
 // either, 3 only the checkpoint, and 2 neither; lac-verify takes only the

@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package evidence
 
+import "core:bytes"
+import "core:crypto/hash"
 import "core:crypto/x509"
+import "core:encoding/asn1"
+import "core:encoding/hex"
+import "core:fmt"
 import "core:slice"
 import "core:strings"
 import "core:testing"
@@ -782,4 +787,227 @@ an_authority_must_be_valid_when_the_ek_certificate_was_issued_or_now :: proc(t: 
 	// And the root too must be valid then or now.
 	check = check_pluton({.ICA}, {.SVN07, .Device_CA}, now = time.Time{2_524_608_000 * 1e9}) // 2050-01-01
 	testing.expect_value(t, check.problem, "unknown issuer")
+}
+
+// The orders of the P-384 and P-521 curves, from SEC 2 version 2.
+@(private = "file")
+P384_ORDER :: "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973"
+@(private = "file")
+P521_ORDER :: "01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409"
+
+// The certificate `der`, signed with ECDSA on a curve of order `order`
+// (hex), with the signature's s replaced by order - s. That is another
+// signature of the same certificate by the same key, which anyone holding
+// the certificate can make without the key.
+@(private = "file")
+negated_s :: proc(der: []u8, order: string) -> []u8 {
+	outer: asn1.Cursor
+	asn1.cursor_init(&outer, der)
+	certificate, err := asn1.read_sequence(&outer)
+	assert(err == .None)
+	start := certificate.pos
+	_, _, err = asn1.read_any(&certificate) // tbsCertificate
+	assert(err == .None)
+	tbs := certificate.data[start:certificate.pos]
+	start = certificate.pos
+	_, _, err = asn1.read_any(&certificate) // signatureAlgorithm
+	assert(err == .None)
+	algorithm := certificate.data[start:certificate.pos]
+	octets: []u8
+	octets, err = asn1.read_bit_string_octets(&certificate)
+	assert(err == .None)
+	inner: asn1.Cursor
+	asn1.cursor_init(&inner, octets)
+	signature, _ := asn1.read_sequence(&inner)
+	r, _ := asn1.read_unsigned_integer_bytes(&signature)
+	s, _ := asn1.read_unsigned_integer_bytes(&signature)
+
+	n, decode_err := hex.decode(transmute([]u8)string(order), context.temp_allocator)
+	assert(decode_err == nil && len(s) <= len(n))
+	negated := make([]u8, len(n), context.temp_allocator)
+	borrow := 0
+	for i := len(n) - 1; i >= 0; i -= 1 {
+		at := i - (len(n) - len(s))
+		difference := int(n[i]) - (int(s[at]) if at >= 0 else 0) - borrow
+		borrow = 1 if difference < 0 else 0
+		negated[i] = u8(difference + 256 * borrow)
+	}
+	assert(borrow == 0)
+	twin, merr := asn1.marshal(
+		asn1.sequence(
+			{
+				asn1.raw(tbs),
+				asn1.raw(algorithm),
+				asn1.bit_string_wrap({asn1.sequence({asn1.integer_unsigned(r), asn1.integer_unsigned(negated)})}),
+			},
+		),
+		context.temp_allocator,
+	)
+	assert(merr == .None)
+	return twin
+}
+
+// The name openssl would make for the key a certificate is for: the
+// SHA-256 of its SubjectPublicKeyInfo.
+@(private = "file")
+spki_name_of :: proc(der: []u8) -> string {
+	certificate, err := x509.parse(der, context.temp_allocator)
+	assert(err == .None)
+	digest: Digest
+	hash.hash_bytes_to_buffer(.SHA256, certificate.raw_spki, digest[:])
+	return strings.concatenate({"spki:", to_hex(digest[:])}, context.temp_allocator)
+}
+
+// Whoever has an EK certificate signed with ECDSA can make another that
+// verifies as well, by replacing s in its signature with n - s. The
+// certificate's name changes; the EK's does not.
+@(test)
+an_ecdsa_signed_ek_certificate_and_its_twin_name_the_same_ek :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	Case :: struct {
+		ek:            Chain_File,
+		intermediates: [][]u8,
+		order:         string,
+	}
+	cases := []Case {
+		// Signed on P-384, which core:crypto/x509 checks.
+		{.EK_Below_P521_CA, {CHAINS[.P521_CA]}, P384_ORDER},
+		// Signed on P-521, which evidence/chain.odin checks.
+		{.EK_Signed_P521, nil, P521_ORDER},
+	}
+	for c in cases {
+		store := chain_store({.P521_Root}, c.intermediates)
+		original := CHAINS[c.ek]
+		twin := negated_s(original, c.order)
+		testing.expect(t, !bytes.equal(original, twin))
+
+		checks: [2]Ek_Check
+		for certificate, i in ([][]u8{original, twin}) {
+			keys := []Ek{{template = "L-1", public = public_for(certificate), certificate = certificate}}
+			checks[i] = check_ek(keys, nil, {}, &store, context.temp_allocator)
+			testing.expectf(t, checks[i].verified, "%v (%d): %s", c.ek, i, checks[i].problem)
+		}
+		testing.expect(t, checks[0].certificate != checks[1].certificate)
+		testing.expect_value(t, checks[0].id, checks[1].id)
+		testing.expect_value(t, checks[0].id, spki_name_of(original))
+	}
+}
+
+// An EK's name is the same whatever certificate came with it, and from
+// wherever, and with none; it is made from the key alone, as openssl makes
+// it from a certificate, and each of a TPM's EKs has its own.
+@(test)
+an_ek_is_named_by_its_key :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	store := swtpm_store()
+	rsa, ecc := SWTPM_EK_RSA, SWTPM_EK_ECC
+	rsa_public, ecc_public := public_for(rsa), public_for(ecc)
+	testing.expect_value(t, ek_id(rsa_public), spki_name_of(rsa))
+	testing.expect_value(t, ek_id(ecc_public), spki_name_of(ecc))
+	testing.expect(t, ek_id(rsa_public) != ek_id(ecc_public))
+
+	from_tpm := check_ek({{template = "L-1", public = rsa_public, certificate = rsa}}, nil, {}, &store)
+	supplied := check_ek({{template = "L-1", public = rsa_public}}, nil, {supplied = {rsa}}, &store)
+	none := check_ek({{template = "L-1", public = rsa_public}}, nil, {}, &store)
+	testing.expect(t, from_tpm.verified && supplied.verified)
+	testing.expect_value(t, from_tpm.certificate_from, "tpm")
+	testing.expect_value(t, supplied.certificate_from, "supplied")
+	testing.expect_value(t, none.problem, "no certificate")
+	testing.expect_value(t, supplied.id, from_tpm.id)
+	testing.expect_value(t, none.id, from_tpm.id)
+
+	// What the public area says besides the key is not checked against the
+	// certificate, and does not change the name.
+	changed := slice.clone(rsa_public)
+	changed[10] ~= 0xff // in the policy digest
+	other_policy := check_ek({{template = "L-1", public = changed, certificate = rsa}}, nil, {}, &store)
+	testing.expect(t, other_policy.verified)
+	testing.expect_value(t, other_policy.id, from_tpm.id)
+
+	b := strings.builder_make()
+	write_ek_check(&b, from_tpm)
+	testing.expect(t, strings.has_suffix(strings.to_string(b), fmt.tprintf(`,"id":"%s"}}`, from_tpm.id)))
+
+	testing.expect_value(t, ek_id(rsa_public[:len(rsa_public) - 1]), "")
+}
+
+// A public area for an RSA key, as a TPM would give it, with the parts that
+// can be written more than one way for the same key given.
+@(private = "file")
+rsa_public_area :: proc(bits: u16, exponent: u32, n: []u8) -> []u8 {
+	b := make([dynamic]u8, context.temp_allocator)
+	put_be(&b, TPM_ALG_RSA, 2)
+	put_be(&b, u64(TPM_ALG_SHA256), 2)
+	put_be(&b, 0x000300b2, 4)
+	put_be(&b, 0, 2)
+	put_be(&b, TPM_ALG_NULL, 2)
+	put_be(&b, TPM_ALG_NULL, 2)
+	put_be(&b, u64(bits), 2)
+	put_be(&b, u64(exponent), 4)
+	put_be(&b, u64(len(n)), 2)
+	append(&b, ..n)
+	return b[:]
+}
+
+@(private = "file")
+p384_public_area :: proc(x, y: []u8) -> []u8 {
+	b := make([dynamic]u8, context.temp_allocator)
+	put_be(&b, TPM_ALG_ECC, 2)
+	put_be(&b, 0x000c, 2)
+	put_be(&b, 0x000300f2, 4)
+	put_be(&b, 0, 2)
+	put_be(&b, TPM_ALG_NULL, 2)
+	put_be(&b, TPM_ALG_NULL, 2)
+	put_be(&b, TPM_ECC_NIST_P384, 2)
+	put_be(&b, TPM_ALG_NULL, 2)
+	put_be(&b, u64(len(x)), 2)
+	append(&b, ..x)
+	put_be(&b, u64(len(y)), 2)
+	append(&b, ..y)
+	return b[:]
+}
+
+// One key written in the ways a public area allows has one name: the
+// exponent as 0 (the default, 65537) or written out, the modulus with
+// leading zeros, any key size, an ECC coordinate shorter than the curve's
+// size or padded to it. A coordinate longer than that is no key of the
+// curve, and has no name.
+@(test)
+an_ek_s_name_does_not_depend_on_how_its_key_is_written :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	rsa_certificate, rsa_err := x509.parse(SWTPM_EK_RSA, context.temp_allocator)
+	assert(rsa_err == .None)
+	n := rsa_certificate.rsa_n
+	for len(n) > 0 && n[0] == 0 {
+		n = n[1:]
+	}
+	padded_n := make([]u8, len(n) + 2)
+	copy(padded_n[2:], n)
+	rsa_name := spki_name_of(SWTPM_EK_RSA)
+	for public in ([][]u8 {
+			rsa_public_area(2048, 0, n),
+			rsa_public_area(2048, 65537, n),
+			rsa_public_area(2048, 0, padded_n),
+			rsa_public_area(1024, 0, n),
+		}) {
+		testing.expect_value(t, ek_id(public), rsa_name)
+	}
+	testing.expect(t, ek_id(rsa_public_area(2048, 3, n)) != rsa_name)
+
+	// A coordinate whose first byte is zero, as a TPM may give it in 47
+	// bytes. The name is made from the bytes, not from a point on the curve.
+	ecc_certificate, ecc_err := x509.parse(SWTPM_EK_ECC, context.temp_allocator)
+	assert(ecc_err == .None)
+	x := slice.clone(ecc_certificate.ec_point[1:49])
+	y := ecc_certificate.ec_point[49:97]
+	x[0] = 0
+	short := ek_id(p384_public_area(x[1:], y))
+	testing.expect(t, short != "")
+	testing.expect_value(t, ek_id(p384_public_area(x, y)), short)
+	testing.expect(t, short != spki_name_of(SWTPM_EK_ECC))
+	testing.expect_value(t, ek_id(p384_public_area(ecc_certificate.ec_point[1:49], y)), spki_name_of(SWTPM_EK_ECC))
+
+	too_long := make([]u8, 49)
+	copy(too_long[1:], x)
+	testing.expect_value(t, ek_id(p384_public_area(too_long, y)), "")
 }
