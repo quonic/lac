@@ -56,8 +56,11 @@ State :: struct {
 	ek_verified:    bool,
 	ek_public:      string,
 	ek_id:          string,
-	// The TPM key a challenge was answered for, "" if none was.
+	// The TPM key a challenge was answered for, and the EK's public area
+	// it was made for: "" if none was. A state written before the EK was
+	// kept has a key and no EK, which counts as no activation.
 	activated:      string,
+	activated_ek:   string,
 	nonces:         [dynamic]State_Nonce,
 	challenges:     [dynamic]State_Challenge,
 }
@@ -81,6 +84,8 @@ State_Nonce :: struct {
 State_Challenge :: struct {
 	answer: string,
 	ak:     string,
+	// The EK's public area the challenge was made for, in hex.
+	ek:     string,
 	issued: i64,
 }
 
@@ -357,7 +362,8 @@ State_Attestation :: struct {
 	using attestation: Attestation,
 	// The state's earlier attestation, if there was one with this TPM key.
 	previous:          Maybe(Previous_Attestation),
-	// Whether a challenge for this TPM key was answered before.
+	// Whether a challenge made for this TPM key and this EK was answered
+	// before; set by state_record_ek, once the EK is known.
 	activated:         bool,
 	// What became of its checkpoint: "agreed" with the last report checked,
 	// "pending" for the reports to come, or "unchecked" if it is of
@@ -411,15 +417,24 @@ check_attestation :: proc(
 	if state.ak != "" {
 		result.previous = Previous_Attestation{state.reset_count, state.restart_count, state.ek_certificate, state.ek_id, state.ek_verified}
 	}
-	result.activated = state.activated != "" && state.activated == result.ak
 	state.ak = result.ak
 	state.reset_count = result.reset_count
 	state.restart_count = result.restart_count
 	return
 }
 
-// Records what the EK check of a valid attestation found.
-state_record_ek :: proc(state: ^State, ek: Ek_Check) {
+// Records what the EK check of a valid attestation found, and says in its
+// verdict whether a challenge was answered for its TPM key and EK.
+//
+// Only an activation ties an EK to the TPM key that signed the quote: the
+// machine sends the EK, and its certificate, unsigned, and could send
+// another TPM's. So an activation counts for the TPM key and the EK it was
+// made for, both; an attestation with the same TPM key and another EK is
+// not activated, and needs a challenge of its own.
+state_record_ek :: proc(state: ^State, result: ^State_Attestation, ek: Ek_Check) {
+	result.activated =
+		state.activated != "" && state.activated == result.ak &&
+		state.activated_ek != "" && state.activated_ek == ek.public
 	state.ek_certificate = ek.certificate
 	state.ek_verified = ek.verified
 	state.ek_public = ek.public
@@ -429,26 +444,28 @@ state_record_ek :: proc(state: ^State, ek: Ek_Check) {
 write_attestation_facts :: proc(b: ^strings.Builder, result: State_Attestation) {
 	fmt.sbprintf(b, `,"activated":%v`, result.activated)
 	if previous, ok := result.previous.?; ok {
+		// A state written before the EK's name was kept has none: null.
+		id := fmt.tprintf(`"%s"`, previous.ek_id) if previous.ek_id != "" else "null"
 		fmt.sbprintf(
 			b,
-			`,"previous":{{"reset_count":%d,"restart_count":%d,"certificate":"%s","id":"%s","verified":%v}}`,
-			previous.reset_count, previous.restart_count, previous.ek_certificate, previous.ek_id, previous.ek_verified,
+			`,"previous":{{"reset_count":%d,"restart_count":%d,"certificate":"%s","id":%s,"verified":%v}}`,
+			previous.reset_count, previous.restart_count, previous.ek_certificate, id, previous.ek_verified,
 		)
 	}
 	fmt.sbprintf(b, `,"checkpoint":"%s"`, result.checkpoint)
 }
 
-// Records a challenge made for the state's TPM key, and its answer.
+// Records a challenge made for the state's TPM key and EK, and its answer.
 state_issue_challenge :: proc(state: ^State, answer: string, now: i64) {
 	forget_expired(state, now)
 	if len(state.challenges) >= MAX_CHALLENGES {
 		ordered_remove(&state.challenges, 0)
 	}
-	append(&state.challenges, State_Challenge{answer = answer, ak = state.ak, issued = now})
+	append(&state.challenges, State_Challenge{answer = answer, ak = state.ak, ek = state.ek_public, issued = now})
 }
 
 // Checks lacd's reply against the challenges outstanding, and if it answers
-// one, records its TPM key as activated. Returns that key.
+// one, records its TPM key and EK as activated. Returns that key.
 check_state_activation :: proc(state: ^State, reply: string, now: i64) -> (ak: string, problem: string) {
 	forget_expired(state, now)
 	if len(state.challenges) == 0 {
@@ -463,6 +480,7 @@ check_state_activation :: proc(state: ^State, reply: string, now: i64) -> (ak: s
 		if valid, problem = check_activation(reply, answer); valid {
 			ordered_remove(&state.challenges, i)
 			state.activated = challenge.ak
+			state.activated_ek = challenge.ek
 			return challenge.ak, ""
 		}
 		if problem == "malformed" {

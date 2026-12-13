@@ -346,7 +346,8 @@ it, must be readable as revocation lists: DER lists one after another with
 nothing after the last, or PEM with at least one `X509 CRL` block, each list
 strict DER. An empty file is not, nor is a list cut short or a certificate.
 If one file is not readable, lac-verify checks nothing and gives no verdict,
-whatever the attestation: it prints, on standard error only,
+whatever the attestation, valid or not: the lists are read before the
+attestation is looked at. It prints, on standard error only,
 
 ```
 lac-verify: not a revocation list lac-verify can read: <file>
@@ -354,7 +355,12 @@ lac-verify: not a revocation list lac-verify can read: <file>
 
 or `lac-verify: cannot read <file>` for a file it cannot open, and exits
 with status 2. With [`--state`](#keeping-state) the state is not changed,
-so the nonce is not used up and the same reply can be checked again. This
+so the nonce is not used up and the same reply can be checked again. The
+same holds for every file the other flags of `attest` name (`--event-log`,
+`--ek-roots`, `--ek-roots-add`, `--ek-cert`, `--ek-chain`): each is read
+first, and one lac-verify cannot read, or a directory with a certificate
+it cannot read, is status 2 before any verdict. What an event log or an
+`--ek-cert` file says is judged later, in the verdict. This
 is on purpose: a verdict made without a list the receiver gave would say
 less than it asked for without saying so.
 
@@ -365,7 +371,9 @@ issuer's certificate and replaces it, and checks the attestation again.
 Makers do publish certificates that are not strict DER, so this can happen
 to a list fetched unchanged. A receiver that fetches lists by itself can
 check a new one before it replaces the old one, by running lac-verify with
-it on an attestation it has already checked and looking for status 2.
+it, without `--state`, on any attestation, even an old one whose nonce was
+used, and looking for status 2. With `--state`, a list that can be read and
+an attestation that is valid would use up the attestation's nonce.
 While a list is left out, revocation is `unknown` for the certificates its
 issuer issued, never `good`.
 
@@ -394,14 +402,33 @@ A receiver that remembers a TPM, to ban it say, does so by `ek.id`: `spki:`
 and the SHA-256 of the EK's public key as a DER SubjectPublicKeyInfo. It is
 made from the key alone, so it is the same whether the certificate came from
 the TPM, the machine or the receiver, or there was none, and it is what
-openssl makes from the certificate:
+openssl makes from a certificate that names its key `rsaEncryption` or
+`id-ecPublicKey`, as EK certificates do (one that names an RSA key
+`id-RSAES-OAEP` fails the check with `key does not match`):
 
 ```sh
 openssl x509 -in ek.der -inform DER -noout -pubkey | openssl pkey -pubin -outform DER | sha256sum
 ```
 
-It names a TPM only where `verified` is true. Otherwise the key can be one a
-program made up, and a new one costs nothing.
+It names the TPM that signed the quote only where the attestation's EK is
+proven twice over:
+
+- `ek.verified` is true: a maker certified a TPM with that key. Otherwise
+  the key can be one a program made up, and a new one costs nothing.
+- An [activation](#activation) made for this attestation's `ak` and this
+  same EK (`ek.public`) was answered. The machine sends its EKs, and their
+  certificates, unsigned, and neither is secret: a machine can send another
+  TPM's EK and certificate with a quote from its own TPM, and the verdict
+  then says `"verified":true` with that other TPM's `id`. Only an
+  activation shows that the TPM that signed the quote holds the EK.
+
+So a receiver bans or remembers a TPM by `ek.id` only from a verdict with
+`"valid":true` and `"ek":{"verified":true,…}`, and, with
+[`--state`](#keeping-state), `"activated":true`; without a state, after
+an activation whose `ak` and `ek.public` it kept are both this verdict's
+(see [Activation](#activation)). Banning by an `id` without the
+activation would ban whichever TPM the machine named, perhaps another
+player's.
 
 `ek.certificate` names the certificate that was checked, not the TPM, and is
 not for this. The machine sends the certificate, and where it is signed with
@@ -522,6 +549,16 @@ lac-verify activation --answer <answer> < reply
 
 which prints `{"valid":true}` and exits 0 if the reply holds the answer.
 
+An activation counts for the `ak` and the `ek.public` the challenge was made
+from, both, and for no other EK. The receiver keeps them with `answer`, and
+counts a later attestation as activated only if its verdict's `ak` and
+`ek.public` are both the ones it kept. The machine sends the EK unsigned
+with every attestation; one with the same `ak` and another EK is not
+activated, whatever its certificate says, and needs a challenge of its own.
+`lac-verify activation` checks only the reply against the answer; the
+comparison is the receiver's. With [`--state`](#keeping-state),
+lac-verify keeps and compares them itself.
+
 The challenge is the answer encrypted to the EK and bound to the signing
 key's name, as the TPM's `TPM2_MakeCredential` makes it. A TPM gives the
 answer back only if it holds the EK and also has a key loaded by that name.
@@ -533,7 +570,8 @@ and a valid activation together say that a TPM its maker certified signed
 the quote.
 
 The signing key is the same every time on the same TPM, so a receiver that
-remembers which `ak` it has activated need not do it again. lacd makes it
+remembers which `ak` and `ek.public` it has activated together need not do
+it again while both stay the same. lacd makes it
 under the TPM's endorsement hierarchy, or under the owner hierarchy where
 the endorsement hierarchy has a password lacd was not given; if both have
 passwords, it makes it under the null hierarchy, which no password locks but
@@ -627,10 +665,14 @@ With a state:
   later reply that says nothing new is unmet if that was.
 - `attest --state` takes the report key from the state, so a report must have
   been checked first, and the TPM key from the first attestation. The verdict
-  adds `"activated"`, whether this TPM key has answered a challenge made with
-  this state, and, after the first, `"previous"`: the `reset_count`,
-  `restart_count` and EK `certificate`, `id` and `verified` of the
-  attestation before. `--event-log`, `--ek-roots`, `--ek-roots-add`, `--ek-cert`,
+  adds `"activated"`: whether a challenge made with this state, for this TPM
+  key and this attestation's EK (`ek.public`), was answered. An attestation
+  with the same TPM key and another EK is `"activated":false`, and needs a
+  new challenge; so is one checked against a state written by a lac-verify
+  that did not keep the EK with an activation. After the first, the verdict
+  also adds `"previous"`: the `reset_count`, `restart_count` and EK
+  `certificate`, `id` and `verified` of the attestation before; `id` is
+  `null` where the state was written by a lac-verify that did not keep it. `--event-log`, `--ek-roots`, `--ek-roots-add`, `--ek-cert`,
   `--ek-chain`, `--crl` and `--require` are taken as without a state.
 - The attestation's verdict also says what became of its checkpoint, as
   `"checkpoint"`. `"agreed"`: it is of the last record the state has, and
@@ -643,10 +685,12 @@ With a state:
   one the state has, whose chain value the state no longer keeps; ask for
   the attestation after the reports are fetched, not before.
 - `challenge --state` makes the challenge for the state's TPM key and the EK
-  checked last, keeps the answer in the file and prints only
+  checked last, keeps the answer in the file, with that key and EK, and
+  prints only
   `{"challenge":"…"}`. `activation --state < reply` checks lacd's reply
   against the challenges outstanding (the 8 newest, for 10 minutes) and
-  prints `{"valid":true,"ak":"04c4…"}`. An answer counts once.
+  prints `{"valid":true,"ak":"04c4…"}`. An answer counts once, and for the
+  TPM key and EK its challenge was made for.
 
 ## The event log
 

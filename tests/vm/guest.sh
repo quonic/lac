@@ -908,6 +908,13 @@ if [ -e /dev/tpmrm0 ]; then
 		check "lac-verify refuses a revocation list it cannot read, with status 2 ($status), naming the file" \
 			eval '[ $status -eq 2 ] && [ ! -s "$work/verdict" ] &&
 				grep -qx "lac-verify: not a revocation list lac-verify can read: $crl/ek.pem" "$work/crl.err"'
+		# The lists are read before the attestation is checked: one that
+		# is not valid gets no verdict either.
+		attested --nonce "$(new_nonce)" --key "$key" --crl "$crl/ek.pem" <"$work/attestation" 2>"$work/crl.err"
+		status=$?
+		check "and refuses it so whatever the attestation, before any verdict ($status)" \
+			eval '[ $status -eq 2 ] && [ ! -s "$work/verdict" ] &&
+				grep -qx "lac-verify: not a revocation list lac-verify can read: $crl/ek.pem" "$work/crl.err"'
 		cp "$crl/ek.pem" "$crl/lists/unreadable.crl"
 		attested_ek --crl "$crl/lists" 2>"$work/crl.err"
 		status=$?
@@ -1843,6 +1850,18 @@ check "and once they come again, it is met again" require_heartbeat 0
 if [ -e /dev/tpmrm0 ]; then
 	request || not_ok "fixture: lac-verify nonce"
 	ask attest "$snonce" "$work/state.attestation" || not_ok "fixture: attest ($asked)"
+	# A source that cannot be read stops lac-verify before it looks at the
+	# attestation, and before it touches the state: the nonce is not used.
+	printf 'not a revocation list\n' >"$work/junk.crl"
+	cp "$state" "$work/state.before"
+	stateful attest --crl "$work/junk.crl" <"$work/state.attestation" 2>"$work/crl.err"
+	status=$?
+	check "with --state, a revocation list it cannot read gets status 2 ($status), no verdict, and the state is as it was" \
+		eval '[ $status -eq 2 ] && [ ! -s "$work/verdict" ] && cmp -s "$state" "$work/state.before"'
+	stateful attest --nonce "$(new_nonce)" --crl "$work/junk.crl" <"$work/state.attestation" 2>"$work/crl.err"
+	status=$?
+	check "and so does an attestation that is not valid ($status)" \
+		eval '[ $status -eq 2 ] && [ ! -s "$work/verdict" ] && cmp -s "$state" "$work/state.before"'
 	check "with --state, an attestation of the state's key and nonce verifies" \
 		eval 'stateful attest <"$work/state.attestation" &&
 			grep -q "\"activated\":false,\"checkpoint\":\"[a-z]*\"}$" "$work/verdict"'

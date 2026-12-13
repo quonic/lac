@@ -105,7 +105,11 @@
   flaws that let their keys be taken out of them.
 - The EK identifies the machine's TPM, and so the machine, to every
   receiver of an attestation, the same way every time: the verdict's
-  `ek.id`, made from the EK's key. The EK certificate's name
+  `ek.id`, made from the EK's key. It names the TPM that signed the quote
+  only once an activation made for that attestation's `ak` and EK was
+  answered, and the certificate verified: the machine sends the EK and its
+  certificate unsigned, and can send another TPM's, whose `id` the verdict
+  then gives with `"verified":true`. The EK certificate's name
   (`ek.certificate`) does not: the machine can make another file of an
   ECDSA-signed certificate that verifies just the same (`s` replaced by
   n − s), so it is no name to ban by. A TPM has an EK for each template,

@@ -212,9 +212,10 @@ parse_register_range :: proc(text: string) -> (mask: u32, ok: bool) {
 	return mask, true
 }
 
+// A register's number, in decimal without leading zeros.
 @(private = "file")
 parse_register :: proc(text: string) -> (register: int, ok: bool) {
-	if len(text) == 0 || len(text) > 2 {
+	if len(text) == 0 || len(text) > 2 || len(text) > 1 && text[0] == '0' {
 		return
 	}
 	for ch in transmute([]u8)text {

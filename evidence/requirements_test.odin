@@ -104,6 +104,7 @@ attestation_requirements_name_registers :: proc(t: ^testing.T) {
 		{"pcrs=23,pcrs=0", #partial {.Pcrs = 1 << 23 | 1}},
 		{"replayed=7,pcrs", #partial {.Pcrs = 0xff, .Replayed = 0x80}},
 		{"pcrs=3-3", #partial {.Pcrs = 0x08}},
+		{"pcrs=0,10", #partial {.Pcrs = 1 << 10 | 1}},
 	}
 	for c in cases {
 		required, ok := parse_attestation_requirements(c.text)
@@ -113,6 +114,7 @@ attestation_requirements_name_registers :: proc(t: ^testing.T) {
 	rejected := []string {
 		"", "pcrs=", "pcrs=24", "pcrs=0-24", "pcrs=7-0", "pcrs=-1", "pcrs=1-", "pcrs=a",
 		"pcrs,1", "1", "pcrs=0,", "iommu", "pcrs=0,iommu", "PCRS", "pcrs=007",
+		"pcrs=00", "pcrs=07", "pcrs=0-07", "replayed=01",
 	}
 	for text in rejected {
 		_, ok := parse_attestation_requirements(text)

@@ -919,3 +919,84 @@ an_ek_is_named_by_its_key :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, ek_id(rsa_public[:len(rsa_public) - 1]), "")
 }
+
+// A public area for an RSA key, as a TPM would give it, with the parts that
+// can be written more than one way for the same key given.
+@(private = "file")
+rsa_public_area :: proc(bits: u16, exponent: u32, n: []u8) -> []u8 {
+	b := make([dynamic]u8, context.temp_allocator)
+	put_be(&b, TPM_ALG_RSA, 2)
+	put_be(&b, u64(TPM_ALG_SHA256), 2)
+	put_be(&b, 0x000300b2, 4)
+	put_be(&b, 0, 2)
+	put_be(&b, TPM_ALG_NULL, 2)
+	put_be(&b, TPM_ALG_NULL, 2)
+	put_be(&b, u64(bits), 2)
+	put_be(&b, u64(exponent), 4)
+	put_be(&b, u64(len(n)), 2)
+	append(&b, ..n)
+	return b[:]
+}
+
+@(private = "file")
+p384_public_area :: proc(x, y: []u8) -> []u8 {
+	b := make([dynamic]u8, context.temp_allocator)
+	put_be(&b, TPM_ALG_ECC, 2)
+	put_be(&b, 0x000c, 2)
+	put_be(&b, 0x000300f2, 4)
+	put_be(&b, 0, 2)
+	put_be(&b, TPM_ALG_NULL, 2)
+	put_be(&b, TPM_ALG_NULL, 2)
+	put_be(&b, TPM_ECC_NIST_P384, 2)
+	put_be(&b, TPM_ALG_NULL, 2)
+	put_be(&b, u64(len(x)), 2)
+	append(&b, ..x)
+	put_be(&b, u64(len(y)), 2)
+	append(&b, ..y)
+	return b[:]
+}
+
+// One key written in the ways a public area allows has one name: the
+// exponent as 0 (the default, 65537) or written out, the modulus with
+// leading zeros, any key size, an ECC coordinate shorter than the curve's
+// size or padded to it. A coordinate longer than that is no key of the
+// curve, and has no name.
+@(test)
+an_ek_s_name_does_not_depend_on_how_its_key_is_written :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	rsa_certificate, rsa_err := x509.parse(SWTPM_EK_RSA, context.temp_allocator)
+	assert(rsa_err == .None)
+	n := rsa_certificate.rsa_n
+	for len(n) > 0 && n[0] == 0 {
+		n = n[1:]
+	}
+	padded_n := make([]u8, len(n) + 2)
+	copy(padded_n[2:], n)
+	rsa_name := spki_name_of(SWTPM_EK_RSA)
+	for public in ([][]u8 {
+			rsa_public_area(2048, 0, n),
+			rsa_public_area(2048, 65537, n),
+			rsa_public_area(2048, 0, padded_n),
+			rsa_public_area(1024, 0, n),
+		}) {
+		testing.expect_value(t, ek_id(public), rsa_name)
+	}
+	testing.expect(t, ek_id(rsa_public_area(2048, 3, n)) != rsa_name)
+
+	// A coordinate whose first byte is zero, as a TPM may give it in 47
+	// bytes. The name is made from the bytes, not from a point on the curve.
+	ecc_certificate, ecc_err := x509.parse(SWTPM_EK_ECC, context.temp_allocator)
+	assert(ecc_err == .None)
+	x := slice.clone(ecc_certificate.ec_point[1:49])
+	y := ecc_certificate.ec_point[49:97]
+	x[0] = 0
+	short := ek_id(p384_public_area(x[1:], y))
+	testing.expect(t, short != "")
+	testing.expect_value(t, ek_id(p384_public_area(x, y)), short)
+	testing.expect(t, short != spki_name_of(SWTPM_EK_ECC))
+	testing.expect_value(t, ek_id(p384_public_area(ecc_certificate.ec_point[1:49], y)), spki_name_of(SWTPM_EK_ECC))
+
+	too_long := make([]u8, 49)
+	copy(too_long[1:], x)
+	testing.expect_value(t, ek_id(p384_public_area(too_long, y)), "")
+}

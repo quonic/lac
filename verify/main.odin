@@ -38,8 +38,9 @@ package main
 // followed before. A report's verdict also says, as "heartbeat", what the
 // heartbeats seen so far show. Attestations, challenges and activations
 // take the keys from the state, and the verdict of an attestation says
-// whether its TPM key answered a challenge before. Other calls on the same
-// file wait for one to finish; see state_file.odin and evidence/state.odin.
+// whether a challenge for its TPM key and EK was answered before. Other
+// calls on the same file wait for one to finish; see state_file.odin and
+// evidence/state.odin.
 //
 // It prints one line of JSON saying whether the input is valid, followed for
 // a valid report by the records it carried. Exit status 0 means valid.
@@ -89,6 +90,9 @@ package main
 // certificate revocation lists, or a directory of them, DER or PEM, from the
 // makers' authorities; without it, whether the certificate was revoked is
 // "unknown". Either way, the attestation stays valid if the check fails.
+// The files these flags and --event-log name are read before the
+// attestation is checked: one that cannot be read is status 2, with no
+// verdict and the state untouched, whatever the attestation.
 //
 // A verified EK says that a TPM maker made a TPM with that key, not that it
 // is the TPM whose key (the AK) signed the attestation. "challenge" makes a
@@ -97,7 +101,11 @@ package main
 // {"challenge":"<hex>","answer":"<hex>"}. The challenge goes to the game,
 // which has lacd answer it ("lac activate" or lac_activate()); the answer
 // is kept, and "activation" checks lacd's reply against it. See
-// evidence/credential.odin.
+// evidence/credential.odin. An activation counts for that AK and that EK
+// only: the machine sends the EK unsigned, and could send another TPM's
+// with the same AK. The receiver keeps both with the answer, and counts a
+// later attestation as activated only if its "ak" and "ek" "public" are
+// both the ones kept; with --state, lac-verify does.
 //
 // "ek-url --ek" prints where AMD and Intel, which hand out their firmware
 // TPMs' EK certificates online, would have the certificate for an EK, from
@@ -197,12 +205,13 @@ main :: proc() {
 		if !has_key || len(options) != 0 {
 			usage()
 		}
+		loaded := load_sources(sources)
 		result := evidence.verify_attestation(string(input), expected)
 		boot: Maybe(evidence.Boot)
 		ek: evidence.Ek_Check
 		unmet: evidence.Attestation_Requirements
 		if result.valid {
-			boot, ek = check_boot_and_ek(result, sources)
+			boot, ek = check_boot_and_ek(result, &loaded)
 			unmet = attestation_unmet(result, boot, required)
 		}
 		valid = print_attestation(result, boot, ek, unmet = unmet if has_require else nil)
@@ -304,47 +313,79 @@ take_sources :: proc(options: ^map[string]string) -> (sources: Sources) {
 	return
 }
 
-// What a valid attestation's event log and EK certificate say.
-check_boot_and_ek :: proc(result: evidence.Attestation, sources: Sources) -> (boot: Maybe(evidence.Boot), ek: evidence.Ek_Check) {
+// What the sources say, read before the attestation is checked: a source
+// that cannot be read stops lac-verify (status 2) before any verdict, and
+// before the state is touched, whatever the attestation.
+Loaded_Sources :: struct {
+	// The event log file, nil if none was named.
+	log:            []u8,
+	store:          evidence.Trust_Store,
+	bundled:        bool,
+	receiver:       []u8,
+	receiver_chain: [][]u8,
+}
+
+load_sources :: proc(sources: Sources) -> (loaded: Loaded_Sources) {
 	if sources.has_log {
-		boot = read_boot(sources.log_path, result)
+		err: os.Error
+		if loaded.log, err = os.read_entire_file(sources.log_path, context.allocator); err != nil {
+			fmt.eprintfln("lac-verify: cannot read %s", sources.log_path)
+			os.exit(2)
+		}
 	}
-	store := ekroots.bundled()
+	loaded.bundled = !sources.has_roots
+	loaded.store = ekroots.bundled()
 	if sources.has_roots {
 		problem: string
-		if store, problem = ekroots.from_directory(sources.roots_path); problem != "" {
+		if loaded.store, problem = ekroots.from_directory(sources.roots_path); problem != "" {
 			fmt.eprintfln("lac-verify: %s", problem)
 			os.exit(2)
 		}
 	}
 	if sources.has_added {
-		if problem := ekroots.add_directory(&store, sources.added_path); problem != "" {
+		if problem := ekroots.add_directory(&loaded.store, sources.added_path); problem != "" {
 			fmt.eprintfln("lac-verify: %s", problem)
 			os.exit(2)
 		}
 	}
 	if sources.has_crl {
-		if problem := ekroots.add_crls(&store, sources.crl_path); problem != "" {
+		if problem := ekroots.add_crls(&loaded.store, sources.crl_path); problem != "" {
 			fmt.eprintfln("lac-verify: %s", problem)
 			os.exit(2)
 		}
+	}
+	if sources.has_cert {
+		loaded.receiver = read_certificate(sources.cert_path)
+	}
+	if sources.has_chain {
+		problem: string
+		if loaded.receiver_chain, problem = ekroots.read_chain(sources.chain_path); problem != "" {
+			fmt.eprintfln("lac-verify: %s", problem)
+			os.exit(2)
+		}
+	}
+	return
+}
+
+// What a valid attestation's event log and EK certificate say.
+check_boot_and_ek :: proc(
+	result: evidence.Attestation,
+	loaded: ^Loaded_Sources,
+) -> (
+	boot: Maybe(evidence.Boot),
+	ek: evidence.Ek_Check,
+) {
+	if loaded.log != nil {
+		boot = read_boot(loaded.log, result)
 	}
 	extra := evidence.Ek_Extra {
 		supplied       = result.ek_supplied,
 		supplied_chain = result.ek_chain_supplied,
+		receiver       = loaded.receiver,
+		receiver_chain = loaded.receiver_chain,
 	}
-	if sources.has_cert {
-		extra.receiver = read_certificate(sources.cert_path)
-	}
-	if sources.has_chain {
-		problem: string
-		if extra.receiver_chain, problem = ekroots.read_chain(sources.chain_path); problem != "" {
-			fmt.eprintfln("lac-verify: %s", problem)
-			os.exit(2)
-		}
-	}
-	ek = evidence.check_ek(result.ek, result.ek_chain, extra, &store)
-	if !sources.has_roots {
+	ek = evidence.check_ek(result.ek, result.ek_chain, extra, &loaded.store)
+	if loaded.bundled {
 		ek.roots_as_of = ekroots.as_of()
 	}
 	return
@@ -388,15 +429,11 @@ print_report :: proc(report: evidence.Report, unmet: Maybe(evidence.Requirements
 	return true
 }
 
-// What the event logs in the file at `path` say, replayed against the
-// registers `result` quoted. The firmware's log must be there; systemd's and
-// IMA's are used as far as the attestation says they were when it was made.
-read_boot :: proc(path: string, result: evidence.Attestation) -> evidence.Boot {
-	text, err := os.read_entire_file(path, context.allocator)
-	if err != nil {
-		fmt.eprintfln("lac-verify: cannot read %s", path)
-		os.exit(2)
-	}
+// What the event logs in `text`, a file's contents, say, replayed against
+// the registers `result` quoted. The firmware's log must be there; systemd's
+// and IMA's are used as far as the attestation says they were when it was
+// made.
+read_boot :: proc(text: []u8, result: evidence.Attestation) -> evidence.Boot {
 	// In hex, with the rest of each piece.
 	most := 0
 	for size in evidence.MAX_LOG_SIZE {
