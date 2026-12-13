@@ -9,6 +9,7 @@ package main
 //   lac report <after> <nonce>
 //   lac attest <nonce>
 //   lac eventlog [firmware|systemd|ima]
+//   lac certificates [chain|supplied|supplied_chain]
 //   lac activate <challenge>
 //
 // "run" registers and then turns into the command, after waiting a few
@@ -24,7 +25,9 @@ package main
 // are for a process of the session to run; under Wine, the game itself can.
 // "eventlog" prints every piece of the named event log that
 // lac_event_log_of() returns, one per line, or of every log lacd hands out
-// if none is named; "activate" prints what lac_activate() returns.
+// if none is named; "certificates" does the same for the lists of
+// certificates lac_certificates() returns, every list if none is named;
+// "activate" prints what lac_activate() returns.
 //
 // lacd is looked for at $LAC_SOCKET, or at /run/lac/lacd.sock.
 //
@@ -91,6 +94,18 @@ main :: proc() {
 			linux.exit(0)
 		}
 		usage()
+	case "certificates":
+		switch {
+		case len(args) == 2:
+			for list in CERTIFICATE_LISTS {
+				fetch_certificates_or_exit(list)
+			}
+			linux.exit(0)
+		case len(args) == 3 && is_certificate_list(string(args[2])):
+			fetch_certificates_or_exit(string(args[2]))
+			linux.exit(0)
+		}
+		usage()
 	case "activate":
 		if len(args) != 3 {
 			usage()
@@ -106,6 +121,7 @@ usage :: proc() -> ! {
 	complain("       lac report <after> <nonce>\n")
 	complain("       lac attest <nonce>\n")
 	complain("       lac eventlog [firmware|systemd|ima]\n")
+	complain("       lac certificates [chain|supplied|supplied_chain]\n")
 	complain("       lac activate <challenge>\n")
 	linux.exit(2)
 }
@@ -260,6 +276,94 @@ fetch_event_log :: proc(log: string) -> (problem: string) {
 	}
 }
 
+CERTIFICATE_LISTS := [?]string{"chain", "supplied", "supplied_chain"}
+
+is_certificate_list :: proc(name: string) -> bool {
+	for list in CERTIFICATE_LISTS {
+		if name == list {
+			return true
+		}
+	}
+	return false
+}
+
+fetch_certificates_or_exit :: proc(list: string) {
+	if problem := fetch_certificates(list); problem != "" {
+		complain("lac: ", list, " certificates: ", problem, "\n")
+		linux.exit(1)
+	}
+}
+
+// How many times a list is fetched anew if it changes while it is fetched,
+// before lac gives up.
+CERTIFICATE_ATTEMPTS :: 3
+
+// The pieces of one list of certificates, held until all have come: as
+// many as the largest list lacd sends takes (MAX_CERTIFICATE_LIST in
+// evidence/certificates.odin, 256 certificates of 8192 bytes) in pieces of
+// 30000 bytes, each a reply.
+list_buffer: [(256 * 8192 / 30000 + 1) * REPLY_MAX]u8
+
+// Prints every piece of one list of certificates, in order, each as lacd
+// sent it. A list with nothing in it is one piece. lacd reads the machine's
+// at every attestation, so a list can change between two pieces: then it is
+// fetched again from the start, and printed only once all its pieces are of
+// the same list.
+fetch_certificates :: proc(list: string) -> (problem: string) {
+	for _ in 0 ..< CERTIFICATE_ATTEMPTS {
+		pieces: string
+		changed: bool
+		if pieces, changed, problem = fetch_certificate_pieces(list); problem != "" {
+			return
+		}
+		if !changed {
+			print_reply(pieces)
+			return ""
+		}
+	}
+	return "the list changed each time it was fetched"
+}
+
+// The pieces of one list, one after another, or `changed` if the list
+// changed between two of them.
+fetch_certificate_pieces :: proc(list: string) -> (pieces: string, changed: bool, problem: string) {
+	offset, used := 0, 0
+	first_size, first_digest := 0, ""
+	for {
+		digits: [20]u8
+		reply: string
+		reply, problem = transact(2, "certificates ", list, " ", format_decimal(digits[:], offset))
+		if problem == "bad request" && offset > 0 {
+			// Past the end of a list that has become shorter.
+			return "", true, ""
+		}
+		if problem != "" {
+			return
+		}
+		size, has_size := number_field(reply, `"size":`)
+		digest, has_digest := string_field(reply, `"sha256":"`)
+		hex_length := string_field_length(reply, `"data":"`)
+		if !has_size || !has_digest || hex_length < 0 || hex_length % 2 != 0 || (hex_length == 0 && size > offset) ||
+		   len(reply) > len(list_buffer) - used {
+			return "", false, "lacd gave no usable answer"
+		}
+		if offset > 0 && (size != first_size || digest != first_digest) {
+			return "", true, ""
+		}
+		at := used
+		used += copy(list_buffer[used:], reply)
+		if offset == 0 {
+			// From the copy: the reply's buffer is used for the next.
+			first_size = size
+			first_digest, _ = string_field(string(list_buffer[at:used]), `"sha256":"`)
+		}
+		offset += hex_length / 2
+		if offset >= size {
+			return string(list_buffer[:used]), false, ""
+		}
+	}
+}
+
 // The decimal number after `name` in `reply`.
 number_field :: proc(reply, name: string) -> (value: int, found: bool) {
 	at := index(reply, name)
@@ -274,6 +378,17 @@ number_field :: proc(reply, name: string) -> (value: int, found: bool) {
 		found = true
 	}
 	return
+}
+
+// The string that starts after `name` in `reply`.
+string_field :: proc(reply, name: string) -> (value: string, found: bool) {
+	at := index(reply, name)
+	length := string_field_length(reply, name)
+	if at < 0 || length < 0 {
+		return "", false
+	}
+	start := at + len(name)
+	return reply[start:start + length], true
 }
 
 // How long the string that starts after `name` in `reply` is.

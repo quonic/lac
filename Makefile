@@ -49,7 +49,7 @@ LIBDIR     ?= $(PREFIX)/lib
 UNITDIR    ?= $(PREFIX)/lib/systemd/system
 SELINUXDIR ?= $(PREFIX)/share/selinux/packages
 
-FIXTURES := $(BUILD)/poke $(BUILD)/game $(BUILD)/reporter $(BUILD)/server $(BUILD)/libinject.so
+FIXTURES := $(BUILD)/poke $(BUILD)/game $(BUILD)/reporter $(BUILD)/server $(BUILD)/changing $(BUILD)/libinject.so
 
 # The Windows program the tests run under Wine, built only where a MinGW
 # cross compiler is installed.
@@ -136,6 +136,10 @@ $(BUILD)/reporter: tests/fixtures/reporter.c client/lac_client.c client/lac_clie
 $(BUILD)/server: tests/fixtures/server.c client/lac_client.c client/lac_client.h
 	@mkdir -p $(BUILD)
 	$(CC) -O2 -Wall -Werror -Iclient -o $@ tests/fixtures/server.c client/lac_client.c
+
+$(BUILD)/changing: tests/fixtures/changing.c
+	@mkdir -p $(BUILD)
+	$(CC) -O2 -Wall -Werror -o $@ $<
 
 $(BUILD)/libinject.so: tests/fixtures/inject.c
 	@mkdir -p $(BUILD)

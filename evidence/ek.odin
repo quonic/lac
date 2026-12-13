@@ -251,6 +251,17 @@ Ek_Check :: struct {
 	// The date of the bundled authorities (ekroots.as_of), where they were
 	// checked against; set by the caller, which knows.
 	roots_as_of:       string,
+	// Why the certificates the machine sent apart from the attestation
+	// (certificates.odin) were not used, if they were given and could not
+	// be put together; set by the caller. The check is then made without
+	// them.
+	certificates_problem: string,
+	// Which lists of those certificates there were pieces of, if the
+	// receiver gave them and they could be put together; nil if it gave none
+	// (no --certificates) or they could not be. Set by the caller. Tells a
+	// list the machine sent empty, as one piece of size 0, from one that was
+	// not passed on.
+	certificates_given: Maybe(bit_set[Certificate_List]),
 	// "sha1" if the chain verified only by accepting a signature made with
 	// SHA-1, which is broken for collisions, or a revocation list signed so
 	// was relied on; "" if nothing weak was.
@@ -274,7 +285,8 @@ Ek_Check :: struct {
 Ek_Extra :: struct {
 	// EK certificates and further certificates of their chain the machine
 	// keeps outside the TPM (lac-ek-fetch fetches them from the TPM's
-	// maker), which lacd sends along in the attestation.
+	// maker), which lacd sends apart from the attestation
+	// (certificates.odin).
 	supplied:       [][]u8,
 	supplied_chain: [][]u8,
 	// An EK certificate the receiver fetched itself (--ek-cert), nil if
@@ -286,7 +298,8 @@ Ek_Extra :: struct {
 
 // Checks the EKs a TPM gave: that one of them has a certificate, that it is
 // for that key, and that it chains to a root in `store`. `chain` holds
-// further certificates the TPM gave, and `extra` those from elsewhere, each
+// further certificates the TPM gave (its chain indices, which lacd sends
+// apart from the attestation), and `extra` those from elsewhere, each
 // matched to whichever key it is for. The verdict's `certificate_from` says
 // where the certificate checked came from.
 //
@@ -590,31 +603,59 @@ time_string :: proc(t: time.Time) -> string {
 // Writes `"ek":{...}` for a verdict.
 write_ek_check :: proc(b: ^strings.Builder, check: Ek_Check) {
 	fmt.sbprintf(b, `"ek":{{"verified":%v`, check.verified)
-	fields := [?]struct {
-		name, value: string,
-	} {
-		{"problem", check.problem},
-		{"template", check.template},
-		{"certificate", check.certificate},
-		{"certificate_from", check.certificate_from},
-		{"manufacturer", check.manufacturer},
-		{"model", check.model},
-		{"version", check.version},
-		{"issuer", check.issuer},
-		{"issuer_matched_by", check.issuer_matched_by},
-		{"root", check.root},
-		{"roots_as_of", check.roots_as_of},
-		{"weak", check.weak},
-		{"revocation", check.revocation},
-		{"not_before", check.not_before},
-		{"not_after", check.not_after},
-		{"public", check.public},
+	write_fields(
+		b,
+		{
+			{"problem", check.problem},
+			{"template", check.template},
+			{"certificate", check.certificate},
+			{"certificate_from", check.certificate_from},
+			{"manufacturer", check.manufacturer},
+			{"model", check.model},
+			{"version", check.version},
+			{"issuer", check.issuer},
+			{"issuer_matched_by", check.issuer_matched_by},
+			{"root", check.root},
+			{"roots_as_of", check.roots_as_of},
+			{"certificates_problem", check.certificates_problem},
+		},
+	)
+	if given, ok := check.certificates_given.?; ok {
+		strings.write_string(b, `,"certificates_given":[`)
+		next := 0
+		for list in Certificate_List {
+			if list in given {
+				fmt.sbprintf(b, `%s"%s"`, "," if next > 0 else "", CERTIFICATE_LIST_NAMES[list])
+				next += 1
+			}
+		}
+		strings.write_byte(b, ']')
 	}
+	write_fields(
+		b,
+		{
+			{"weak", check.weak},
+			{"revocation", check.revocation},
+			{"not_before", check.not_before},
+			{"not_after", check.not_after},
+			{"public", check.public},
+		},
+	)
+	strings.write_byte(b, '}')
+}
+
+// The fields of a verdict that are strings, and left out when empty.
+@(private = "file")
+Field :: struct {
+	name, value: string,
+}
+
+@(private = "file")
+write_fields :: proc(b: ^strings.Builder, fields: []Field) {
 	for field in fields {
 		if field.value != "" {
 			fmt.sbprintf(b, `,"%s":`, field.name)
 			write_json_string(b, transmute([]u8)field.value)
 		}
 	}
-	strings.write_byte(b, '}')
 }
