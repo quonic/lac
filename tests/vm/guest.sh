@@ -634,7 +634,7 @@ check "the reports are signed with the key lacd announced" \
 check "and it says the key is in lacd's memory, not the TPM's" \
 	seen "\"type\":\"key\",\"alg\":\"ed25519\",\"key\":\"$key\",\"in_tpm\":false}"
 check "a report starts with what lacd knows about the machine" \
-	[ "$(head -n 1 "$work/records" | cut -c1-18)" = '{"type":"platform"' ]
+	[ "$(head -n 1 "$work/records" | cut -c1-30)" = '{"version":1,"type":"platform"' ]
 check "a report holds what happened before the game registered" \
 	in_report '"kind":"module_load","name":"nlmon"'
 check "a report holds the game's own session" \

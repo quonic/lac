@@ -69,10 +69,25 @@ reports_init :: proc(d: ^Daemon) {
 	queue.init(&d.reports.history)
 }
 
+// The version of the format of the records lacd prints, which every record
+// carries as "version", first. It changes only when a field of a record
+// changes its meaning or type, or is taken away; a new record type, event
+// kind or field leaves it as it is. A report's statement has its own
+// version (evidence.STATEMENT_VERSION). See docs/records.md.
+RECORD_VERSION :: 1
+
+// `line`, a record as written without its version, with its version put
+// first. Every record goes through here, so none can be without one.
+versioned :: proc(line: string) -> string {
+	assert(strings.has_prefix(line, `{"type":"`))
+	return fmt.tprintf(`{{"version":%d,%s`, RECORD_VERSION, line[1:])
+}
+
 // Prints a record and files it. `session` is the session it is about, or 0
 // if it is about the machine. What happens to lacd itself concerns every
 // game, so its session counts as the machine.
-emit :: proc(d: ^Daemon, session: u64, line: string, retention := Retention.History) {
+emit :: proc(d: ^Daemon, session: u64, record: string, retention := Retention.History) {
+	line := versioned(record)
 	fmt.println(line)
 
 	r := &d.reports

@@ -137,7 +137,7 @@ main :: proc() {
 	for i := 0; i < len(args); i += 1 {
 		switch args[i] {
 		case "--platform":
-			fmt.println(platform_record())
+			fmt.println(versioned(platform_record()))
 			return
 		case "--socket":
 			i += 1
